@@ -1,0 +1,275 @@
+package com.atomlink.aoabridge
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.atomlink.aoabridge.UsbAccessorySession.UsbSessionListener
+import java.io.InputStream
+import java.io.OutputStream
+
+class AoABridgeService : Service(), UsbSessionListener {
+
+    companion object {
+        const val CHANNEL_ID = "aoa_bridge_channel"
+        const val NOTIFICATION_ID = 1
+        const val EXTRA_PERMISSION_GRANTED = "permission_granted"
+        const val ACTION_REDISCOVER_ACCESSORY = "com.atomlink.aoabridge.REDISCOVER_ACCESSORY"
+        private const val TAG = "AoABridgeService"
+        val INIT_FRAME = byteArrayOf(
+            0xFE.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x12.toByte(),
+            0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x01.toByte(),
+            0x00.toByte()
+        )
+    }
+
+    private var notification: Notification? = null
+    private var usbSession: UsbAccessorySession? = null
+    private var inputStream: InputStream? = null
+    private var outputStream: OutputStream? = null
+    private var tcpServer: com.atomlink.aoabridge.TcpBridgeServer? = null
+    private var readerThread: Thread? = null
+    private var writerThread: Thread? = null
+    private var heartbeatThread: Thread? = null
+    private val bridgeLock = Any()
+    @Volatile private var readerRunning = false
+    @Volatile private var writerRunning = false
+    @Volatile private var heartbeatRunning = false
+    @Volatile private var sessionGeneration = 0
+
+    private var readerAccum = ByteArray(0)
+    private var lastTxTime = 0L
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("AoA Bridge")
+            .setContentText("Initializing USB...")
+            .setSmallIcon(android.R.drawable.ic_menu_manage)
+            .setOngoing(true)
+            .build()
+        startForeground(NOTIFICATION_ID, notification!!)
+
+        usbSession = UsbAccessorySession(this, this)
+        usbSession?.discoverAndRequestPermission()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_REDISCOVER_ACCESSORY,
+            android.hardware.usb.UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
+                updateNotification("Discovering accessory...")
+                usbSession?.discoverAndRequestPermission()
+                return START_STICKY
+            }
+        }
+        val permissionGranted = intent?.getBooleanExtra(EXTRA_PERMISSION_GRANTED, false)
+        if (permissionGranted == true) {
+            updateNotification("Opening accessory...")
+            usbSession?.openAccessory()
+        } else {
+            updateNotification("Running")
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopBridge("Stopped")
+        usbSession?.close(notify = false)
+        updateNotification("Stopped")
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onAccessoryOpened(inputStream: InputStream, outputStream: OutputStream) {
+        val server: TcpBridgeServer
+        val generation: Int
+        synchronized(bridgeLock) {
+            stopBridgeLocked(null)
+            this.inputStream = inputStream
+            this.outputStream = outputStream
+            readerAccum = ByteArray(0)
+            server = TcpBridgeServer(this, 8555, AoAFraming(), usbSession!!)
+            tcpServer = server
+            readerRunning = true
+            writerRunning = true
+            heartbeatRunning = true
+            sessionGeneration += 1
+            generation = sessionGeneration
+        }
+        updateNotification("Sending INIT...")
+        server.start()
+
+        Thread {
+            try {
+                outputStream.write(INIT_FRAME)
+                outputStream.flush()
+            } catch (e: Exception) {
+                handleTransportFailure(generation, "INIT write failed", e)
+            }
+        }.start()
+
+        readerThread = Thread { usbReaderLoop(generation) }
+        readerThread?.start()
+
+        writerThread = Thread { usbWriterLoop(generation) }
+        writerThread?.start()
+
+        heartbeatThread = Thread { heartbeatLoop(generation) }
+        heartbeatThread?.start()
+    }
+
+    override fun onAccessoryClosed(reason: String) {
+        stopBridge(reason)
+        updateNotification("USB disconnected: $reason")
+    }
+
+    override fun onPermissionDenied() {
+        updateNotification("USB permission denied")
+    }
+
+    private fun usbReaderLoop(generation: Int) {
+        val buf = ByteArray(65536)
+        tcpServer?.let { server ->
+            while (readerRunning && generation == sessionGeneration) {
+                try {
+                    val n = inputStream?.read(buf) ?: break
+                    if (n <= 0) {
+                        handleTransportFailure(generation, "USB stream closed")
+                        break
+                    }
+                    readerAccum += buf.copyOf(n)
+                    val result = server.framing.parseBuffer(readerAccum)
+                    if (result.consumedBytes > 0) {
+                        readerAccum = if (result.consumedBytes >= readerAccum.size) {
+                            ByteArray(0)
+                        } else {
+                            readerAccum.copyOfRange(result.consumedBytes, readerAccum.size)
+                        }
+                    }
+                    for (frame in result.frames) {
+                        server.broadcastAoAFrame(frame.rawFrame)
+                    }
+                } catch (e: Exception) {
+                    handleTransportFailure(generation, "USB read failed", e)
+                    break
+                }
+            }
+        }
+    }
+
+    private fun usbWriterLoop(generation: Int) {
+        tcpServer?.let { server ->
+            while (writerRunning && generation == sessionGeneration) {
+                try {
+                    val frames = server.getPendingFrames()
+                    for (frame in frames) {
+                        val wrapped = server.framing.wrapAoA(frame)
+                        outputStream?.write(wrapped)
+                        outputStream?.flush()
+                        lastTxTime = System.currentTimeMillis()
+                    }
+                    Thread.sleep(20)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                } catch (e: Exception) {
+                    handleTransportFailure(generation, "USB write failed", e)
+                    break
+                }
+            }
+        }
+    }
+
+    private fun heartbeatLoop(generation: Int) {
+        while (heartbeatRunning && generation == sessionGeneration) {
+            try {
+                Thread.sleep(2000)
+                val elapsed = System.currentTimeMillis() - lastTxTime
+                if (elapsed > 1500) {
+                    val heartbeat = tcpServer?.framing?.wrapAoA(ByteArray(0)) ?: continue
+                    outputStream?.write(heartbeat)
+                    outputStream?.flush()
+                }
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            } catch (e: Exception) {
+                handleTransportFailure(generation, "Heartbeat write failed", e)
+                break
+            }
+        }
+    }
+
+    private fun handleTransportFailure(generation: Int, reason: String, error: Exception? = null) {
+        synchronized(bridgeLock) {
+            if (generation != sessionGeneration) {
+                return
+            }
+        }
+        if (error != null) {
+            Log.w(TAG, reason, error)
+        } else {
+            Log.w(TAG, reason)
+        }
+        usbSession?.close(reason)
+    }
+
+    private fun stopBridge(reason: String?) {
+        synchronized(bridgeLock) {
+            sessionGeneration += 1
+            stopBridgeLocked(reason)
+        }
+    }
+
+    private fun stopBridgeLocked(reason: String?) {
+        readerRunning = false
+        writerRunning = false
+        heartbeatRunning = false
+        try { inputStream?.close() } catch (_: Exception) {}
+        try { outputStream?.close() } catch (_: Exception) {}
+        inputStream = null
+        outputStream = null
+        readerThread = null
+        writerThread = null
+        heartbeatThread = null
+        tcpServer?.stop()
+        tcpServer = null
+        readerAccum = ByteArray(0)
+        if (reason != null) {
+            Log.i(TAG, reason)
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "AoA Bridge Service",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Background service for USB AoA bridge"
+            }
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun updateNotification(text: String) {
+        notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("AoA Bridge")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_menu_manage)
+            .setOngoing(true)
+            .build()
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIFICATION_ID, notification!!)
+    }
+}
