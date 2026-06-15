@@ -28,6 +28,16 @@ class UsbAccessorySession(
 
     val isOpen: Boolean get() = inputStream != null && outputStream != null
 
+    val accessoryName: String? get() = accessory?.let { a ->
+        val parts = mutableListOf<String>()
+        if (!a.manufacturer.isNullOrEmpty()) parts.add(a.manufacturer)
+        if (!a.model.isNullOrEmpty()) parts.add(a.model)
+        if (parts.isEmpty()) return@let null
+        val s = parts.joinToString(" ")
+        val serial = a.serial
+        if (!serial.isNullOrEmpty()) "$s (serial: $serial)" else s
+    }
+
     @Synchronized
     fun discoverAndRequestPermission() {
         if (isOpen) {

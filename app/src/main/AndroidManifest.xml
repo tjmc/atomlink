@@ -14,7 +14,7 @@
 
     <application
         android:allowBackup="true"
-        android:label="AoA Bridge"
+        android:label="@string/app_name"
         android:icon="@android:drawable/ic_menu_manage"
         android:theme="@style/Theme.MaterialComponents.Light.NoActionBar">
 

@@ -22,9 +22,16 @@ class AoABridgeService : Service(), UsbSessionListener {
         const val NOTIFICATION_ID = 1
         const val EXTRA_PERMISSION_GRANTED = "permission_granted"
         const val ACTION_REDISCOVER_ACCESSORY = "com.atomlink.aoabridge.REDISCOVER_ACCESSORY"
+        const val ACTION_STOP = "com.atomlink.aoabridge.STOP"
         const val ACTION_STATUS_UPDATE = "com.atomlink.aoabridge.STATUS_UPDATE"
         const val EXTRA_STATUS_TEXT = "status_text"
-        @Volatile var latestStatus = "No installed apps work with this USB accessory."
+        const val EXTRA_STATUS_STATE = "status_state"
+        const val EXTRA_CLIENT_COUNT = "client_count"
+        const val EXTRA_ACCESSORY_NAME = "accessory_name"
+        @Volatile var latestStatus = "Connect your RC via USB-C, then tap Start"
+        @Volatile var latestState = "idle"
+        @Volatile var latestClientCount = 0
+        @Volatile var latestAccessoryName: String? = null
         private const val TAG = "AoABridgeService"
         val INIT_FRAME = byteArrayOf(
             0xFE.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x12.toByte(),
@@ -56,13 +63,8 @@ class AoABridgeService : Service(), UsbSessionListener {
         super.onCreate()
         createNotificationChannel()
         val initialStatus = "Initializing USB..."
-        publishStatus(initialStatus)
-        notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("AoA Bridge")
-            .setContentText(initialStatus)
-            .setSmallIcon(android.R.drawable.ic_menu_manage)
-            .setOngoing(true)
-            .build()
+        publishStatus("starting", initialStatus)
+        notification = buildNotification(initialStatus)
         startForeground(NOTIFICATION_ID, notification!!)
 
         val powerManager = getSystemService(PowerManager::class.java)
@@ -83,19 +85,23 @@ class AoABridgeService : Service(), UsbSessionListener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
             ACTION_REDISCOVER_ACCESSORY,
             android.hardware.usb.UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
-                updateNotification("Discovering accessory...")
+                updateNotification("connecting", "Discovering accessory...")
                 usbSession?.discoverAndRequestPermission()
                 return START_STICKY
             }
         }
         val permissionGranted = intent?.getBooleanExtra(EXTRA_PERMISSION_GRANTED, false)
         if (permissionGranted == true) {
-            updateNotification("Opening accessory...")
+            updateNotification("connecting", "Opening accessory...")
             usbSession?.openAccessory()
         } else {
-            updateNotification("Running")
+            updateNotification("starting", "Initializing USB...")
         }
         return START_STICKY
     }
@@ -116,7 +122,8 @@ class AoABridgeService : Service(), UsbSessionListener {
             }
         }
         wifiLock = null
-        updateNotification("Stopped")
+        publishStatus("stopped", "Stopped")
+        stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -137,9 +144,11 @@ class AoABridgeService : Service(), UsbSessionListener {
             sessionGeneration += 1
             generation = sessionGeneration
         }
-        updateNotification("Sending INIT...")
+        latestAccessoryName = usbSession?.accessoryName
+        updateNotification("connecting", "Sending INIT...")
         server.onClientCountChanged = { count ->
-            updateNotification(bridgeStatusText(count))
+            latestClientCount = count
+            updateNotification("running", bridgeStatusText(count))
         }
         server.start()
 
@@ -147,7 +156,7 @@ class AoABridgeService : Service(), UsbSessionListener {
             try {
                 outputStream.write(INIT_FRAME)
                 outputStream.flush()
-                updateNotification(bridgeStatusText(0))
+                updateNotification("running", bridgeStatusText(0))
                 Log.i(TAG, "INIT sent, bridge active")
             } catch (e: Exception) {
                 handleTransportFailure(generation, "INIT write failed", e)
@@ -166,11 +175,11 @@ class AoABridgeService : Service(), UsbSessionListener {
 
     override fun onAccessoryClosed(reason: String) {
         stopBridge(reason)
-        updateNotification("USB disconnected: $reason")
+        updateNotification("error", "USB disconnected: $reason")
     }
 
     override fun onPermissionDenied() {
-        updateNotification("USB permission denied")
+        updateNotification("error", "USB permission denied")
     }
 
     private fun usbReaderLoop(generation: Int) {
@@ -304,20 +313,39 @@ class AoABridgeService : Service(), UsbSessionListener {
         return "Bridge active, $clientCount client${if (clientCount != 1) "s" else ""}"
     }
 
-    private fun publishStatus(text: String) {
+    private fun publishStatus(state: String, text: String) {
         latestStatus = text
-        sendBroadcast(Intent(ACTION_STATUS_UPDATE).putExtra(EXTRA_STATUS_TEXT, text))
+        latestState = state
+        val intent = Intent(ACTION_STATUS_UPDATE).apply {
+            putExtra(EXTRA_STATUS_TEXT, text)
+            putExtra(EXTRA_STATUS_STATE, state)
+            putExtra(EXTRA_CLIENT_COUNT, latestClientCount)
+            putExtra(EXTRA_ACCESSORY_NAME, latestAccessoryName)
+        }
+        sendBroadcast(intent)
     }
 
-    private fun updateNotification(text: String) {
-        publishStatus(text)
-        notification = NotificationCompat.Builder(this, CHANNEL_ID)
+    private fun updateNotification(state: String, text: String) {
+        publishStatus(state, text)
+        notification = buildNotification(text)
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIFICATION_ID, notification!!)
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val stopIntent = Intent(this, AoABridgeService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPending = android.app.PendingIntent.getService(
+            this, 0, stopIntent,
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("AoA Bridge")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_manage)
             .setOngoing(true)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
             .build()
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, notification!!)
     }
 }
