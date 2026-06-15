@@ -321,6 +321,7 @@ class AoABridgeService : Service(), UsbSessionListener {
             putExtra(EXTRA_STATUS_STATE, state)
             putExtra(EXTRA_CLIENT_COUNT, latestClientCount)
             putExtra(EXTRA_ACCESSORY_NAME, latestAccessoryName)
+            setPackage(packageName)
         }
         sendBroadcast(intent)
     }
