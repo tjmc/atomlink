@@ -1,7 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <usb-accessory
-        manufacturer="Potensic"
-        model="Atom 2 RC"
-        version="1.0" />
+    <usb-accessory />
 </resources>

@@ -20,6 +20,8 @@ class TcpBridgeServer(
         private const val MAX_QUEUE_SIZE = 1000
     }
 
+    var onClientCountChanged: ((Int) -> Unit)? = null
+
     private var serverSocket: ServerSocket? = null
     private var running = false
     private val clients = mutableListOf<ClientHandle>()
@@ -80,6 +82,7 @@ class TcpBridgeServer(
         synchronized(clients) {
             clients.add(handle)
         }
+        onClientCountChanged?.invoke(clients.size)
         Thread { readFromClient(handle) }.start()
     }
 
@@ -151,6 +154,7 @@ class TcpBridgeServer(
             clients.remove(handle)
         }
         try { handle.socket.close() } catch (_: Exception) {}
+        onClientCountChanged?.invoke(clients.size)
         Log.i(TAG, "Client removed")
     }
 }

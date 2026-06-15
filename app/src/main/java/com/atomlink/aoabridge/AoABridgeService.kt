@@ -21,6 +21,9 @@ class AoABridgeService : Service(), UsbSessionListener {
         const val NOTIFICATION_ID = 1
         const val EXTRA_PERMISSION_GRANTED = "permission_granted"
         const val ACTION_REDISCOVER_ACCESSORY = "com.atomlink.aoabridge.REDISCOVER_ACCESSORY"
+        const val ACTION_STATUS_UPDATE = "com.atomlink.aoabridge.STATUS_UPDATE"
+        const val EXTRA_STATUS_TEXT = "status_text"
+        @Volatile var latestStatus = "No installed apps work with this USB accessory."
         private const val TAG = "AoABridgeService"
         val INIT_FRAME = byteArrayOf(
             0xFE.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x12.toByte(),
@@ -50,9 +53,11 @@ class AoABridgeService : Service(), UsbSessionListener {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        val initialStatus = "Initializing USB..."
+        publishStatus(initialStatus)
         notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("AoA Bridge")
-            .setContentText("Initializing USB...")
+            .setContentText(initialStatus)
             .setSmallIcon(android.R.drawable.ic_menu_manage)
             .setOngoing(true)
             .build()
@@ -119,12 +124,17 @@ class AoABridgeService : Service(), UsbSessionListener {
             generation = sessionGeneration
         }
         updateNotification("Sending INIT...")
+        server.onClientCountChanged = { count ->
+            updateNotification(bridgeStatusText(count))
+        }
         server.start()
 
         Thread {
             try {
                 outputStream.write(INIT_FRAME)
                 outputStream.flush()
+                updateNotification(bridgeStatusText(0))
+                Log.i(TAG, "INIT sent, bridge active")
             } catch (e: Exception) {
                 handleTransportFailure(generation, "INIT write failed", e)
             }
@@ -276,7 +286,17 @@ class AoABridgeService : Service(), UsbSessionListener {
         }
     }
 
+    private fun bridgeStatusText(clientCount: Int): String {
+        return "Bridge active, $clientCount client${if (clientCount != 1) "s" else ""}"
+    }
+
+    private fun publishStatus(text: String) {
+        latestStatus = text
+        sendBroadcast(Intent(ACTION_STATUS_UPDATE).putExtra(EXTRA_STATUS_TEXT, text))
+    }
+
     private fun updateNotification(text: String) {
+        publishStatus(text)
         notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("AoA Bridge")
             .setContentText(text)
