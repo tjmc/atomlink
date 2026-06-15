@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.atomlink.aoabridge.UsbAccessorySession.UsbSessionListener
@@ -36,6 +37,7 @@ class AoABridgeService : Service(), UsbSessionListener {
     private var readerThread: Thread? = null
     private var writerThread: Thread? = null
     private var heartbeatThread: Thread? = null
+    private var wakeLock: PowerManager.WakeLock? = null
     private val bridgeLock = Any()
     @Volatile private var readerRunning = false
     @Volatile private var writerRunning = false
@@ -55,6 +57,12 @@ class AoABridgeService : Service(), UsbSessionListener {
             .setOngoing(true)
             .build()
         startForeground(NOTIFICATION_ID, notification!!)
+
+        val powerManager = getSystemService(PowerManager::class.java)
+        wakeLock = powerManager?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:AoABridge")?.apply {
+            setReferenceCounted(false)
+            acquire()
+        }
 
         usbSession = UsbAccessorySession(this, this)
         usbSession?.discoverAndRequestPermission()
@@ -83,6 +91,12 @@ class AoABridgeService : Service(), UsbSessionListener {
         super.onDestroy()
         stopBridge("Stopped")
         usbSession?.close(notify = false)
+        wakeLock?.let {
+            if (it.isHeld) {
+                it.release()
+            }
+        }
+        wakeLock = null
         updateNotification("Stopped")
     }
 

@@ -1,8 +1,8 @@
 package com.atomlink.aoabridge
 
 import org.junit.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertTrue
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 
 class AoAFramingTest {
 
@@ -10,7 +10,7 @@ class AoAFramingTest {
 
     @Test
     fun testParseCompleteAoAFrame() {
-        val inner = byteArrayOf(0xFF, 0xFD, 0x10, 0x00, 0x21, 0x0D)
+        val inner = byteArrayOf(0xFF.toByte(), 0xFD.toByte(), 0x10, 0x00, 0x21, 0x0D)
         val wrapped = framing.wrapAoA(inner)
         val frames = framing.parseFrames(wrapped)
         assertTrue(frames.isNotEmpty())
@@ -40,10 +40,28 @@ class AoAFramingTest {
     }
 
     @Test
+    fun testInferMediaTypeD8() {
+        val inner = byteArrayOf(
+            0xFF.toByte(), 0xFD.toByte(), 0x04.toByte(), 0x00.toByte(),
+            0x00.toByte(), 0x12.toByte(), 0xD8.toByte(), 0x01.toByte()
+        )
+        assertEquals(0x15, framing.inferAoAType(inner))
+    }
+
+    @Test
+    fun testInferMediaTypeD9() {
+        val inner = byteArrayOf(
+            0xFF.toByte(), 0xFD.toByte(), 0x04.toByte(), 0x00.toByte(),
+            0x00.toByte(), 0x12.toByte(), 0xD9.toByte(), 0x01.toByte()
+        )
+        assertEquals(0x15, framing.inferAoAType(inner))
+    }
+
+    @Test
     fun testWrapAndParseRoundTrip() {
         val testFrames = listOf(
-            byteArrayOf(0xFF, 0xFD, 0x10, 0x00, 0x21, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
-            byteArrayOf(0xFF, 0xFD, 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x12.toByte(), 0x6E.toByte(), 0x01.toByte())
+            byteArrayOf(0xFF.toByte(), 0xFD.toByte(), 0x10, 0x00, 0x21, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
+            byteArrayOf(0xFF.toByte(), 0xFD.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x12.toByte(), 0x6E.toByte(), 0x01.toByte())
         )
         testFrames.forEach { inner ->
             val wrapped = framing.wrapAoA(inner)
@@ -70,7 +88,7 @@ class AoAFramingTest {
     @Test
     fun testZeroLengthPayload() {
         val zeroPayload = byteArrayOf(
-            0xFE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14,
+            0xFE.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14,
             0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00
         )
@@ -82,7 +100,7 @@ class AoAFramingTest {
 
     @Test
     fun testMultipleFramesInOneRead() {
-        val inner = byteArrayOf(0xFF, 0xFD, 0x10, 0x00, 0x21, 0x0D)
+        val inner = byteArrayOf(0xFF.toByte(), 0xFD.toByte(), 0x10, 0x00, 0x21, 0x0D)
         val wrapped = framing.wrapAoA(inner)
         val multi = wrapped + wrapped
         val frames = framing.parseFrames(multi)
@@ -93,7 +111,7 @@ class AoAFramingTest {
 
     @Test
     fun testGarbageBeforeFrame() {
-        val inner = byteArrayOf(0xFF, 0xFD, 0x10, 0x00, 0x21, 0x0D)
+        val inner = byteArrayOf(0xFF.toByte(), 0xFD.toByte(), 0x10, 0x00, 0x21, 0x0D)
         val wrapped = framing.wrapAoA(inner)
         val garbage = byteArrayOf(0x00, 0x01, 0x02, 0x03, 0x04) + wrapped
         val frames = framing.parseFrames(garbage)
@@ -104,9 +122,9 @@ class AoAFramingTest {
     @Test
     fun testOversizedLengthSkipped() {
         val badLen = byteArrayOf(
-            0xFE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14,
+            0xFE.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14,
             0x00, 0x00, 0x00, 0x00,
-            0x00, 0x01, 0x86, 0xA0,  // 100000 > 65536
+            0x00, 0x01, 0x86.toByte(), 0xA0.toByte(),  // 100000 > 65536
             0x00, 0x00, 0x00, 0x00
         )
         val frames = framing.parseFrames(badLen)
@@ -115,7 +133,7 @@ class AoAFramingTest {
 
     @Test
     fun testPartialFrameNotParsed() {
-        val inner = byteArrayOf(0xFF, 0xFD, 0x10, 0x00, 0x21, 0x0D)
+        val inner = byteArrayOf(0xFF.toByte(), 0xFD.toByte(), 0x10, 0x00, 0x21, 0x0D)
         val wrapped = framing.wrapAoA(inner)
         val partial = wrapped.copyOfRange(0, 12)
         val frames = framing.parseFrames(partial)
@@ -124,7 +142,7 @@ class AoAFramingTest {
 
     @Test
     fun testInferenceShortFrame() {
-        val short = byteArrayOf(0xFF, 0xFD, 0x10, 0x00)
+        val short = byteArrayOf(0xFF.toByte(), 0xFD.toByte(), 0x10, 0x00)
         assertEquals(0x14, framing.inferAoAType(short))
     }
 

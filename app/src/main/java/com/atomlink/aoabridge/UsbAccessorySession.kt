@@ -72,7 +72,7 @@ class UsbAccessorySession(
         val intent = Intent("com.atomlink.aoabridge.USB_PERMISSION")
         val pendingIntent = PendingIntent.getBroadcast(
             context, 0, intent,
-            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         usbManager.requestPermission(currentAccessory, pendingIntent)
     }
