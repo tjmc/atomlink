@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -41,6 +42,7 @@ class AoABridgeService : Service(), UsbSessionListener {
     private var writerThread: Thread? = null
     private var heartbeatThread: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private val bridgeLock = Any()
     @Volatile private var readerRunning = false
     @Volatile private var writerRunning = false
@@ -65,6 +67,12 @@ class AoABridgeService : Service(), UsbSessionListener {
 
         val powerManager = getSystemService(PowerManager::class.java)
         wakeLock = powerManager?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:AoABridge")?.apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+
+        val wifiManager = applicationContext.getSystemService(WifiManager::class.java)
+        wifiLock = wifiManager?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "$packageName:AoABridge")?.apply {
             setReferenceCounted(false)
             acquire()
         }
@@ -102,6 +110,12 @@ class AoABridgeService : Service(), UsbSessionListener {
             }
         }
         wakeLock = null
+        wifiLock?.let {
+            if (it.isHeld) {
+                it.release()
+            }
+        }
+        wifiLock = null
         updateNotification("Stopped")
     }
 
