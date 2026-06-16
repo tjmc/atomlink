@@ -62,7 +62,7 @@ class AoAFraming {
             val cmd = ((inner[4].toInt() and 0xFF) shl 0) or
                 ((inner[5].toInt() and 0xFF) shl 8)
             val subCmd = inner[6].toInt() and 0xFF
-            if (cmd == 0x1200 && subCmd in intArrayOf(0x6E, 0x73, 0x80, 0x81, 0x84, 0xD8, 0xD9)) {
+            if (cmd == 0x1200 && subCmd in intArrayOf(0x6E, 0x73, 0x80, 0x81, 0x84, 0xD8, 0xD9, 0x1A)) {
                 return 0x15
             }
         }
