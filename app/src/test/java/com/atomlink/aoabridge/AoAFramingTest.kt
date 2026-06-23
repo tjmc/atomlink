@@ -141,6 +141,16 @@ class AoAFramingTest {
     }
 
     @Test
+    fun testInferMediaType16() {
+        // sub=0x16 is CameraFunction (e.g. H.265 preview toggle)
+        val inner = byteArrayOf(
+            0xFF.toByte(), 0xFD.toByte(), 0x08.toByte(), 0x00.toByte(),
+            0x00.toByte(), 0x12.toByte(), 0x16.toByte(), 0xa6.toByte(), 0x00.toByte(), 0x01.toByte()
+        )
+        assertEquals(0x15, framing.inferAoAType(inner))
+    }
+
+    @Test
     fun testInferenceShortFrame() {
         val short = byteArrayOf(0xFF.toByte(), 0xFD.toByte(), 0x10, 0x00)
         assertEquals(0x14, framing.inferAoAType(short))
