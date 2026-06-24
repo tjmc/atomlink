@@ -12,6 +12,8 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.atomlink.aoabridge.UsbAccessorySession.UsbSessionListener
+import com.atomlink.aoabridge.video.PhoneVideoController
+import com.atomlink.aoabridge.video.UsbTxQueue
 import java.io.InputStream
 import java.io.OutputStream
 
@@ -28,7 +30,9 @@ class AoABridgeService : Service(), UsbSessionListener {
         const val EXTRA_STATUS_STATE = "status_state"
         const val EXTRA_CLIENT_COUNT = "client_count"
         const val EXTRA_ACCESSORY_NAME = "accessory_name"
+        const val EXTRA_RTSP_URI = "rtsp_uri"
         @Volatile var latestStatus = "Connect your RC via USB-C, then tap Start"
+        @Volatile var latestRtspUri: String? = null
         @Volatile var latestState = "idle"
         @Volatile var latestClientCount = 0
         @Volatile var latestAccessoryName: String? = null
@@ -58,6 +62,8 @@ class AoABridgeService : Service(), UsbSessionListener {
 
     private var readerAccum = ByteArray(0)
     private var lastTxTime = 0L
+    private var usbTxQueue: UsbTxQueue? = null
+    private var videoController: PhoneVideoController? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -136,6 +142,14 @@ class AoABridgeService : Service(), UsbSessionListener {
             this.inputStream = inputStream
             this.outputStream = outputStream
             readerAccum = ByteArray(0)
+            usbTxQueue = UsbTxQueue()
+            videoController = PhoneVideoController(
+                context = this,
+                txQueue = usbTxQueue!!,
+                onStatus = { state, text, rtspUri ->
+                    updateNotification(state, text, rtspUri)
+                }
+            )
             server = TcpBridgeServer(this, 8555, AoAFraming(), usbSession!!)
             tcpServer = server
             readerRunning = true
@@ -152,16 +166,13 @@ class AoABridgeService : Service(), UsbSessionListener {
         }
         server.start()
 
-        Thread {
-            try {
-                outputStream.write(INIT_FRAME)
-                outputStream.flush()
-                updateNotification("running", bridgeStatusText(0))
-                Log.i(TAG, "INIT sent, bridge active")
-            } catch (e: Exception) {
-                handleTransportFailure(generation, "INIT write failed", e)
-            }
-        }.start()
+        // Start video pipeline
+        videoController?.start()
+
+        // Send INIT frame through shared queue (not direct write) to avoid races.
+        usbTxQueue?.offer(INIT_FRAME, "init")
+        updateNotification("running", bridgeStatusText(0))
+        Log.i(TAG, "INIT enqueued, bridge active")
 
         readerThread = Thread { usbReaderLoop(generation) }
         readerThread?.start()
@@ -184,6 +195,7 @@ class AoABridgeService : Service(), UsbSessionListener {
 
     private fun usbReaderLoop(generation: Int) {
         val buf = ByteArray(65536)
+        val videoCtrl = videoController
         tcpServer?.let { server ->
             while (readerRunning && generation == sessionGeneration) {
                 try {
@@ -202,7 +214,13 @@ class AoABridgeService : Service(), UsbSessionListener {
                         }
                     }
                     for (frame in result.frames) {
-                        server.broadcastAoAFrame(frame.rawFrame)
+                        if (frame.type == 0x06) {
+                            // Video payload — phone owns it, do NOT forward to companion.
+                            videoCtrl?.onAoAVideoPayload(frame.payload)
+                        } else {
+                            // Control/telemetry — forward to companion as before.
+                            server.broadcastAoAFrame(frame.rawFrame)
+                        }
                     }
                 } catch (e: Exception) {
                     handleTransportFailure(generation, "USB read failed", e)
@@ -213,12 +231,19 @@ class AoABridgeService : Service(), UsbSessionListener {
     }
 
     private fun usbWriterLoop(generation: Int) {
+        val txQueue = usbTxQueue
         tcpServer?.let { server ->
             while (writerRunning && generation == sessionGeneration) {
                 try {
-                    val frames = server.getPendingFrames()
-                    for (frame in frames) {
-                        val wrapped = server.framing.wrapAoA(frame)
+                    // 1. Drain companion-originated frames into shared queue.
+                    val companionFrames = server.getPendingFrames()
+                    for (frame in companionFrames) {
+                        txQueue?.offer(frame, "companion")
+                    }
+                    // 2. Drain shared queue (companion + local + heartbeat).
+                    val items = txQueue?.drain() ?: continue
+                    for (item in items) {
+                        val wrapped = server.framing.wrapAoA(item.inner)
                         outputStream?.write(wrapped)
                         outputStream?.flush()
                         lastTxTime = System.currentTimeMillis()
@@ -236,14 +261,14 @@ class AoABridgeService : Service(), UsbSessionListener {
     }
 
     private fun heartbeatLoop(generation: Int) {
+        val txQueue = usbTxQueue
         while (heartbeatRunning && generation == sessionGeneration) {
             try {
                 Thread.sleep(2000)
                 val elapsed = System.currentTimeMillis() - lastTxTime
                 if (elapsed > 1500) {
-                    val heartbeat = tcpServer?.framing?.wrapAoA(ByteArray(0)) ?: continue
-                    outputStream?.write(heartbeat)
-                    outputStream?.flush()
+                    // Enqueue heartbeat through shared queue instead of direct USB write.
+                    txQueue?.offer(ByteArray(0), "heartbeat")
                 }
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
@@ -280,6 +305,10 @@ class AoABridgeService : Service(), UsbSessionListener {
         readerRunning = false
         writerRunning = false
         heartbeatRunning = false
+        // Stop video pipeline before closing streams.
+        videoController?.stop()
+        videoController = null
+        usbTxQueue = null
         try { inputStream?.close() } catch (_: Exception) {}
         try { outputStream?.close() } catch (_: Exception) {}
         inputStream = null
@@ -313,27 +342,29 @@ class AoABridgeService : Service(), UsbSessionListener {
         return "Bridge active, $clientCount client${if (clientCount != 1) "s" else ""}"
     }
 
-    private fun publishStatus(state: String, text: String) {
+    private fun publishStatus(state: String, text: String, rtspUri: String? = null) {
         latestStatus = text
         latestState = state
+        latestRtspUri = rtspUri
         val intent = Intent(ACTION_STATUS_UPDATE).apply {
             putExtra(EXTRA_STATUS_TEXT, text)
             putExtra(EXTRA_STATUS_STATE, state)
             putExtra(EXTRA_CLIENT_COUNT, latestClientCount)
             putExtra(EXTRA_ACCESSORY_NAME, latestAccessoryName)
+            if (rtspUri != null) putExtra(EXTRA_RTSP_URI, rtspUri)
             setPackage(packageName)
         }
         sendBroadcast(intent)
     }
 
-    private fun updateNotification(state: String, text: String) {
-        publishStatus(state, text)
-        notification = buildNotification(text)
+    private fun updateNotification(state: String, text: String, rtspUri: String? = null) {
+        publishStatus(state, text, rtspUri)
+        notification = buildNotification(text, rtspUri)
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIFICATION_ID, notification!!)
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun buildNotification(text: String, rtspUri: String? = null): Notification {
         val stopIntent = Intent(this, AoABridgeService::class.java).apply {
             action = ACTION_STOP
         }
@@ -341,12 +372,15 @@ class AoABridgeService : Service(), UsbSessionListener {
             this, 0, stopIntent,
             android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("AoA Bridge")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_manage)
             .setOngoing(true)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
-            .build()
+        if (rtspUri != null) {
+            builder.setSubText(rtspUri)
+        }
+        return builder.build()
     }
 }
