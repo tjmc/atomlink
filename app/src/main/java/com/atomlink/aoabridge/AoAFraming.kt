@@ -57,13 +57,21 @@ class AoAFraming {
     }
 
     fun inferAoAType(inner: ByteArray): Int {
-        if (inner.size >= 7 && inner[0].toInt() and 0xFF == 0xFF &&
+        if (inner.size >= 6 && inner[0].toInt() and 0xFF == 0xFF &&
             inner[1].toInt() and 0xFF == 0xFD) {
             val cmd = ((inner[4].toInt() and 0xFF) shl 0) or
                 ((inner[5].toInt() and 0xFF) shl 8)
-            val subCmd = inner[6].toInt() and 0xFF
-            if (cmd == 0x1200 && subCmd in intArrayOf(0x16, 0x1A, 0x50, 0x51, 0x52, 0x53, 0x6E, 0x73, 0x80, 0x81, 0x84, 0xD8, 0xD9)) {
-                return 0x15
+            // FPV/RF baseband commands (0x16xx) use AoA type 0x16.
+            // Matches stock app: l12.m32491a() creates g13 with typeByte=22 (0x16)
+            // for all 0x16xx commands (set MACs, start pairing, freq sweep, etc.).
+            if (cmd and 0xFF00 == 0x1600) {
+                return 0x16
+            }
+            if (inner.size >= 7) {
+                val subCmd = inner[6].toInt() and 0xFF
+                if (cmd == 0x1200 && subCmd in intArrayOf(0x16, 0x1A, 0x50, 0x51, 0x52, 0x53, 0x6E, 0x73, 0x80, 0x81, 0x84, 0xD8, 0xD9)) {
+                    return 0x15
+                }
             }
         }
         return 0x14

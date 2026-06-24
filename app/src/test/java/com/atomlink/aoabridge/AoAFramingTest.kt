@@ -157,6 +157,44 @@ class AoAFramingTest {
     }
 
     @Test
+    fun testInferFpvTypeSetMacs() {
+        // cmd=0x1611 (set MACs) — drone switching frame
+        // fffd0c00111666000000e5156765009f
+        val inner = byteArrayOf(
+            0xFF.toByte(), 0xFD.toByte(), 0x0C.toByte(), 0x00.toByte(),
+            0x11.toByte(), 0x16.toByte(),  // cmd = 0x1611 (LE)
+            0x66.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(),  // local_mac
+            0xE5.toByte(), 0x15.toByte(), 0x67.toByte(), 0x65.toByte(),  // ap_mac
+            0x00.toByte(),  // trailing 0x00
+            0x9F.toByte()   // checksum
+        )
+        assertEquals(0x16, framing.inferAoAType(inner))
+    }
+
+    @Test
+    fun testInferFpvTypeStartPair() {
+        // cmd=0x1603 (start pairing) — drone switching frame
+        // fffd0300031616
+        val inner = byteArrayOf(
+            0xFF.toByte(), 0xFD.toByte(), 0x03.toByte(), 0x00.toByte(),
+            0x03.toByte(), 0x16.toByte(),  // cmd = 0x1603 (LE)
+            0x16.toByte()   // checksum
+        )
+        assertEquals(0x16, framing.inferAoAType(inner))
+    }
+
+    @Test
+    fun testInferFpvTypeOtherCmds() {
+        // Other 0x16xx commands (e.g. 0x1601 freq sweep) also use type 0x16
+        val inner = byteArrayOf(
+            0xFF.toByte(), 0xFD.toByte(), 0x03.toByte(), 0x00.toByte(),
+            0x01.toByte(), 0x16.toByte(),  // cmd = 0x1601 (LE)
+            0x00.toByte()
+        )
+        assertEquals(0x16, framing.inferAoAType(inner))
+    }
+
+    @Test
     fun testInferenceNonMatchingStart() {
         val nonMatching = byteArrayOf(0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06)
         assertEquals(0x14, framing.inferAoAType(nonMatching))
