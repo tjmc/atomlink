@@ -2,12 +2,15 @@ package com.atomlink.aoabridge
 
 import android.content.Context
 import android.util.Log
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 
 class TcpBridgeServer(
     private val context: Context,
@@ -31,7 +34,9 @@ class TcpBridgeServer(
     data class ClientHandle(
         val socket: Socket,
         val outputStream: OutputStream,
-        val inputStream: InputStream
+        val inputStream: InputStream,
+        val outQueue: ConcurrentLinkedQueue<ByteArray> = ConcurrentLinkedQueue(),
+        val writerRunning: AtomicBoolean = AtomicBoolean(true)
     )
 
     fun start() {
@@ -84,11 +89,40 @@ class TcpBridgeServer(
         }
         onClientCountChanged?.invoke(clients.size)
         Thread { readFromClient(handle) }.start()
+        Thread { writeLoop(handle) }.start()
+    }
+
+    /**
+     * Non-blocking outbound writer thread per client.
+     * Drains frames from [handle.outQueue] and writes them to the socket.
+     * This decouples broadcast writes from the USB reader thread.
+     */
+    private fun writeLoop(handle: ClientHandle) {
+        try {
+            while (handle.writerRunning.get()) {
+                val frame = handle.outQueue.poll()
+                if (frame == null) {
+                    Thread.sleep(5)
+                    continue
+                }
+                try {
+                    handle.outputStream.write(frame)
+                    handle.outputStream.flush()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Client write error: ${e.message}")
+                    handle.writerRunning.set(false)
+                    removeClient(handle)
+                    break
+                }
+            }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     private fun readFromClient(handle: ClientHandle) {
         val readBuffer = ByteArray(65536)
-        var pending = ByteArray(0)
+        val pending = ByteArrayOutputStream()
         try {
             while (running) {
                 val count = handle.inputStream.read(readBuffer)
@@ -99,19 +133,27 @@ class TcpBridgeServer(
                 if (count == 0) {
                     continue
                 }
-                pending += readBuffer.copyOf(count)
-                while (pending.size >= 4) {
-                    val frameLen = ByteBuffer.wrap(pending, 0, 4).int
+                pending.write(readBuffer, 0, count)
+                while (true) {
+                    val buf = pending.toByteArray()
+                    if (buf.size < 4) break
+                    val frameLen = ByteBuffer.wrap(buf, 0, 4).int
                     if (frameLen <= 0 || frameLen > 10000) {
                         Log.w(TAG, "Invalid frame length: $frameLen, skipping one byte")
-                        pending = pending.copyOfRange(1, pending.size)
+                        // Skip one byte: drain it from the ByteArrayOutputStream
+                        val tmp = buf.copyOfRange(1, buf.size)
+                        pending.reset()
+                        pending.write(tmp)
                         continue
                     }
-                    if (pending.size < 4 + frameLen) {
-                        break
+                    if (buf.size < 4 + frameLen) break
+                    val frame = buf.copyOfRange(4, 4 + frameLen)
+                    // Advance past consumed bytes
+                    val remaining = buf.copyOfRange(4 + frameLen, buf.size)
+                    pending.reset()
+                    if (remaining.isNotEmpty()) {
+                        pending.write(remaining)
                     }
-                    val frame = pending.copyOfRange(4, 4 + frameLen)
-                    pending = pending.copyOfRange(4 + frameLen, pending.size)
                     synchronized(queueLock) {
                         if (clientQueue.size < MAX_QUEUE_SIZE) {
                             clientQueue.add(frame)
@@ -127,20 +169,16 @@ class TcpBridgeServer(
         }
     }
 
+    /**
+     * Enqueue a frame for broadcast to all TCP clients.
+     * Non-blocking — each client has its own writer thread draining from [ClientHandle.outQueue].
+     */
     fun broadcastAoAFrame(frame: ByteArray) {
-        val dead = mutableListOf<ClientHandle>()
         synchronized(clients) {
             clients.forEach { handle ->
-                try {
-                    handle.outputStream.write(frame)
-                    handle.outputStream.flush()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Broadcast write error: ${e.message}")
-                    dead.add(handle)
-                }
+                handle.outQueue.offer(frame)
             }
         }
-        dead.forEach { removeClient(it) }
     }
 
     fun getPendingFrames(): List<ByteArray> {
@@ -150,6 +188,7 @@ class TcpBridgeServer(
     }
 
     private fun removeClient(handle: ClientHandle) {
+        handle.writerRunning.set(false)
         synchronized(clients) {
             clients.remove(handle)
         }

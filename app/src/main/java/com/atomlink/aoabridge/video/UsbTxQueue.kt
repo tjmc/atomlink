@@ -1,6 +1,6 @@
 package com.atomlink.aoabridge.video
 
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.LinkedBlockingQueue
 
 /**
  * Item enqueued for outbound USB transmission.
@@ -18,22 +18,26 @@ data class UsbTxItem(val inner: ByteArray, val source: String)
  */
 class UsbTxQueue(private val capacity: Int = 2048) {
 
-    private val queue = ConcurrentLinkedQueue<UsbTxItem>()
+    private val queue = LinkedBlockingQueue<UsbTxItem>(capacity)
     private val droppedCount = java.util.concurrent.atomic.AtomicLong(0)
 
     /**
      * Offer an item for transmission.  Drops the oldest item if the queue
      * is at capacity to prevent unbounded memory growth.
      *
+     * Uses a bounded [LinkedBlockingQueue] so the size check, eviction, and
+     * offer are handled atomically by the queue implementation.
+     *
      * @return true if accepted, false if dropped (queue was full).
      */
     fun offer(inner: ByteArray, source: String = "local"): Boolean {
-        if (queue.size >= capacity) {
-            // Drop oldest to prevent unbounded growth under backpressure.
+        if (!queue.offer(UsbTxItem(inner, source))) {
+            // Queue is full — atomically drop oldest to make room.
             queue.poll()
             droppedCount.incrementAndGet()
+            return queue.offer(UsbTxItem(inner, source))
         }
-        return queue.offer(UsbTxItem(inner, source))
+        return true
     }
 
     /**

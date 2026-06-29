@@ -1,7 +1,6 @@
 package com.atomlink.aoabridge
 
 import android.app.Activity
-import android.app.ActivityManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -108,9 +107,9 @@ class MainActivity : Activity() {
     private fun appendLog(text: String) {
         val time = timeFormat.format(java.util.Date())
         eventLog.append("$time $text\n")
-        val text = eventLog.text
-        if (text.count { it == '\n' } > 50) {
-            val lines = text.trimEnd('\n').split("\n").drop(10)
+        val logText = eventLog.text
+        if (logText.count { it == '\n' } > 50) {
+            val lines = logText.trimEnd('\n').split("\n").drop(10)
             eventLog.text = lines.joinToString("\n", postfix = "\n")
         }
     }
@@ -126,12 +125,6 @@ class MainActivity : Activity() {
     }
 
     private fun isServiceRunning(): Boolean {
-        val serviceManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        for (service in serviceManager.getRunningServices(Int.MAX_VALUE)) {
-            if (AoABridgeService::class.java.name == service.service.className) {
-                return true
-            }
-        }
-        return false
+        return AoABridgeService.isRunning
     }
 }

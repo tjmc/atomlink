@@ -59,6 +59,7 @@ class AoAFraming {
     fun inferAoAType(inner: ByteArray): Int {
         if (inner.size >= 6 && inner[0].toInt() and 0xFF == 0xFF &&
             inner[1].toInt() and 0xFF == 0xFD) {
+            // Little-endian command word at offset 4 (Slink ff fd header).
             val cmd = ((inner[4].toInt() and 0xFF) shl 0) or
                 ((inner[5].toInt() and 0xFF) shl 8)
 

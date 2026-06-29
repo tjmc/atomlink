@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import com.atomlink.aoabridge.UsbAccessorySession.UsbSessionListener
 import com.atomlink.aoabridge.video.PhoneVideoController
 import com.atomlink.aoabridge.video.UsbTxQueue
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 
@@ -36,6 +37,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         @Volatile var latestState = "idle"
         @Volatile var latestClientCount = 0
         @Volatile var latestAccessoryName: String? = null
+        @Volatile var isRunning = false
         private const val TAG = "AoABridgeService"
         val INIT_FRAME = byteArrayOf(
             0xFE.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x12.toByte(),
@@ -60,7 +62,6 @@ class AoABridgeService : Service(), UsbSessionListener {
     @Volatile private var heartbeatRunning = false
     @Volatile private var sessionGeneration = 0
 
-    private var readerAccum = ByteArray(0)
     private var lastTxTime = 0L
     private var usbTxQueue: UsbTxQueue? = null
     private var videoController: PhoneVideoController? = null
@@ -87,6 +88,7 @@ class AoABridgeService : Service(), UsbSessionListener {
 
         usbSession = UsbAccessorySession(this, this)
         usbSession?.discoverAndRequestPermission()
+        isRunning = true
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -129,6 +131,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         }
         wifiLock = null
         publishStatus("stopped", "Stopped")
+        isRunning = false
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
@@ -141,7 +144,6 @@ class AoABridgeService : Service(), UsbSessionListener {
             stopBridgeLocked(null)
             this.inputStream = inputStream
             this.outputStream = outputStream
-            readerAccum = ByteArray(0)
             usbTxQueue = UsbTxQueue()
             videoController = PhoneVideoController(
                 context = this,
@@ -196,6 +198,7 @@ class AoABridgeService : Service(), UsbSessionListener {
     private fun usbReaderLoop(generation: Int) {
         val buf = ByteArray(65536)
         val videoCtrl = videoController
+        val accum = ByteArrayOutputStream()
         tcpServer?.let { server ->
             while (readerRunning && generation == sessionGeneration) {
                 try {
@@ -204,13 +207,16 @@ class AoABridgeService : Service(), UsbSessionListener {
                         handleTransportFailure(generation, "USB stream closed")
                         break
                     }
-                    readerAccum += buf.copyOf(n)
-                    val result = server.framing.parseBuffer(readerAccum)
+                    accum.write(buf, 0, n)
+                    val data = accum.toByteArray()
+                    val result = server.framing.parseBuffer(data)
                     if (result.consumedBytes > 0) {
-                        readerAccum = if (result.consumedBytes >= readerAccum.size) {
-                            ByteArray(0)
+                        if (result.consumedBytes >= data.size) {
+                            accum.reset()
                         } else {
-                            readerAccum.copyOfRange(result.consumedBytes, readerAccum.size)
+                            val remaining = data.copyOfRange(result.consumedBytes, data.size)
+                            accum.reset()
+                            accum.write(remaining)
                         }
                     }
                     for (frame in result.frames) {
@@ -318,7 +324,6 @@ class AoABridgeService : Service(), UsbSessionListener {
         heartbeatThread = null
         tcpServer?.stop()
         tcpServer = null
-        readerAccum = ByteArray(0)
         if (reason != null) {
             Log.i(TAG, reason)
         }

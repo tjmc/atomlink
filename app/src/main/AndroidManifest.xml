@@ -47,7 +47,7 @@
 
         <receiver
             android:name=".UsbPermissionReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="com.atomlink.aoabridge.USB_PERMISSION" />
             </intent-filter>

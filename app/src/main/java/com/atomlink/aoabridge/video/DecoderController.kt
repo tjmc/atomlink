@@ -60,6 +60,11 @@ class DecoderController(
     @Volatile private var cachedPps: ByteArray? = null
     @Volatile private var cachedVps: ByteArray? = null
 
+    // Speculative caches — used before codec family is detected.
+    @Volatile private var specSps: ByteArray? = null
+    @Volatile private var specPps: ByteArray? = null
+    @Volatile private var specVps: ByteArray? = null
+
     // MediaCodec instance.
     private var codec: MediaCodec? = null
     private var codecInitialized = false
@@ -178,12 +183,22 @@ class DecoderController(
                 if (detected != null) {
                     if (sourceCodec == null) {
                         sourceCodec = detected
+                        // Commit any speculative param sets captured before detection.
+                        if (specSps != null) cachedSps = specSps
+                        if (specPps != null) cachedPps = specPps
+                        if (specVps != null) cachedVps = specVps
+                        specSps = null
+                        specPps = null
+                        specVps = null
                         Log.i(TAG, "Source codec detected: $detected (${currentWidth}x${currentHeight})")
                     } else if (detected != sourceCodec) {
                         // Codec changed — clear stale cached param sets.
                         cachedVps = null
                         cachedSps = null
                         cachedPps = null
+                        specVps = null
+                        specSps = null
+                        specPps = null
                         sourceCodec = detected
                         Log.i(TAG, "Source codec changed to: $detected (${currentWidth}x${currentHeight})")
                     }
@@ -224,35 +239,36 @@ class DecoderController(
                     }
                 }
                 null -> {
-                    // Before codec detection settles, try both families opportunistically.
+                    // Before codec detection settles, cache into speculative fields
+                    // to avoid mixing H.264 and H.265 param sets in shared caches.
                     NalInspector.extractNalByKind(frame.nalBytes, NalKind.H264_SPS)?.let {
-                        if (!it.contentEquals(cachedSps)) {
-                            cachedSps = it
-                            Log.d(TAG, "Cached H.264 SPS (${it.size} bytes)")
+                        if (!it.contentEquals(specSps)) {
+                            specSps = it
+                            Log.d(TAG, "Speculative H.264 SPS (${it.size} bytes)")
                         }
                     }
                     NalInspector.extractNalByKind(frame.nalBytes, NalKind.H264_PPS)?.let {
-                        if (!it.contentEquals(cachedPps)) {
-                            cachedPps = it
-                            Log.d(TAG, "Cached H.264 PPS (${it.size} bytes)")
+                        if (!it.contentEquals(specPps)) {
+                            specPps = it
+                            Log.d(TAG, "Speculative H.264 PPS (${it.size} bytes)")
                         }
                     }
                     NalInspector.extractNalByKind(frame.nalBytes, NalKind.H265_VPS)?.let {
-                        if (!it.contentEquals(cachedVps)) {
-                            cachedVps = it
-                            Log.d(TAG, "Cached H.265 VPS (${it.size} bytes)")
+                        if (!it.contentEquals(specVps)) {
+                            specVps = it
+                            Log.d(TAG, "Speculative H.265 VPS (${it.size} bytes)")
                         }
                     }
                     NalInspector.extractNalByKind(frame.nalBytes, NalKind.H265_SPS)?.let {
-                        if (!it.contentEquals(cachedSps)) {
-                            cachedSps = it
-                            Log.d(TAG, "Cached H.265 SPS (${it.size} bytes)")
+                        if (!it.contentEquals(specSps)) {
+                            specSps = it
+                            Log.d(TAG, "Speculative H.265 SPS (${it.size} bytes)")
                         }
                     }
                     NalInspector.extractNalByKind(frame.nalBytes, NalKind.H265_PPS)?.let {
-                        if (!it.contentEquals(cachedPps)) {
-                            cachedPps = it
-                            Log.d(TAG, "Cached H.265 PPS (${it.size} bytes)")
+                        if (!it.contentEquals(specPps)) {
+                            specPps = it
+                            Log.d(TAG, "Speculative H.265 PPS (${it.size} bytes)")
                         }
                     }
                 }
