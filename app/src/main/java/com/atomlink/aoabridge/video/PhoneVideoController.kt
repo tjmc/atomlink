@@ -70,9 +70,9 @@ class PhoneVideoController(
         // 3. Decoder controller is NOT started yet — wait for first h12 frame
         //    to get actual stream dimensions before creating encoder + GL relay.
 
-        // 4. Bootstrap preview — send codec-select + liveview params to drone.
+        // 4. Bootstrap preview — prefer H.264 for reliability.
         bootstrapper = PreviewBootstrapper(txQueue)
-        bootstrapper?.bootstrap(preferH265 = true)
+        bootstrapper?.bootstrap(preferH265 = false)
 
         Log.i(TAG, "Video controller started, waiting for stream dimensions")
         onStatus("video_waiting", "Waiting for video stream", null)

@@ -171,11 +171,22 @@ class DecoderController(
 
             if (frame == null) continue
 
-            // Detect codec from first NAL byte.
-            if (sourceCodec == null) {
-                sourceCodec = NalInspector.detectCodec(frame.nalBytes)
-                if (sourceCodec != null) {
-                    Log.i(TAG, "Source codec detected: $sourceCodec (${currentWidth}x${currentHeight})")
+            // Detect or re-detect source codec from NAL bytes.
+            // Re-detection handles stream restarts (e.g. after preview toggle).
+            if (sourceCodec == null || state == DecoderState.WAITING_FOR_PARAMS) {
+                val detected = NalInspector.detectCodec(frame.nalBytes)
+                if (detected != null) {
+                    if (sourceCodec == null) {
+                        sourceCodec = detected
+                        Log.i(TAG, "Source codec detected: $detected (${currentWidth}x${currentHeight})")
+                    } else if (detected != sourceCodec) {
+                        // Codec changed — clear stale cached param sets.
+                        cachedVps = null
+                        cachedSps = null
+                        cachedPps = null
+                        sourceCodec = detected
+                        Log.i(TAG, "Source codec changed to: $detected (${currentWidth}x${currentHeight})")
+                    }
                 }
             }
 

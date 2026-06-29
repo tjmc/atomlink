@@ -8,7 +8,7 @@ import java.nio.ByteOrder
  * Parsed h12 video frame from the AoA type=0x06 payload stream.
  *
  * The h12 format is a proprietary container used by the RC firmware to wrap
- * Annex-B NAL unit data.  Each frame has a 20-byte header followed by the
+ * Annex-B NAL unit data.  Each frame has a 24-byte header followed by the
  * raw NAL payload (which may contain multiple NAL units with 00 00 00 01
  * start codes preserved).
  */
@@ -32,15 +32,16 @@ data class H12Frame(
  *
  * Port of the Python parser from `android_app/app/src/main/python/android_bridge.py`.
  *
- * Protocol (h12 header, 20 bytes):
+ * Protocol (h12 header, 24 bytes):
  *   offset 0:  frame marker `CC BB AA FF` (little-endian 0xFFAABBCC)
- *   offset 4:  width (LE16)
- *   offset 6:  height (LE16)
+ *   offset 4:  resolution (LE32) — high 16 bits = width, low 16 bits = height
+ *   offset 8:  sequence number (LE16)
  *   offset 10: dataType (uint8)
  *   offset 11: intraFlag (uint8)
- *   offset 12: totalLen (LE32) — total frame size including header
- *   offset 16: payloadLen (LE32) — NAL payload size after header
- *   offset 20: NAL payload (payloadLen bytes, Annex-B format)
+ *   offset 12: totalLen (LE32) — size of H.264/H.265 payload
+ *   offset 16: payloadLen (LE32) — same as totalLen for complete frames
+ *   offset 20: checksum/misc (4 bytes)
+ *   offset 24: NAL payload (payloadLen bytes, Annex-B format)
  *
  * Rules:
  *  - Buffer capped at ~2 MB; overflow triggers clear + error count.
@@ -53,7 +54,7 @@ class H12FrameAssembler(
 
     companion object {
         private const val TAG = "H12FrameAssembler"
-        private const val HEADER_SIZE = 20
+        private const val HEADER_SIZE = 24
         private const val MARKER = 0xFFAABBCC.toInt()
         private const val MAX_BUFFER_SIZE = 2 * 1024 * 1024  // 2 MB
 
@@ -179,9 +180,8 @@ class H12FrameAssembler(
             return -1
         }
 
-        // Live streams observed on Atom 2 use totalLen == payloadLen.
-        // Older assumptions expected totalLen to include the 20-byte header.
-        // Accept both encodings.
+        // totalLen == payloadLen is the normal case — both encode NAL payload size.
+        // Also accept totalLen that includes the 24-byte header as a fallback.
         val frameLen = when {
             totalLen == payloadLen -> HEADER_SIZE + payloadLen
             totalLen >= HEADER_SIZE && totalLen - HEADER_SIZE == payloadLen -> totalLen

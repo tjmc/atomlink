@@ -10,11 +10,15 @@ import java.nio.ByteOrder
  * Ports the Python `build_liveview_param_frame` and `build_camera_function_frame`
  * from `atomlink/src/atomlink/video/forwarder.py` byte-for-byte.
  *
- * On startup, sends:
- *  1. CameraFunction frame (0x1200/0x16) — codec-select (H.265 or H.264 preview)
- *  2. LiveViewParams frame (0x1200/0xD8) — resolution/bitrate settings
+ * On startup, sends a stream-restart sequence:
+ *  1. CameraFunction(isPreviewOpen=false) — stop preview
+ *  2. LiveViewParams (0x1200/0xD8) — resolution/bitrate
+ *  3. CameraFunction(isPreviewOpen=true, isH265PreviewOpen=…) — restart preview
+ *  4. IDR request (0x1200/0xD9) — force fresh source keyframe
  *
- * Never sends 0xD9 (IDR request).
+ * The stop+restart is required because the drone only sends VPS/SPS/PPS
+ * at stream start. An IDR request alone does not cause parameter-set
+ * re-emission on this drone firmware.
  */
 class PreviewBootstrapper(private val txQueue: UsbTxQueue) {
 
@@ -27,26 +31,35 @@ class PreviewBootstrapper(private val txQueue: UsbTxQueue) {
      *
      * @param preferH265 If true, request H.265 source from the drone.
      */
-    fun bootstrap(preferH265: Boolean = true) {
+    fun bootstrap(preferH265: Boolean = false) {
         Log.i(TAG, "Bootstrapping preview (preferH265=$preferH265)")
 
-        // 1. Send CameraFunction codec-select frame
-        val cameraFuncFrame = buildCameraFunctionFrame(
-            isH265PreviewOpen = if (preferH265) true else false,
-            isH265Open = if (preferH265) true else false,
-        )
-        txQueue.offer(cameraFuncFrame, "video_bootstrap_camera_func")
-        Log.d(TAG, "Enqueued CameraFunction frame (${cameraFuncFrame.size} bytes)")
+        // 1. Stop preview to force a clean stream restart.
+        //    The drone only sends VPS/SPS/PPS at stream start.
+        val stopFrame = buildCameraFunctionFrame(isPreviewOpen = false)
+        txQueue.offer(stopFrame, "video_bootstrap_preview_off")
+        Log.d(TAG, "Enqueued preview-stop (${stopFrame.size}B)")
 
-        // 2. Send LiveViewParams frame
+        // 2. Send LiveViewParams.
         val liveviewFrame = buildLiveviewParamFrame(
-            h264Level = 0,
-            h264Rate = 5000,
-            h265Level = 0,
-            h265Rate = 5000,
+            h264Level = 0, h264Rate = 5000,
+            h265Level = 0, h265Rate = 5000,
         )
         txQueue.offer(liveviewFrame, "video_bootstrap_liveview")
-        Log.d(TAG, "Enqueued LiveViewParams frame (${liveviewFrame.size} bytes)")
+        Log.d(TAG, "Enqueued LiveViewParams (${liveviewFrame.size}B)")
+
+        // 3. Restart preview and request the preferred source codec.
+        val startFrame = buildCameraFunctionFrame(
+            isPreviewOpen = true,
+            isH265PreviewOpen = preferH265,
+        )
+        txQueue.offer(startFrame, "video_bootstrap_preview_on")
+        Log.d(TAG, "Enqueued preview-start (${startFrame.size}B)")
+
+        // 4. IDR request for fresh keyframe.
+        val idrFrame = buildIdrRequestFrame()
+        txQueue.offer(idrFrame, "video_bootstrap_idr")
+        Log.d(TAG, "Enqueued IDR (${idrFrame.size}B)")
     }
 
     /**
@@ -72,14 +85,40 @@ class PreviewBootstrapper(private val txQueue: UsbTxQueue) {
         }.array()
 
         // Slink frame: [FF FD][len:2 LE][cmd:2 LE 0x1200][sub:1 0xD8][payload]
-        val frameWithoutChecksum = ByteBuffer.allocate(2 + 2 + 2 + 1 + payload.size).apply {
-            put(0xFF.toByte())
-            put(0xFD.toByte())
-            putShort((payload.size + 4).toShort())  // len = cmd(2) + sub(1) + payload(N)
-            putShort(0x1200.toShort())              // cmd
-            put(0xD8.toByte())                      // sub
-            put(payload)
+        val frameWithoutChecksum = ByteBuffer.allocate(2 + 2 + 2 + 1 + payload.size)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .apply {
+                put(0xFF.toByte())
+                put(0xFD.toByte())
+                putShort((payload.size + 4).toShort())  // len = cmd(2) + sub(1) + payload(N)
+                putShort(0x1200.toShort())              // cmd
+                put(0xD8.toByte())                      // sub
+                put(payload)
+            }.array()
+
+        val checksum = slinkChecksum(frameWithoutChecksum)
+        return ByteBuffer.allocate(frameWithoutChecksum.size + 1).apply {
+            put(frameWithoutChecksum)
+            put(checksum.toByte())
         }.array()
+    }
+
+    /**
+     * Build an IDR request Slink frame (cmd=0x1200, sub=0xD9).
+     *
+     * Matches the known working reference: ff fd 04 00 00 12 d9 cf
+     * See atom_docs/docs/knowledge/08_video.md and 15_cmd_1200_subcommands.md.
+     */
+    fun buildIdrRequestFrame(): ByteArray {
+        val frameWithoutChecksum = ByteBuffer.allocate(2 + 2 + 2 + 1)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .apply {
+                put(0xFF.toByte())
+                put(0xFD.toByte())
+                putShort(4)
+                putShort(0x1200.toShort())
+                put(0xD9.toByte())
+            }.array()
 
         val checksum = slinkChecksum(frameWithoutChecksum)
         return ByteBuffer.allocate(frameWithoutChecksum.size + 1).apply {
@@ -182,14 +221,16 @@ class PreviewBootstrapper(private val txQueue: UsbTxQueue) {
         )
 
         // Slink frame: [FF FD][len:2 LE][cmd:2 LE 0x1200][sub:1 0x16][payload]
-        val frameWithoutChecksum = ByteBuffer.allocate(2 + 2 + 2 + 1 + payload.size).apply {
-            put(0xFF.toByte())
-            put(0xFD.toByte())
-            putShort((payload.size + 4).toShort())  // len
-            putShort(0x1200.toShort())              // cmd
-            put(0x16.toByte())                      // sub
-            put(payload)
-        }.array()
+        val frameWithoutChecksum = ByteBuffer.allocate(2 + 2 + 2 + 1 + payload.size)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .apply {
+                put(0xFF.toByte())
+                put(0xFD.toByte())
+                putShort((payload.size + 4).toShort())  // len
+                putShort(0x1200.toShort())              // cmd
+                put(0x16.toByte())                      // sub
+                put(payload)
+            }.array()
 
         val checksum = slinkChecksum(frameWithoutChecksum)
         return ByteBuffer.allocate(frameWithoutChecksum.size + 1).apply {
