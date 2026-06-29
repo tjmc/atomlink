@@ -9,7 +9,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 class TcpBridgeServer(
@@ -21,6 +21,7 @@ class TcpBridgeServer(
     companion object {
         private const val TAG = "TcpBridgeServer"
         private const val MAX_QUEUE_SIZE = 1000
+        private const val CLIENT_OUT_QUEUE_CAP = 500
     }
 
     var onClientCountChanged: ((Int) -> Unit)? = null
@@ -35,7 +36,7 @@ class TcpBridgeServer(
         val socket: Socket,
         val outputStream: OutputStream,
         val inputStream: InputStream,
-        val outQueue: ConcurrentLinkedQueue<ByteArray> = ConcurrentLinkedQueue(),
+        val outQueue: LinkedBlockingQueue<ByteArray> = LinkedBlockingQueue(CLIENT_OUT_QUEUE_CAP),
         val writerRunning: AtomicBoolean = AtomicBoolean(true)
     )
 
@@ -49,6 +50,7 @@ class TcpBridgeServer(
         serverSocket?.close()
         synchronized(clients) {
             clients.forEach {
+                it.writerRunning.set(false)
                 it.socket.close()
             }
             clients.clear()
@@ -93,17 +95,17 @@ class TcpBridgeServer(
     }
 
     /**
-     * Non-blocking outbound writer thread per client.
-     * Drains frames from [handle.outQueue] and writes them to the socket.
-     * This decouples broadcast writes from the USB reader thread.
+     * Blocking outbound writer thread per client.
+     * Uses [LinkedBlockingQueue.take] to wait for frames, avoiding poll+sleep spin.
+     * Decouples broadcast writes from the USB reader thread.
      */
     private fun writeLoop(handle: ClientHandle) {
         try {
             while (handle.writerRunning.get()) {
-                val frame = handle.outQueue.poll()
-                if (frame == null) {
-                    Thread.sleep(5)
-                    continue
+                val frame = try {
+                    handle.outQueue.take()
+                } catch (_: InterruptedException) {
+                    break
                 }
                 try {
                     handle.outputStream.write(frame)
@@ -176,7 +178,11 @@ class TcpBridgeServer(
     fun broadcastAoAFrame(frame: ByteArray) {
         synchronized(clients) {
             clients.forEach { handle ->
-                handle.outQueue.offer(frame)
+                if (!handle.outQueue.offer(frame)) {
+                    // Bounded queue full — drop oldest frame to prevent OOM.
+                    handle.outQueue.poll()
+                    handle.outQueue.offer(frame)
+                }
             }
         }
     }
