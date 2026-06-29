@@ -70,9 +70,9 @@ class PhoneVideoController(
         // 3. Decoder controller is NOT started yet — wait for first h12 frame
         //    to get actual stream dimensions before creating encoder + GL relay.
 
-        // 4. Bootstrap preview — prefer H.264 for reliability.
+        // 4. Bootstrap preview — request H.265 source; phone transcodes to H.264 for RTSP.
         bootstrapper = PreviewBootstrapper(txQueue)
-        bootstrapper?.bootstrap(preferH265 = false)
+        bootstrapper?.bootstrap(preferH265 = true)
 
         Log.i(TAG, "Video controller started, waiting for stream dimensions")
         onStatus("video_waiting", "Waiting for video stream", null)
