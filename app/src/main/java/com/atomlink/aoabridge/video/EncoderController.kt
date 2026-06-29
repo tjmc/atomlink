@@ -65,6 +65,12 @@ class EncoderController(
     @Volatile private var syncFrameRequests = 0L
     @Volatile private var encoderInitCount = 0L
 
+    // Transcode-latency tracing: now - input PTS at encoder output.
+    @Volatile private var latencySamples = 0L
+    @Volatile private var latencySumUs = 0L
+    @Volatile private var latencyMinUs = Long.MAX_VALUE
+    @Volatile private var latencyMaxUs = 0L
+
     /**
      * Start the encoder: create MediaCodec, input surface, and dequeue thread.
      *
@@ -233,6 +239,23 @@ class EncoderController(
 
                             accessUnitsEmitted++
                             if (isKeyFrame) keyframesEmitted++
+
+                            // Measure transcode latency: input PTS was the frame's
+                            // receivedAtNs (nanoTime) flowing through the pipeline.
+                            val nowUs = System.nanoTime() / 1000
+                            val latUs = nowUs - info.presentationTimeUs
+                            if (latUs in 0..10_000_000L) {
+                                latencySamples++
+                                latencySumUs += latUs
+                                if (latUs < latencyMinUs) latencyMinUs = latUs
+                                if (latUs > latencyMaxUs) latencyMaxUs = latUs
+                            }
+                            if (accessUnitsEmitted % 150L == 0L && latencySamples > 0) {
+                                val avgMs = (latencySumUs / latencySamples) / 1000.0
+                                Log.i(TAG, "transcode_latency: avg=${String.format("%.1f", avgMs)}ms " +
+                                    "min=${latencyMinUs / 1000}ms max=${latencyMaxUs / 1000}ms " +
+                                    "(n=$latencySamples)")
+                            }
 
                             onAccessUnit(au)
                         }
