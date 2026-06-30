@@ -4,6 +4,7 @@ import android.util.Log
 import com.atomlink.aoabridge.mission.MissionItemIntLite
 import com.atomlink.aoabridge.mission.MissionMavlinkResponder
 import com.atomlink.aoabridge.telemetry.FlightStateLite
+import com.atomlink.aoabridge.telemetry.GeoTelemetryLite
 import com.atomlink.aoabridge.telemetry.GpsTelemetryLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.divpundir.mavlink.api.MavFrame
@@ -14,6 +15,9 @@ import com.divpundir.mavlink.connection.MavConnection
 import com.divpundir.mavlink.connection.udp.UdpServerMavConnection
 import com.divpundir.mavlink.definitions.ardupilotmega.ArdupilotmegaDialect
 import com.divpundir.mavlink.definitions.common.CommandAck
+import com.divpundir.mavlink.definitions.common.DistanceSensor
+import com.divpundir.mavlink.definitions.common.MavDistanceSensor
+import com.divpundir.mavlink.definitions.common.MavSensorOrientation
 import com.divpundir.mavlink.definitions.common.CommandLong
 import com.divpundir.mavlink.definitions.common.FileTransferProtocol
 import com.divpundir.mavlink.definitions.common.ExtendedSysState
@@ -659,6 +663,12 @@ class MavlinkUdpServer(
         telemetryScheduler.register("system_time", 1000) { conn, _ ->
             sendUnsignedV2Locked(conn, buildSystemTime())
         }
+
+        // DISTANCE_SENSOR (~10 Hz) — TOF downward-facing infrared
+        telemetryScheduler.register("distance_sensor", 100,
+            guard = { it.geo?.tofHeightM?.let { h -> h > 0 } == true }) { conn, snap ->
+            snap.geo?.let { sendUnsignedV2Locked(conn, buildDistanceSensor(it)) }
+        }
     }
 
     // -- HOME_POSITION --
@@ -713,6 +723,26 @@ class MavlinkUdpServer(
     }
 
     // -- SYSTEM_TIME --
+    // -- DISTANCE_SENSOR --
+    // Mirrors tx.py:emit_distance_sensor (infrared, downward-facing TOF).
+    private fun buildDistanceSensor(geo: GeoTelemetryLite): DistanceSensor {
+        val currentDistanceMm = (geo.tofHeightM * 1000).roundToInt()
+        return DistanceSensor {
+            timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
+            minDistance = 200.toUShort()   // typical TOF near limit (mm)
+            maxDistance = 10000.toUShort() // typical TOF range (mm)
+            this.currentDistance = currentDistanceMm.toUShort()
+            this.type = MavDistanceSensor.INFRARED.wrap()
+            id = 0.toUByte()
+            orientation = MavSensorOrientation.MAV_SENSOR_ROTATION_PITCH_90.wrap() // downward
+            covariance = 0.toUByte()  // unknown
+            horizontalFov = 0f      // unknown
+            verticalFov = 0f        // unknown
+            quaternion = listOf(0f, 0f, 0f, 0f)
+            signalQuality = 255.toUByte() // unknown
+        }
+    }
+
     private fun buildSystemTime(): SystemTime {
         val nowMs = System.currentTimeMillis()
         return SystemTime {
