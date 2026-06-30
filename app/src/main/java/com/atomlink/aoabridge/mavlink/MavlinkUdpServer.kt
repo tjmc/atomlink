@@ -674,7 +674,12 @@ class MavlinkUdpServer(
         frame: MavFrame<out MavMessage<*>>,
         message: CommandLong,
     ): Boolean {
-        if (!isForLocalTarget(message.targetSystem, message.targetComponent)) {
+        // Gate on owned components (autopilot/camera/gimbal), not just COMPONENT_ID.
+        // QGC addresses camera commands to comp 180 and gimbal commands to comp 187
+        // once it discovers those components from their heartbeats. Python's
+        // _handle_command_long only checks target_system; we additionally accept the
+        // specific component IDs this server emits heartbeats for.
+        if (!isForOwnedComponent(message.targetSystem, message.targetComponent)) {
             return false
         }
         return when (message.command.entry) {
@@ -1421,6 +1426,22 @@ class MavlinkUdpServer(
         return true
     }
 
+    /**
+     * Like [isForLocalTarget] but also accepts commands addressed to the camera
+     * (180) and gimbal (187) components this server emits heartbeats for. QGC
+     * sends camera/gimbal commands directly to those component IDs after
+     * discovering them, so the autopilot-only check would silently drop them.
+     */
+    private fun isForOwnedComponent(targetSystem: UByte, targetComponent: UByte): Boolean {
+        if (targetSystem != 0.toUByte() && targetSystem != SYSTEM_ID) {
+            return false
+        }
+        return targetComponent == 0.toUByte() ||
+            targetComponent == COMPONENT_ID ||
+            targetComponent == CAMERA_COMPONENT_ID ||
+            targetComponent == GIMBAL_COMPONENT_ID
+    }
+
     private fun zeroBytes(count: Int): List<UByte> = List(count) { 0u }
 
     private fun buildMissionResponderLocked(connection: MavConnection): MissionMavlinkResponder =
@@ -1513,10 +1534,17 @@ class MavlinkUdpServer(
                 }
             }
 
-            override fun sendCommandAck(targetSystem: UByte, targetComponent: UByte, command: MavCmd, result: MavResult) {
+            override fun sendCommandAck(
+                targetSystem: UByte,
+                targetComponent: UByte,
+                command: MavCmd,
+                result: MavResult,
+                sourceComponent: UByte,
+            ) {
                 synchronized(lock) {
                     if (activeConnection !== connection) return
-                    sendCommandAckLocked(connection, targetSystem, targetComponent, command, result)
+                    val source = if (sourceComponent == 0.toUByte()) COMPONENT_ID else sourceComponent
+                    sendCommandAckLocked(connection, targetSystem, targetComponent, command, result, source)
                 }
             }
         }

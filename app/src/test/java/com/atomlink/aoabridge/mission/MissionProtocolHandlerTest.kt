@@ -524,7 +524,7 @@ class MissionProtocolHandlerTest {
             val item: MissionItemIntLite,
             val missionType: MavMissionType,
         )
-        data class CommandAckCall(val targetSystem: UByte, val targetComponent: UByte, val command: MavCmd, val result: MavResult)
+        data class CommandAckCall(val targetSystem: UByte, val targetComponent: UByte, val command: MavCmd, val result: MavResult, val sourceComponent: UByte = 0u)
 
         val missionRequests = Collections.synchronizedList(mutableListOf<MissionRequestCall>())
         val requestedSeqs = Collections.synchronizedList(mutableListOf<Int>())
@@ -566,8 +566,8 @@ class MissionProtocolHandlerTest {
             sentMissionItems += MissionItemCall(targetSystem, targetComponent, item, missionType)
         }
 
-        override fun sendCommandAck(targetSystem: UByte, targetComponent: UByte, command: MavCmd, result: MavResult) {
-            commandAcks += CommandAckCall(targetSystem, targetComponent, command, result)
+        override fun sendCommandAck(targetSystem: UByte, targetComponent: UByte, command: MavCmd, result: MavResult, sourceComponent: UByte) {
+            commandAcks += CommandAckCall(targetSystem, targetComponent, command, result, sourceComponent)
         }
     }
 }

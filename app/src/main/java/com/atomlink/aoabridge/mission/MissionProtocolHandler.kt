@@ -42,7 +42,19 @@ interface MissionMavlinkResponder {
         item: MissionItemIntLite,
         missionType: MavMissionType = MavMissionType.MISSION,
     )
-    fun sendCommandAck(targetSystem: UByte, targetComponent: UByte, command: MavCmd, result: MavResult)
+    /**
+     * @param sourceComponent component the ACK should appear to originate from.
+     * `0u` (default) means the autopilot component. Camera/gimbal command ACKs
+     * must originate from the camera (180) / gimbal (187) component so QGC matches
+     * the ACK to the command it sent to that component.
+     */
+    fun sendCommandAck(
+        targetSystem: UByte,
+        targetComponent: UByte,
+        command: MavCmd,
+        result: MavResult,
+        sourceComponent: UByte = 0u,
+    )
 }
 
 interface MissionUploader {
@@ -111,6 +123,7 @@ class MissionProtocolHandler(
         private const val MODE_OVERRIDE_AUTO_MS = 10_000L
         private const val ARMED_OVERRIDE_ARM_MS = 30_000L
         private const val ARMED_OVERRIDE_DISARM_MS = 10_000L
+        private val CAMERA_COMPONENT_ID: UByte = 180u
     }
 
     fun onFrame(frame: MavFrame<out MavMessage<*>>, responder: MissionMavlinkResponder) {
@@ -378,14 +391,14 @@ class MissionProtocolHandler(
         // Python oracle: burst capture (total_images > 1) is unsupported
         if (isImage && java.lang.Float.isFinite(totalImages) && totalImages > 1f) {
             onStatus("Burst capture unsupported (count=${totalImages.toInt()})")
-            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.UNSUPPORTED)
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.UNSUPPORTED, CAMERA_COMPONENT_ID)
             return
         }
 
         val uploader = uploaderProvider()
         if (uploader == null) {
             onStatus("Camera capture rejected: uploader unavailable")
-            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.DENIED)
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.DENIED, CAMERA_COMPONENT_ID)
             return
         }
 
@@ -397,7 +410,7 @@ class MissionProtocolHandler(
             onStatus("Photo lapse interval=${intervalS}s")
             if (!uploader.enableCameraTrigger(intervalMs)) {
                 onStatus("Photo lapse failed: ${uploader.lastError ?: "unknown error"}")
-                responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.FAILED)
+                responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.FAILED, CAMERA_COMPONENT_ID)
                 return
             }
             success = uploader.takePhoto()
@@ -409,10 +422,10 @@ class MissionProtocolHandler(
 
         if (!success) {
             onStatus("$label capture failed: ${uploader.lastError ?: "unknown error"}")
-            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.FAILED)
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.FAILED, CAMERA_COMPONENT_ID)
         } else {
             onStatus("$label capture accepted")
-            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.ACCEPTED)
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
         }
     }
 
@@ -424,7 +437,7 @@ class MissionProtocolHandler(
         val uploader = uploaderProvider()
         if (uploader == null) {
             onStatus("Camera stop rejected: uploader unavailable")
-            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.DENIED)
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.DENIED, CAMERA_COMPONENT_ID)
             return
         }
 
@@ -434,10 +447,10 @@ class MissionProtocolHandler(
 
         if (!disableOk || !stopVideoOk) {
             onStatus("Camera stop failed: ${uploader.lastError ?: "unknown error"}")
-            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.FAILED)
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.FAILED, CAMERA_COMPONENT_ID)
         } else {
             onStatus("Camera stop accepted")
-            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.ACCEPTED)
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
         }
     }
 
