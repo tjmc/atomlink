@@ -18,7 +18,10 @@ class TelemetryScheduler {
         val callback: (MavConnection, TelemetrySnapshotLite) -> Unit,
         val guard: ((TelemetrySnapshotLite) -> Boolean)? = null,
     ) {
-        var lastEmitMs: Long = -Long.MAX_VALUE
+        // null = never emitted yet; first due tick always fires. Using a nullable
+        // sentinel (not a large negative Long) avoids 64-bit overflow when
+        // subtracting from a real System.currentTimeMillis() value.
+        var lastEmitMs: Long? = null
     }
 
     private val emitters = mutableListOf<ScheduledEmitter>()
@@ -49,7 +52,8 @@ class TelemetryScheduler {
      */
     fun tick(nowMs: Long, connection: MavConnection, snapshot: TelemetrySnapshotLite) {
         for (emitter in emitters) {
-            if (nowMs - emitter.lastEmitMs < emitter.intervalMs) continue
+            val last = emitter.lastEmitMs
+            if (last != null && nowMs - last < emitter.intervalMs) continue
             if (emitter.guard != null && !emitter.guard(snapshot)) continue
             try {
                 emitter.callback(connection, snapshot)
@@ -65,7 +69,7 @@ class TelemetryScheduler {
      */
     fun reset() {
         for (emitter in emitters) {
-            emitter.lastEmitMs = -Long.MAX_VALUE
+            emitter.lastEmitMs = null
         }
     }
 }

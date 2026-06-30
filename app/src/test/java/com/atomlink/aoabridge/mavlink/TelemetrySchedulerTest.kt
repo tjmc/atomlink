@@ -86,6 +86,30 @@ class TelemetrySchedulerTest {
     }
 
     @Test
+    fun `emitter fires on first tick with realistic wall-clock time`() {
+        // Regression: a large sentinel last-emit value used to overflow Long
+        // subtraction with real System.currentTimeMillis() and skip forever.
+        val scheduler = TelemetryScheduler()
+        var fired = false
+        scheduler.register("test", 200) { _, _ -> fired = true }
+        scheduler.tick(System.currentTimeMillis(), mockConnection(), dummySnapshot())
+        assertTrue(fired)
+    }
+
+    @Test
+    fun `rate-limiting works with realistic wall-clock time`() {
+        val scheduler = TelemetryScheduler()
+        var count = 0
+        val t0 = System.currentTimeMillis()
+        scheduler.register("test", 500) { _, _ -> count++ }
+        scheduler.tick(t0, mockConnection(), dummySnapshot())
+        scheduler.tick(t0 + 100, mockConnection(), dummySnapshot())
+        assertEquals(1, count)
+        scheduler.tick(t0 + 500, mockConnection(), dummySnapshot())
+        assertEquals(2, count)
+    }
+
+    @Test
     fun `multiple emitters fire independently`() {
         val scheduler = TelemetryScheduler()
         var a = 0

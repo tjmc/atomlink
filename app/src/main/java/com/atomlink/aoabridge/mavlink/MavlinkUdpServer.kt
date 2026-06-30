@@ -136,6 +136,9 @@ class MavlinkUdpServer(
             val connection = activeConnection ?: return
             try {
                 missionEvent?.let { sendMissionProgressEventLocked(connection, it) }
+                // Rate-limited telemetry emission at the (high) telemetry-snapshot rate,
+                // so registered sub-second intervals (e.g. 200ms) are honored.
+                telemetryScheduler.tick(System.currentTimeMillis(), connection, snapshot)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed sending MAVLink telemetry", e)
                 closeActiveConnectionLocked()
@@ -302,10 +305,6 @@ class MavlinkUdpServer(
                             val transitions = stateTransitionTracker.checkTransitions(latestSnapshot?.flightState)
                             for ((severity, text) in transitions) {
                                 sendUnsignedV2Locked(connection, stateTransitionTracker.buildStatustext(severity, text))
-                            }
-                            // Rate-limited telemetry emission
-                            latestSnapshot?.let { snap ->
-                                telemetryScheduler.tick(System.currentTimeMillis(), connection, snap)
                             }
                         } catch (e: Exception) {
                             Log.w(TAG, "UDP MAVLink heartbeat failed", e)
@@ -687,9 +686,10 @@ class MavlinkUdpServer(
         val climbRateMs = gps?.vertSpeedMs ?: 0.0
         return VfrHud {
             // Airspeed is not available from Potensic telemetry; use groundspeed as fallback.
-            airspeed = groundspeedMs.toFloat()
-            groundspeed = groundspeedMs.toFloat()
-            this.heading = ((headingDeg * 100.0).roundToInt() % 36000).toShort()
+            airspeed = kotlin.math.abs(groundspeedMs).toFloat()
+            groundspeed = kotlin.math.abs(groundspeedMs).toFloat()
+            // VFR_HUD.heading is degrees 0-360 (NOT centidegrees). Mirrors tx.py:emit_vfr_hud.
+            this.heading = (headingDeg.roundToInt() % 360).toShort()
             throttle = 0.toUShort()  // Potensic does not expose throttle percentage
             this.alt = altitudeM.toFloat()
             this.climb = climbRateMs.toFloat()
@@ -697,15 +697,17 @@ class MavlinkUdpServer(
     }
 
     // -- EXTENDED_SYS_STATE --
+    // Landed-state priority mirrors tx.py:emit_extended_sys_state.
     private fun buildExtendedSysState(flightState: FlightStateLite): ExtendedSysState {
         val landedState = when {
-            flightState.takingOff -> MavLandedState.TAKEOFF.wrap()
             flightState.landing -> MavLandedState.LANDING.wrap()
-            flightState.flying -> MavLandedState.IN_AIR.wrap()
-            else -> MavLandedState.ON_GROUND.wrap()
+            flightState.takingOff -> MavLandedState.TAKEOFF.wrap()
+            flightState.flying || flightState.returningHome -> MavLandedState.IN_AIR.wrap()
+            flightState.unlocked -> MavLandedState.ON_GROUND.wrap()
+            else -> MavLandedState.UNDEFINED.wrap()
         }
         return ExtendedSysState {
-            vtolState = MavVtolState.UNDEFINED.wrap()  // Not a VTOL
+            vtolState = MavVtolState.MC.wrap()  // Multicopter (matches Python)
             this.landedState = landedState
         }
     }
