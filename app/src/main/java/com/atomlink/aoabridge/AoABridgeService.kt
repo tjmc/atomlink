@@ -19,6 +19,7 @@ import com.atomlink.aoabridge.mission.MissionDebugJsonlLogger
 import com.atomlink.aoabridge.mission.MissionFrameSender
 import com.atomlink.aoabridge.mission.MissionProtocolHandler
 import com.atomlink.aoabridge.mission.MissionTelemetryLatch
+import com.atomlink.aoabridge.mission.WaypointProtocol
 import com.atomlink.aoabridge.mission.WaypointUploader
 import com.atomlink.aoabridge.remoteid.RemoteIdManager
 import com.atomlink.aoabridge.telemetry.TelemetryObserver
@@ -216,6 +217,7 @@ class AoABridgeService : Service(), UsbSessionListener {
                 onStatus = { text -> Log.i(TAG, text) },
             )
             remoteIdManager?.requestRead()
+            enqueueStartupFlightSettings()
             mavlinkJsonlLogger = try {
                 MavlinkJsonlLogger(filesDir).also {
                     Log.i(TAG, "MAVLink JSONL logging enabled: ${it.path}")
@@ -442,6 +444,33 @@ class AoABridgeService : Service(), UsbSessionListener {
         publishTelemetryText(composeTelemetryText(null))
         if (reason != null) {
             Log.i(TAG, reason)
+        }
+    }
+
+    /**
+     * Lift the drone's beginner-mode / safety altitude cap at startup.
+     *
+     * Beginner mode (and a low persisted limit_height) caps altitude to ~30m,
+     * which stalls waypoint missions whose waypoints sit at or above that cap:
+     * the aircraft climbs to ~29m, never reaches the waypoint altitude, the
+     * first leg never completes, and the mission clock never starts.
+     *
+     * Mirrors the Python bridge force write in
+     * src/atomlink/bridge/main.py (beginner_mode=off, limit=120m/500m).
+     */
+    private fun enqueueStartupFlightSettings() {
+        val frame = WaypointProtocol.buildFlightSettingsFrame(
+            limitHeight = 120,
+            limitDistance = 500,
+            returnHeight = 120,
+            beginnerMode = false,
+            speedMode = 1,
+        )
+        missionDebugLogger?.logTx(frame)
+        if (usbTxQueue?.offer(frame, "flight_settings") == true) {
+            Log.i(TAG, "Queued startup flight settings WRITE: beginner=off limit=120m/500m")
+        } else {
+            Log.w(TAG, "Failed to queue startup flight settings WRITE")
         }
     }
 
