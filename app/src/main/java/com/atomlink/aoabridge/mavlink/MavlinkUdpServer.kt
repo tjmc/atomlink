@@ -24,9 +24,12 @@ import com.divpundir.mavlink.definitions.common.MavResult
 import com.divpundir.mavlink.definitions.common.MavSysStatusSensor
 import com.divpundir.mavlink.definitions.common.MissionAck
 import com.divpundir.mavlink.definitions.common.MissionCount
+import com.divpundir.mavlink.definitions.common.MissionCurrent
 import com.divpundir.mavlink.definitions.common.MissionItemInt
+import com.divpundir.mavlink.definitions.common.MissionItemReached
 import com.divpundir.mavlink.definitions.common.MissionRequest
 import com.divpundir.mavlink.definitions.common.MissionRequestInt
+import com.divpundir.mavlink.definitions.common.MissionState
 import com.divpundir.mavlink.definitions.common.SysStatus
 import com.divpundir.mavlink.definitions.minimal.Heartbeat
 import com.divpundir.mavlink.definitions.minimal.MavAutopilot
@@ -63,6 +66,7 @@ class MavlinkUdpServer(
     private var heartbeatThread: Thread? = null
     private var openingConnection: MavConnection? = null
     private var activeConnection: MavConnection? = null
+    private val missionProgressTracker = MissionProgressTracker()
 
     fun start() {
         synchronized(lock) {
@@ -86,6 +90,7 @@ class MavlinkUdpServer(
             val connection = activeConnection ?: return
             try {
                 sendBasicTelemetryLocked(connection, snapshot)
+                sendMissionProgressLocked(connection, snapshot)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed sending MAVLink telemetry", e)
                 closeActiveConnectionLocked()
@@ -101,6 +106,7 @@ class MavlinkUdpServer(
         heartbeatThread = null
         latestSnapshot = null
         lastClientRxAtMs = 0L
+        missionProgressTracker.reset()
         closeActiveConnectionLocked()
         openingConnection?.let {
             try {
@@ -139,6 +145,7 @@ class MavlinkUdpServer(
                     }
                     activeConnection = connection
                     lastClientRxAtMs = System.currentTimeMillis()
+                    missionProgressTracker.reset()
                 }
                 publishStatus(
                     if (peer != null) {
@@ -150,7 +157,10 @@ class MavlinkUdpServer(
                 synchronized(lock) {
                     if (activeConnection === connection) {
                         sendHeartbeatLocked(connection, latestSnapshot)
-                        latestSnapshot?.let { sendBasicTelemetryLocked(connection, it) }
+                        latestSnapshot?.let {
+                            sendBasicTelemetryLocked(connection, it)
+                            sendMissionProgressLocked(connection, it)
+                        }
                     }
                 }
                 while (running) {
@@ -235,6 +245,7 @@ class MavlinkUdpServer(
         val connection = activeConnection
         activeConnection = null
         lastClientRxAtMs = 0L
+        missionProgressTracker.reset()
         connection?.let {
             try {
                 it.close()
@@ -384,6 +395,25 @@ class MavlinkUdpServer(
             this.vy = vy.toShort()
             this.vz = vz.toShort()
             this.hdg = hdg.toUShort()
+        }
+    }
+
+    private fun sendMissionProgressLocked(connection: MavConnection, snapshot: TelemetrySnapshotLite) {
+        val event = missionProgressTracker.onSnapshot(snapshot) ?: return
+        val progress = event.progress
+        sendUnsignedV2Locked(connection, MissionCurrent {
+            seq = progress.wpIndex.coerceIn(0, 65535).toUShort()
+            total = progress.wpSum.coerceIn(0, 65535).toUShort()
+            missionState = MissionState.ACTIVE.wrap()
+            missionMode = 0.toUByte()
+            missionId = progress.routeId.toUInt()
+            fenceId = 0u
+            rallyPointsId = 0u
+        })
+        event.itemReachedSeq?.let { reachedSeq ->
+            sendUnsignedV2Locked(connection, MissionItemReached {
+                seq = reachedSeq.coerceIn(0, 65535).toUShort()
+            })
         }
     }
 
