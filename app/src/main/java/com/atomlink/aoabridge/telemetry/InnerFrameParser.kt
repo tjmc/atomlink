@@ -15,6 +15,7 @@ object InnerFrameParser {
         val waypointTaskAck: WaypointTaskAckLite? = null,
         val waypointProgress: WaypointProgressLite? = null,
         val remoteIdConfig: RemoteIdConfigLite? = null,
+        val rcSticks: RCStickValuesLite? = null,
     )
 
     fun parse(outerType: Int, data: ByteArray, onUpdate: (PartialTelemetryUpdate) -> Unit) {
@@ -85,6 +86,9 @@ object InnerFrameParser {
             }
             msgId == 0x0102 || msgId == 0x0201 -> parseBatteryData(payload)?.let {
                 PartialTelemetryUpdate(battery = it)
+            }
+            msgId == 0x1102 || msgId == 0x0211 -> parseRCStickValues(payload)?.let {
+                PartialTelemetryUpdate(rcSticks = it)
             }
             else -> null
         }
@@ -207,6 +211,20 @@ object InnerFrameParser {
             currentMa = if (data.size > 22) abs(data.i16le(21)) else 0,
             remainTimeMin = if (data.size > 24) data.u16le(23) else 0,
             remainPct = if (data.size > 26) data.u16le(25) else 0,
+        )
+    }
+
+    private fun parseRCStickValues(data: ByteArray): RCStickValuesLite? {
+        if (data.size < 12) {
+            return null
+        }
+        return RCStickValuesLite(
+            leftUd = data.i16le(0),
+            leftLr = data.i16le(2),
+            rightUd = data.i16le(4),
+            rightLr = data.i16le(6),
+            leftWheel = data.i16le(8),
+            rightWheel = data.i16le(10),
         )
     }
 

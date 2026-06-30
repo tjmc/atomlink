@@ -42,6 +42,15 @@ data class BatteryDataLite(
     val remainPct: Int,
 )
 
+data class RCStickValuesLite(
+    val leftUd: Int = 0,
+    val leftLr: Int = 0,
+    val rightUd: Int = 0,
+    val rightLr: Int = 0,
+    val leftWheel: Int = 0,
+    val rightWheel: Int = 0,
+)
+
 data class FlightStateLite(
     val unlocked: Boolean,
     val flying: Boolean,
@@ -130,6 +139,7 @@ data class TelemetrySnapshotLite(
     val waypointTaskAck: WaypointTaskAckLite?,
     val waypointProgress: WaypointProgressLite?,
     val remoteIdConfig: RemoteIdConfigLite? = null,
+    val rcSticks: RCStickValuesLite? = null,
     val lastUpdatedAtMs: Long,
 ) {
     fun toDisplayText(): String {

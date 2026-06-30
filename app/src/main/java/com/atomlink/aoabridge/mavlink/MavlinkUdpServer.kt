@@ -7,6 +7,7 @@ import com.atomlink.aoabridge.telemetry.BatteryDataLite
 import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.GeoTelemetryLite
 import com.atomlink.aoabridge.telemetry.GpsTelemetryLite
+import com.atomlink.aoabridge.telemetry.RCStickValuesLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.divpundir.mavlink.api.MavFrame
 import com.divpundir.mavlink.api.MavMessage
@@ -24,6 +25,7 @@ import com.divpundir.mavlink.definitions.common.MavBatteryType
 import com.divpundir.mavlink.definitions.common.MavDistanceSensor
 import com.divpundir.mavlink.definitions.common.NavControllerOutput
 import com.divpundir.mavlink.definitions.common.MavSensorOrientation
+import com.divpundir.mavlink.definitions.common.RcChannels
 import com.divpundir.mavlink.definitions.common.ScaledImu
 import com.divpundir.mavlink.definitions.common.CommandLong
 import com.divpundir.mavlink.definitions.common.FileTransferProtocol
@@ -706,6 +708,12 @@ class MavlinkUdpServer(
             guard = { it.geo != null }) { conn, snap ->
             snap.geo?.let { sendUnsignedV2Locked(conn, buildScaledImu(it)) }
         }
+
+        // RC_CHANNELS (~10 Hz) — live stick values from RCStickValues telemetry
+        telemetryScheduler.register("rc_channels", 100,
+            guard = { it.rcSticks != null }) { conn, snap ->
+            snap.rcSticks?.let { sendUnsignedV2Locked(conn, buildRcChannels(it)) }
+        }
     }
 
     // -- HOME_POSITION --
@@ -760,6 +768,38 @@ class MavlinkUdpServer(
     }
 
     // -- SYSTEM_TIME --
+    // -- RC_CHANNELS --
+    // Mirrors tx.py:emit_rc_channels_from_telemetry.
+    // Potensic stick mapping: right_lr→chan1(roll), right_ud→chan2(pitch),
+    //   left_ud→chan3(throttle), left_lr→chan4(yaw), left_wheel→chan5, right_wheel→chan6.
+    private fun buildRcChannels(sticks: RCStickValuesLite): RcChannels {
+        return RcChannels {
+            timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
+            chancount = 6.toUByte()
+            chan1Raw = _clampU16(sticks.rightLr).toUShort()
+            chan2Raw = _clampU16(sticks.rightUd).toUShort()
+            chan3Raw = _clampU16(sticks.leftUd).toUShort()
+            chan4Raw = _clampU16(sticks.leftLr).toUShort()
+            chan5Raw = _clampU16(sticks.leftWheel).toUShort()
+            chan6Raw = _clampU16(sticks.rightWheel).toUShort()
+            chan7Raw = 0.toUShort()
+            chan8Raw = 0.toUShort()
+            chan9Raw = 0.toUShort()
+            chan10Raw = 0.toUShort()
+            chan11Raw = 0.toUShort()
+            chan12Raw = 0.toUShort()
+            chan13Raw = 0.toUShort()
+            chan14Raw = 0.toUShort()
+            chan15Raw = 0.toUShort()
+            chan16Raw = 0.toUShort()
+            chan17Raw = 0.toUShort()
+            chan18Raw = 0.toUShort()
+            rssi = 0.toUByte()
+        }
+    }
+
+    private fun _clampU16(v: Int): Int = v.coerceIn(0, 65535)
+
     // -- SCALED_IMU --
     // Mirrors tx.py:emit_scaled_imu (gyro + compass, zero accelerometer).
     private fun buildScaledImu(geo: GeoTelemetryLite): ScaledImu {

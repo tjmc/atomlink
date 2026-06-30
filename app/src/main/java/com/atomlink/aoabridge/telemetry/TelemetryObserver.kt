@@ -16,6 +16,7 @@ class TelemetryObserver(
     private var waypointTaskAck: WaypointTaskAckLite? = null
     private var waypointProgress: WaypointProgressLite? = null
     private var remoteIdConfig: RemoteIdConfigLite? = null
+    private var rcSticks: RCStickValuesLite? = null
     private var lastBroadcastAtMs: Long = 0L
 
     fun reset() {
@@ -28,6 +29,7 @@ class TelemetryObserver(
         waypointTaskAck = null
         waypointProgress = null
         remoteIdConfig = null
+        rcSticks = null
         lastBroadcastAtMs = 0L
     }
 
@@ -74,6 +76,10 @@ class TelemetryObserver(
                 remoteIdConfig = it
                 changed = true
             }
+            update.rcSticks?.let {
+                rcSticks = it
+                changed = true
+            }
         }
 
         if (!changed) {
@@ -95,6 +101,7 @@ class TelemetryObserver(
                     waypointTaskAck = waypointTaskAck,
                     waypointProgress = waypointProgress,
                     remoteIdConfig = remoteIdConfig,
+                    rcSticks = rcSticks,
                     lastUpdatedAtMs = now,
                 )
             )
