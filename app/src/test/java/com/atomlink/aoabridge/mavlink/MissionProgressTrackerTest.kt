@@ -1,7 +1,10 @@
 package com.atomlink.aoabridge.mavlink
 
+import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.telemetry.WaypointProgressLite
+import com.atomlink.aoabridge.telemetry.WaypointTaskAckLite
+import com.divpundir.mavlink.definitions.common.MissionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -10,11 +13,12 @@ import org.junit.Test
 class MissionProgressTrackerTest {
 
     @Test
-    fun emitsCurrentAndReachedOnFirstProgress() {
+    fun emitsActiveCurrentAndReachedOnFirstProgress() {
         val tracker = MissionProgressTracker()
         val event = tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 0, wpProgress = 5, wpSum = 3)))
         assertNotNull(event)
-        assertEquals(0, event!!.itemReachedSeq)
+        assertEquals(MissionState.ACTIVE, event!!.missionState)
+        assertEquals(0, event.itemReachedSeq)
         assertEquals(0, event.progress.wpIndex)
     }
 
@@ -27,12 +31,13 @@ class MissionProgressTrackerTest {
     }
 
     @Test
-    fun emitsCurrentWithoutReachedWhenOnlyPercentChanges() {
+    fun emitsActiveCurrentWithoutReachedWhenOnlyPercentChanges() {
         val tracker = MissionProgressTracker()
         tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 0, wpProgress = 5, wpSum = 3)))
         val event = tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 0, wpProgress = 50, wpSum = 3)))
         assertNotNull(event)
-        assertNull(event!!.itemReachedSeq)
+        assertEquals(MissionState.ACTIVE, event!!.missionState)
+        assertNull(event.itemReachedSeq)
         assertEquals(50, event.progress.wpProgress)
     }
 
@@ -42,18 +47,78 @@ class MissionProgressTrackerTest {
         tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 0, wpProgress = 100, wpSum = 3)))
         val event = tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 1, wpProgress = 10, wpSum = 3)))
         assertNotNull(event)
-        assertEquals(1, event!!.itemReachedSeq)
+        assertEquals(MissionState.ACTIVE, event!!.missionState)
+        assertEquals(1, event.itemReachedSeq)
     }
 
-    private fun snapshot(progress: WaypointProgressLite?): TelemetrySnapshotLite = TelemetrySnapshotLite(
+    @Test
+    fun confirmsCompletionFromWaypointModeExit() {
+        val tracker = MissionProgressTracker()
+        val active = tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 2, wpProgress = 100, wpSum = 3), lastUpdatedAtMs = 1000L))
+        assertNotNull(active)
+        assertEquals(MissionState.ACTIVE, active!!.missionState)
+
+        val complete = tracker.onSnapshot(
+            snapshot(
+                progress(routeId = 10L, wpIndex = 2, wpProgress = 100, wpSum = 3),
+                flightState = flightState(waypointMode = false),
+                lastUpdatedAtMs = 1500L,
+            )
+        )
+        assertNotNull(complete)
+        assertEquals(MissionState.COMPLETE, complete!!.missionState)
+        assertNull(complete.itemReachedSeq)
+    }
+
+    @Test
+    fun confirmsCompletionFromStopAck() {
+        val tracker = MissionProgressTracker()
+        tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 2, wpProgress = 100, wpSum = 3), lastUpdatedAtMs = 1000L))
+
+        val complete = tracker.onSnapshot(
+            snapshot(
+                progress(routeId = 10L, wpIndex = 2, wpProgress = 100, wpSum = 3),
+                taskAck = WaypointTaskAckLite(
+                    isStart = false,
+                    taskId = 0x1234L,
+                    startIndex = 0,
+                    ackStatus = 0,
+                    seqId = 5,
+                ),
+                lastUpdatedAtMs = 1500L,
+            )
+        )
+        assertNotNull(complete)
+        assertEquals(MissionState.COMPLETE, complete!!.missionState)
+    }
+
+    @Test
+    fun completesOnTimeoutAfterFinalWaypointCandidate() {
+        val tracker = MissionProgressTracker()
+        tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 2, wpProgress = 100, wpSum = 3), lastUpdatedAtMs = 1000L))
+
+        val tooEarly = tracker.onTick(snapshot(lastUpdatedAtMs = 1000L + MissionProgressTracker.COMPLETION_TIMEOUT_MS - 1))
+        assertNull(tooEarly)
+
+        val timedOut = tracker.onTick(snapshot(lastUpdatedAtMs = 1000L + MissionProgressTracker.COMPLETION_TIMEOUT_MS))
+        assertNotNull(timedOut)
+        assertEquals(MissionState.COMPLETE, timedOut!!.missionState)
+    }
+
+    private fun snapshot(
+        progress: WaypointProgressLite? = null,
+        flightState: FlightStateLite? = null,
+        taskAck: WaypointTaskAckLite? = null,
+        lastUpdatedAtMs: Long = 1L,
+    ): TelemetrySnapshotLite = TelemetrySnapshotLite(
         gps = null,
-        flightState = null,
+        flightState = flightState,
         flightSettings = null,
         waypointHeadAck = null,
         waypointDataAck = null,
-        waypointTaskAck = null,
+        waypointTaskAck = taskAck,
         waypointProgress = progress,
-        lastUpdatedAtMs = 1L,
+        lastUpdatedAtMs = lastUpdatedAtMs,
     )
 
     private fun progress(routeId: Long, wpIndex: Int, wpProgress: Int, wpSum: Int) = WaypointProgressLite(
@@ -66,5 +131,18 @@ class MissionProgressTrackerTest {
         totalTimeS = 0,
         currentDistanceM = 0,
         totalDistanceM = 0,
+    )
+
+    private fun flightState(waypointMode: Boolean) = FlightStateLite(
+        unlocked = true,
+        flying = true,
+        gpsDataReceived = true,
+        rcConnected = true,
+        indoor = false,
+        attitudeMode = "gps",
+        speedMode = "high",
+        waypointMode = waypointMode,
+        takingOff = false,
+        cannotTakeoff = false,
     )
 }

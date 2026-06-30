@@ -229,6 +229,7 @@ class MavlinkUdpServer(
                     } else {
                         try {
                             sendHeartbeatLocked(connection, latestSnapshot)
+                            sendMissionProgressTickLocked(connection, latestSnapshot)
                         } catch (e: Exception) {
                             Log.w(TAG, "UDP MAVLink heartbeat failed", e)
                             closeActiveConnectionLocked()
@@ -400,11 +401,20 @@ class MavlinkUdpServer(
 
     private fun sendMissionProgressLocked(connection: MavConnection, snapshot: TelemetrySnapshotLite) {
         val event = missionProgressTracker.onSnapshot(snapshot) ?: return
+        sendMissionProgressEventLocked(connection, event)
+    }
+
+    private fun sendMissionProgressTickLocked(connection: MavConnection, snapshot: TelemetrySnapshotLite?) {
+        val event = missionProgressTracker.onTick(snapshot) ?: return
+        sendMissionProgressEventLocked(connection, event)
+    }
+
+    private fun sendMissionProgressEventLocked(connection: MavConnection, event: MissionProgressTracker.Event) {
         val progress = event.progress
         sendUnsignedV2Locked(connection, MissionCurrent {
             seq = progress.wpIndex.coerceIn(0, 65535).toUShort()
             total = progress.wpSum.coerceIn(0, 65535).toUShort()
-            missionState = MissionState.ACTIVE.wrap()
+            missionState = event.missionState.wrap()
             missionMode = 0.toUByte()
             missionId = progress.routeId.toUInt()
             fenceId = 0u
