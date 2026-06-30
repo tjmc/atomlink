@@ -7,6 +7,7 @@ class TelemetryObserver(
     private val broadcastIntervalMs: Long = 500,
 ) {
     private var gps: GpsTelemetryLite? = null
+    private var geo: GeoTelemetryLite? = null
     private var flightState: FlightStateLite? = null
     private var flightSettings: FlightSettingsLite? = null
     private var waypointHeadAck: WaypointHeadAckLite? = null
@@ -18,6 +19,7 @@ class TelemetryObserver(
 
     fun reset() {
         gps = null
+        geo = null
         flightState = null
         flightSettings = null
         waypointHeadAck = null
@@ -33,6 +35,10 @@ class TelemetryObserver(
         InnerFrameParser.parse(outerType, payload) { update ->
             update.gps?.let {
                 gps = it
+                changed = true
+            }
+            update.geo?.let {
+                geo = it
                 changed = true
             }
             update.flightState?.let {
@@ -75,6 +81,7 @@ class TelemetryObserver(
             onSnapshot(
                 TelemetrySnapshotLite(
                     gps = gps,
+                    geo = geo,
                     flightState = flightState,
                     flightSettings = flightSettings,
                     waypointHeadAck = waypointHeadAck,

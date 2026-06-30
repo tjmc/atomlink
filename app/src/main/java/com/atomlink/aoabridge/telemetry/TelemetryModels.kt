@@ -16,6 +16,10 @@ data class GpsTelemetryLite(
     val longitudeDeg: Double,
 )
 
+data class GeoTelemetryLite(
+    val tofHeightM: Double,
+)
+
 data class FlightStateLite(
     val unlocked: Boolean,
     val flying: Boolean,
@@ -84,6 +88,7 @@ data class RemoteIdConfigLite(
 
 data class TelemetrySnapshotLite(
     val gps: GpsTelemetryLite?,
+    val geo: GeoTelemetryLite? = null,
     val flightState: FlightStateLite?,
     val flightSettings: FlightSettingsLite?,
     val waypointHeadAck: WaypointHeadAckLite?,
@@ -96,6 +101,7 @@ data class TelemetrySnapshotLite(
     fun toDisplayText(): String {
         if (
             gps == null &&
+            geo == null &&
             flightState == null &&
             flightSettings == null &&
             waypointHeadAck == null &&
@@ -114,6 +120,9 @@ data class TelemetrySnapshotLite(
             lines += String.format(Locale.US, "Heading: %.2f°", it.headingDeg)
             lines += String.format(Locale.US, "Altitude: %.1f m", it.altitudeM)
             lines += String.format(Locale.US, "GPS: sats=%d lat=%.5f lon=%.5f", it.satelliteCount, it.latitudeDeg, it.longitudeDeg)
+        }
+        geo?.let {
+            lines += String.format(Locale.US, "TOF: %.2f m", it.tofHeightM)
         }
         flightState?.let {
             lines += "RC: ${if (it.rcConnected) "connected" else "disconnected"}"

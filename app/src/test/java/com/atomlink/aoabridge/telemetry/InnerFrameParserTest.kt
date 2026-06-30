@@ -12,6 +12,26 @@ import org.junit.Test
 class InnerFrameParserTest {
 
     @Test
+    fun parseGeoTofFromFeFrame() {
+        val payload = geoPayload(tofHeightM = 1.75f)
+
+        val update = parseSingle(buildFeFrame(0x0800, payload), outerType = 0x14)
+        val geo = update.geo
+        assertNotNull(geo)
+        assertEquals(1.75, geo!!.tofHeightM, 0.0001)
+    }
+
+    @Test
+    fun parseGeoTofFromSlinkFrame() {
+        val payload = geoPayload(tofHeightM = 2.5f)
+
+        val update = parseSingle(buildSlinkFrame(0x0008, payload), outerType = 0x14)
+        val geo = update.geo
+        assertNotNull(geo)
+        assertEquals(2.5, geo!!.tofHeightM, 0.0001)
+    }
+
+    @Test
     fun parseFlightStateIncludesMissionBits() {
         val payload = ByteArray(32)
         payload[0] = 0x07 // unlocked + flying + gps
@@ -120,6 +140,23 @@ class InnerFrameParserTest {
     }
 
     @Test
+    fun geoSnapshotDisplaysTofHeight() {
+        val text = TelemetrySnapshotLite(
+            gps = null,
+            geo = GeoTelemetryLite(tofHeightM = 1.75),
+            flightState = null,
+            flightSettings = null,
+            waypointHeadAck = null,
+            waypointDataAck = null,
+            waypointTaskAck = null,
+            waypointProgress = null,
+            lastUpdatedAtMs = 1L,
+        ).toDisplayText()
+
+        assertTrue(text.contains("TOF: 1.75 m"))
+    }
+
+    @Test
     fun missionOnlySnapshotStillDisplaysMissionText() {
         val text = TelemetrySnapshotLite(
             gps = null,
@@ -171,6 +208,14 @@ class InnerFrameParserTest {
         return updates.last()
     }
 
+    private fun geoPayload(tofHeightM: Float): ByteArray =
+        ByteBuffer.allocate(39).order(ByteOrder.LITTLE_ENDIAN)
+            .putFloat(0, 0.0f)
+            .putFloat(4, 0.0f)
+            .putFloat(8, 0.0f)
+            .putFloat(29, tofHeightM)
+            .array()
+
     private fun buildSlinkFrame(cmd: Int, payload: ByteArray): ByteArray {
         val length = payload.size + 3
         val frame = ByteArray(2 + 2 + 2 + payload.size)
@@ -180,6 +225,24 @@ class InnerFrameParserTest {
         frame[3] = ((length ushr 8) and 0xFF).toByte()
         frame[4] = (cmd and 0xFF).toByte()
         frame[5] = ((cmd ushr 8) and 0xFF).toByte()
+        payload.copyInto(frame, 6)
+
+        var checksum = 0
+        for (i in 2 until frame.size) {
+            checksum = checksum xor (frame[i].toInt() and 0xFF)
+        }
+        return frame + byteArrayOf(checksum.toByte())
+    }
+
+    private fun buildFeFrame(msgId: Int, payload: ByteArray): ByteArray {
+        val length = payload.size + 3
+        val frame = ByteArray(2 + 2 + 2 + payload.size)
+        frame[0] = 0xFF.toByte()
+        frame[1] = 0xFE.toByte()
+        frame[2] = ((length ushr 8) and 0xFF).toByte()
+        frame[3] = (length and 0xFF).toByte()
+        frame[4] = ((msgId ushr 8) and 0xFF).toByte()
+        frame[5] = (msgId and 0xFF).toByte()
         payload.copyInto(frame, 6)
 
         var checksum = 0

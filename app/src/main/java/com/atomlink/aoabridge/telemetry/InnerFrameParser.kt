@@ -6,6 +6,7 @@ object InnerFrameParser {
 
     data class PartialTelemetryUpdate(
         val gps: GpsTelemetryLite? = null,
+        val geo: GeoTelemetryLite? = null,
         val flightState: FlightStateLite? = null,
         val flightSettings: FlightSettingsLite? = null,
         val waypointHeadAck: WaypointHeadAckLite? = null,
@@ -71,6 +72,7 @@ object InnerFrameParser {
     private fun routeFe(outerType: Int, msgId: Int, payload: ByteArray): PartialTelemetryUpdate? {
         return when {
             msgId == 0x0002 -> parseGps(payload)?.let { PartialTelemetryUpdate(gps = it) }
+            msgId == 0x0008 || msgId == 0x0800 -> parseGeo(payload)?.let { PartialTelemetryUpdate(geo = it) }
             msgId == 0x0202 -> parseFlightState(payload)?.let { PartialTelemetryUpdate(flightState = it) }
             msgId == 0x020A || msgId == 0x0A02 -> parseFlightSettingsCv1(payload)
             msgId == 0x0012 || msgId == 0x1200 -> routeMediaAckPayload(payload)
@@ -86,6 +88,7 @@ object InnerFrameParser {
 
     private fun routeSlink(outerType: Int, cmd: Int, payload: ByteArray): PartialTelemetryUpdate? {
         return when (cmd) {
+            0x0008 -> parseGeo(payload)?.let { PartialTelemetryUpdate(geo = it) }
             0x0200 -> parseGps(payload)?.let { PartialTelemetryUpdate(gps = it) }
             0x0202 -> parseFlightState(payload)?.let { PartialTelemetryUpdate(flightState = it) }
             0x020A -> parseFlightSettingsCv1(payload)
@@ -158,6 +161,15 @@ object InnerFrameParser {
             satelliteCount = satelliteCount,
             latitudeDeg = latitudeDeg,
             longitudeDeg = longitudeDeg,
+        )
+    }
+
+    private fun parseGeo(data: ByteArray): GeoTelemetryLite? {
+        if (data.size < 25) {
+            return null
+        }
+        return GeoTelemetryLite(
+            tofHeightM = if (data.size > 32) data.f32le(29).toDouble() else 0.0,
         )
     }
 
@@ -349,6 +361,11 @@ object InnerFrameParser {
             (this[offset + 5].u8().toLong() shl 40) or
             (this[offset + 6].u8().toLong() shl 48) or
             (this[offset + 7].toLong() shl 56)
+    }
+
+    private fun ByteArray.f32le(offset: Int): Float {
+        if (offset + 3 >= size) return 0f
+        return Float.fromBits(i32le(offset))
     }
 
     private fun ByteArray.bit(byteIndex: Int, bitIndex: Int): Boolean {
