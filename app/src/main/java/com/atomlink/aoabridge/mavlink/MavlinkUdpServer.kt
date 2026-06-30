@@ -19,7 +19,21 @@ import com.divpundir.mavlink.connection.udp.UdpServerMavConnection
 import com.divpundir.mavlink.definitions.ardupilotmega.ArdupilotmegaDialect
 import com.divpundir.mavlink.definitions.common.Attitude
 import com.divpundir.mavlink.definitions.common.BatteryStatus
+import com.divpundir.mavlink.definitions.common.CameraCapFlags
+import com.divpundir.mavlink.definitions.common.CameraCaptureStatus
+import com.divpundir.mavlink.definitions.common.CameraInformation
+import com.divpundir.mavlink.definitions.common.CameraMode
+import com.divpundir.mavlink.definitions.common.CameraSettings
 import com.divpundir.mavlink.definitions.common.CommandAck
+import com.divpundir.mavlink.definitions.common.GimbalDeviceCapFlags
+import com.divpundir.mavlink.definitions.common.GimbalDeviceInformation
+import com.divpundir.mavlink.definitions.common.GimbalManagerCapFlags
+import com.divpundir.mavlink.definitions.common.GimbalManagerFlags
+import com.divpundir.mavlink.definitions.common.GimbalManagerInformation
+import com.divpundir.mavlink.definitions.common.GimbalManagerStatus
+import com.divpundir.mavlink.definitions.common.StorageInformation
+import com.divpundir.mavlink.definitions.common.StorageStatus
+import com.divpundir.mavlink.definitions.common.StorageType
 import com.divpundir.mavlink.definitions.common.DistanceSensor
 import com.divpundir.mavlink.definitions.common.MavBatteryFunction
 import com.divpundir.mavlink.definitions.common.MavBatteryType
@@ -88,6 +102,8 @@ class MavlinkUdpServer(
         private val SYSTEM_ID: UByte = 1u
         private val COMPONENT_ID: UByte = 1u
         private val ODID_COMPONENT_ID: UByte = 236u
+        private val GIMBAL_COMPONENT_ID: UByte = 187u
+        private val CAMERA_COMPONENT_ID: UByte = 180u
         private const val HEARTBEAT_MS = 1000L
         private const val CLIENT_TIMEOUT_MS = 10000L
         private const val MAVFTP_OPCODE_OPEN_FILE_RO = 4
@@ -422,6 +438,7 @@ class MavlinkUdpServer(
         }
         sendUnsignedV2Locked(connection, heartbeat)
         sendOpenDroneIdStatusLocked(connection, telemetryPresent)
+        sendGimbalAndCameraHeartbeatsLocked(connection)
     }
 
     private fun effectiveArmedLocked(flightState: FlightStateLite?): Boolean {
@@ -450,6 +467,35 @@ class MavlinkUdpServer(
         customModeOverride = null
         customModeOverrideExpiryMs = 0L
         return null
+    }
+
+    private fun sendGimbalAndCameraHeartbeatsLocked(connection: MavConnection) {
+        sendUnsignedV2Locked(
+            connection,
+            systemId = SYSTEM_ID,
+            componentId = GIMBAL_COMPONENT_ID,
+            message = Heartbeat {
+                type = MavType.GIMBAL.wrap()
+                autopilot = MavAutopilot.INVALID.wrap()
+                baseMode = emptyList<MavModeFlag>().wrap()
+                customMode = 0u
+                systemStatus = MavState.ACTIVE.wrap()
+                mavlinkVersion = 3u
+            },
+        )
+        sendUnsignedV2Locked(
+            connection,
+            systemId = SYSTEM_ID,
+            componentId = CAMERA_COMPONENT_ID,
+            message = Heartbeat {
+                type = MavType.CAMERA.wrap()
+                autopilot = MavAutopilot.INVALID.wrap()
+                baseMode = emptyList<MavModeFlag>().wrap()
+                customMode = 0u
+                systemStatus = MavState.ACTIVE.wrap()
+                mavlinkVersion = 3u
+            },
+        )
     }
 
     private fun sendOpenDroneIdStatusLocked(connection: MavConnection, hasTelemetry: Boolean) {
@@ -741,6 +787,127 @@ class MavlinkUdpServer(
         }
     }
 
+    // -- GIMBAL_MANAGER_INFORMATION --
+    private fun buildGimbalManagerInformation(): GimbalManagerInformation {
+        return GimbalManagerInformation {
+            timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
+            capFlags = listOf(
+                GimbalManagerCapFlags.HAS_PITCH_AXIS,
+                GimbalManagerCapFlags.HAS_RC_INPUTS,
+            ).wrap()
+            gimbalDeviceId = 1.toUByte()
+            rollMin = 0f
+            rollMax = 0f
+            pitchMin = -90f
+            pitchMax = 0f
+            yawMin = 0f
+            yawMax = 0f
+        }
+    }
+
+    // -- GIMBAL_DEVICE_INFORMATION --
+    private fun buildGimbalDeviceInformation(): GimbalDeviceInformation {
+        return GimbalDeviceInformation {
+            timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
+            vendorName = "Potensic"
+            modelName = "Atom2 Gimbal"
+            customName = "Main Gimbal"
+            firmwareVersion = 0.toUInt()
+            hardwareVersion = 0.toUInt()
+            uid = 1uL
+            capFlags = listOf(
+                GimbalDeviceCapFlags.HAS_PITCH_AXIS,
+                GimbalDeviceCapFlags.HAS_RC_INPUTS,
+            ).wrap()
+            customCapFlags = 0.toUShort()
+            rollMin = 0f
+            rollMax = 0f
+            pitchMin = -90f
+            pitchMax = 0f
+            yawMin = 0f
+            yawMax = 0f
+            gimbalDeviceId = 1.toUByte()
+        }
+    }
+
+    // -- GIMBAL_MANAGER_STATUS --
+    private fun buildGimbalManagerStatus(): GimbalManagerStatus {
+        return GimbalManagerStatus {
+            timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
+            flags = emptyList<GimbalManagerFlags>().wrap()
+            gimbalDeviceId = 1.toUByte()
+            primaryControlSysid = 0.toUByte()
+            primaryControlCompid = 0.toUByte()
+            secondaryControlSysid = 0.toUByte()
+            secondaryControlCompid = 0.toUByte()
+        }
+    }
+
+    // -- CAMERA_INFORMATION --
+    private fun buildCameraInformation(): CameraInformation {
+        return CameraInformation {
+            timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
+            vendorName = "Potensic".toByteArray().map { it.toUByte() }
+            modelName = "Atom2 Camera".toByteArray().map { it.toUByte() }
+            firmwareVersion = 0.toUInt()
+            focalLength = 0f
+            sensorSizeH = 0f
+            sensorSizeV = 0f
+            resolutionH = 1920.toUShort()
+            resolutionV = 1080.toUShort()
+            lensId = 0.toUByte()
+            flags = listOf(
+                CameraCapFlags.HAS_VIDEO_STREAM,
+                CameraCapFlags.HAS_MODES,
+                CameraCapFlags.CAPTURE_IMAGE,
+                CameraCapFlags.CAPTURE_VIDEO,
+            ).wrap()
+            camDefinitionVersion = 0.toUShort()
+            camDefinitionUri = ""
+            gimbalDeviceId = 1.toUByte()
+        }
+    }
+
+    // -- CAMERA_SETTINGS --
+    private fun buildCameraSettings(): CameraSettings {
+        return CameraSettings {
+            timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
+            modeId = CameraMode.VIDEO.wrap()
+            zoomlevel = 0f
+            focuslevel = 0f
+        }
+    }
+
+    // -- CAMERA_CAPTURE_STATUS --
+    private fun buildCameraCaptureStatus(): CameraCaptureStatus {
+        return CameraCaptureStatus {
+            timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
+            imageStatus = 0.toUByte()
+            videoStatus = 0.toUByte()
+            imageInterval = 0f
+            recordingTimeMs = 0.toUInt()
+            availableCapacity = -1f
+            imageCount = 0
+        }
+    }
+
+    // -- STORAGE_INFORMATION --
+    private fun buildStorageInformation(): StorageInformation {
+        return StorageInformation {
+            timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
+            storageId = 1.toUByte()
+            storageCount = 1.toUByte()
+            status = StorageStatus.READY.wrap()
+            totalCapacity = 0f
+            usedCapacity = 0f
+            availableCapacity = 0f
+            readSpeed = 0f
+            writeSpeed = 0f
+            type = StorageType.UNKNOWN.wrap()
+            name = "internal"
+        }
+    }
+
     // -- VFR_HUD --
     private fun buildVfrHud(gps: GpsTelemetryLite?, flightState: FlightStateLite?): VfrHud {
         val groundspeedMs = gps?.horizSpeedMs ?: 0.0
@@ -982,6 +1149,36 @@ class MavlinkUdpServer(
                     specVersionHash = zeroBytes(8)
                     libraryVersionHash = zeroBytes(8)
                 })
+            }
+            // -- Gimbal discovery messages --
+            280 -> { // GIMBAL_MANAGER_INFORMATION
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.ACCEPTED)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, GIMBAL_COMPONENT_ID, buildGimbalManagerInformation())
+            }
+            281 -> { // GIMBAL_MANAGER_STATUS
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.ACCEPTED)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, GIMBAL_COMPONENT_ID, buildGimbalManagerStatus())
+            }
+            283 -> { // GIMBAL_DEVICE_INFORMATION
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.ACCEPTED)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, GIMBAL_COMPONENT_ID, buildGimbalDeviceInformation())
+            }
+            // -- Camera discovery messages --
+            259 -> { // CAMERA_INFORMATION
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.ACCEPTED)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraInformation())
+            }
+            260 -> { // CAMERA_SETTINGS
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.ACCEPTED)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+            }
+            261 -> { // STORAGE_INFORMATION
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.ACCEPTED)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildStorageInformation())
+            }
+            262 -> { // CAMERA_CAPTURE_STATUS
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.ACCEPTED)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
             }
             else -> {
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.UNSUPPORTED)
