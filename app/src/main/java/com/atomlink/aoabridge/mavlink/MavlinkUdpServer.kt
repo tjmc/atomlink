@@ -16,8 +16,14 @@ import com.divpundir.mavlink.definitions.ardupilotmega.ArdupilotmegaDialect
 import com.divpundir.mavlink.definitions.common.CommandAck
 import com.divpundir.mavlink.definitions.common.CommandLong
 import com.divpundir.mavlink.definitions.common.FileTransferProtocol
+import com.divpundir.mavlink.definitions.common.ExtendedSysState
 import com.divpundir.mavlink.definitions.common.GpsFixType
 import com.divpundir.mavlink.definitions.common.GpsRawInt
+import com.divpundir.mavlink.definitions.common.HomePosition
+import com.divpundir.mavlink.definitions.common.MavLandedState
+import com.divpundir.mavlink.definitions.common.MavVtolState
+import com.divpundir.mavlink.definitions.common.SystemTime
+import com.divpundir.mavlink.definitions.common.VfrHud
 import com.divpundir.mavlink.definitions.common.MavCmd
 import com.divpundir.mavlink.definitions.common.MavFrame as MissionFrameEnum
 import com.divpundir.mavlink.definitions.common.MavMissionResult
@@ -91,12 +97,16 @@ class MavlinkUdpServer(
     private var activeConnection: MavConnection? = null
     private val missionProgressTracker = MissionProgressTracker()
     private val stateTransitionTracker = StateTransitionTracker()
+    private val telemetryScheduler = TelemetryScheduler()
+    private var homePosition: GpsTelemetryLite? = null
+    private var homePositionCaptured = false
 
     fun start() {
         synchronized(lock) {
             stopLocked()
             running = true
             publishStatus("MAVLink UDP: listening on :$UDP_PORT, waiting for QGC")
+            registerTelemetryEmitters()
             receiverThread = Thread({ receiverLoop() }, "MavlinkUdpReceiver").apply { start() }
             heartbeatThread = Thread({ heartbeatLoop() }, "MavlinkUdpHeartbeat").apply { start() }
         }
@@ -114,9 +124,17 @@ class MavlinkUdpServer(
             val missionEvent = missionProgressTracker.onSnapshot(snapshot)
             updateActiveMissionStateLocked(missionEvent)
 
+            // Capture home position on first GPS fix with enough satellites
+            if (!homePositionCaptured && snapshot.gps != null) {
+                val gps = snapshot.gps
+                if (gps.satelliteCount >= 5) {
+                    homePosition = gps
+                    homePositionCaptured = true
+                }
+            }
+
             val connection = activeConnection ?: return
             try {
-                sendBasicTelemetryLocked(connection, snapshot)
                 missionEvent?.let { sendMissionProgressEventLocked(connection, it) }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed sending MAVLink telemetry", e)
@@ -139,6 +157,9 @@ class MavlinkUdpServer(
         armedOverrideExpiryMs = 0L
         missionProgressTracker.reset()
         stateTransitionTracker.reset()
+        telemetryScheduler.reset()
+        homePosition = null
+        homePositionCaptured = false
         activeMissionInProgress = false
         closeActiveConnectionLocked()
         openingConnection?.let {
@@ -281,6 +302,10 @@ class MavlinkUdpServer(
                             val transitions = stateTransitionTracker.checkTransitions(latestSnapshot?.flightState)
                             for ((severity, text) in transitions) {
                                 sendUnsignedV2Locked(connection, stateTransitionTracker.buildStatustext(severity, text))
+                            }
+                            // Rate-limited telemetry emission
+                            latestSnapshot?.let { snap ->
+                                telemetryScheduler.tick(System.currentTimeMillis(), connection, snap)
                             }
                         } catch (e: Exception) {
                             Log.w(TAG, "UDP MAVLink heartbeat failed", e)
@@ -594,6 +619,103 @@ class MavlinkUdpServer(
                 true
             }
             else -> false
+        }
+    }
+
+    // =========================================================================
+    // Telemetry scheduler registration + builders
+    // =========================================================================
+
+    private fun registerTelemetryEmitters() {
+        // Basic telemetry (already sent on connection; also rate-limited in scheduler)
+        telemetryScheduler.register("sys_status", 1000) { conn, snap ->
+            sendUnsignedV2Locked(conn, buildSysStatus(snap.gps, snap.flightState))
+        }
+        telemetryScheduler.register("gps_raw_int", 200) { conn, snap ->
+            sendUnsignedV2Locked(conn, buildGpsRawInt(snap.gps, snap.flightState))
+        }
+        telemetryScheduler.register("global_position_int", 200) { conn, snap ->
+            sendUnsignedV2Locked(conn, buildGlobalPositionInt(snap.gps))
+        }
+
+        // HOME_POSITION — once-only, guard fires when home is newly captured
+        telemetryScheduler.register("home_position", 1000,
+            guard = { homePositionCaptured && homePosition != null }) { conn, _ ->
+            homePosition?.let { sendUnsignedV2Locked(conn, buildHomePosition(it)) }
+        }
+
+        // VFR_HUD (~5 Hz)
+        telemetryScheduler.register("vfr_hud", 200,
+            guard = { it.gps != null }) { conn, snap ->
+            sendUnsignedV2Locked(conn, buildVfrHud(snap.gps, snap.flightState))
+        }
+
+        // EXTENDED_SYS_STATE (~2 Hz)
+        telemetryScheduler.register("extended_sys_state", 500,
+            guard = { it.flightState != null }) { conn, snap ->
+            snap.flightState?.let { sendUnsignedV2Locked(conn, buildExtendedSysState(it)) }
+        }
+
+        // SYSTEM_TIME (~1 Hz)
+        telemetryScheduler.register("system_time", 1000) { conn, _ ->
+            sendUnsignedV2Locked(conn, buildSystemTime())
+        }
+    }
+
+    // -- HOME_POSITION --
+    private fun buildHomePosition(gps: GpsTelemetryLite): HomePosition {
+        return HomePosition {
+            latitude = (gps.latitudeDeg * 1e7).roundToInt()
+            longitude = (gps.longitudeDeg * 1e7).roundToInt()
+            altitude = (gps.altitudeM * 1000.0).roundToInt()
+            x = 0f
+            y = 0f
+            z = 0f
+            q = listOf(1f, 0f, 0f, 0f)
+            approachX = 0f
+            approachY = 0f
+            approachZ = 0f
+            timeUsec = (System.currentTimeMillis() * 1000L).toULong()
+        }
+    }
+
+    // -- VFR_HUD --
+    private fun buildVfrHud(gps: GpsTelemetryLite?, flightState: FlightStateLite?): VfrHud {
+        val groundspeedMs = gps?.horizSpeedMs ?: 0.0
+        val headingDeg = gps?.headingDeg ?: 0.0
+        val altitudeM = gps?.altitudeM ?: 0.0
+        val climbRateMs = gps?.vertSpeedMs ?: 0.0
+        return VfrHud {
+            // Airspeed is not available from Potensic telemetry; use groundspeed as fallback.
+            airspeed = groundspeedMs.toFloat()
+            groundspeed = groundspeedMs.toFloat()
+            this.heading = ((headingDeg * 100.0).roundToInt() % 36000).toShort()
+            throttle = 0.toUShort()  // Potensic does not expose throttle percentage
+            this.alt = altitudeM.toFloat()
+            this.climb = climbRateMs.toFloat()
+        }
+    }
+
+    // -- EXTENDED_SYS_STATE --
+    private fun buildExtendedSysState(flightState: FlightStateLite): ExtendedSysState {
+        val landedState = when {
+            flightState.takingOff -> MavLandedState.TAKEOFF.wrap()
+            flightState.landing -> MavLandedState.LANDING.wrap()
+            flightState.flying -> MavLandedState.IN_AIR.wrap()
+            else -> MavLandedState.ON_GROUND.wrap()
+        }
+        return ExtendedSysState {
+            vtolState = MavVtolState.UNDEFINED.wrap()  // Not a VTOL
+            this.landedState = landedState
+        }
+    }
+
+    // -- SYSTEM_TIME --
+    private fun buildSystemTime(): SystemTime {
+        val nowMs = System.currentTimeMillis()
+        return SystemTime {
+            timeUnixUsec = (nowMs * 1000L).toULong()
+            timeBootMs = (nowMs and 0xFFFFFFFFL).toUInt()
         }
     }
 
