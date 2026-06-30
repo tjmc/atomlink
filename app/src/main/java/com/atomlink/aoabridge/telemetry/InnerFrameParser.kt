@@ -103,6 +103,9 @@ object InnerFrameParser {
         val latitudeDeg = data.i32le(8) / 1e7
         val satelliteCount = data[12].u8()
         val headingDeg = if (data.size > 14) data.u16le(13) / 100.0 else 0.0
+        val heightFromHomeM = if (data.size > 20) kotlin.math.abs(data.i16le(19) / 10.0) else 0.0
+        val horizSpeedMs = if (data.size > 22) data.u16le(21) / 10.0 else 0.0
+        val vertSpeedMs = if (data.size > 24) data.i16le(23) / 10.0 else 0.0
         val batteryPct = if (data.size > 25) data[25].u8() else 0
         val altRaw = if (data.size > 51) data.i32le(48) else 0
         val altitudeM = when {
@@ -116,6 +119,9 @@ object InnerFrameParser {
             batteryPct = batteryPct,
             headingDeg = headingDeg,
             altitudeM = altitudeM,
+            heightFromHomeM = heightFromHomeM,
+            horizSpeedMs = horizSpeedMs,
+            vertSpeedMs = vertSpeedMs,
             satelliteCount = satelliteCount,
             latitudeDeg = latitudeDeg,
             longitudeDeg = longitudeDeg,
@@ -142,6 +148,7 @@ object InnerFrameParser {
             else -> "unknown"
         }
         return FlightStateLite(
+            unlocked = data.bit(0, 0),
             flying = data.bit(0, 1),
             gpsDataReceived = data.bit(0, 2),
             rcConnected = data.bit(1, 3),
@@ -173,6 +180,11 @@ object InnerFrameParser {
     private fun ByteArray.u16le(offset: Int): Int {
         if (offset + 1 >= size) return 0
         return this[offset].u8() or (this[offset + 1].u8() shl 8)
+    }
+
+    private fun ByteArray.i16le(offset: Int): Int {
+        if (offset + 1 >= size) return 0
+        return (this[offset].u8() or (this[offset + 1].u8() shl 8)).toShort().toInt()
     }
 
     private fun ByteArray.i32le(offset: Int): Int {

@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.atomlink.aoabridge.UsbAccessorySession.UsbSessionListener
+import com.atomlink.aoabridge.mavlink.MavlinkUdpBroadcaster
 import com.atomlink.aoabridge.telemetry.TelemetryObserver
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.video.PhoneVideoController
@@ -71,6 +72,7 @@ class AoABridgeService : Service(), UsbSessionListener {
     private var usbTxQueue: UsbTxQueue? = null
     private var videoController: PhoneVideoController? = null
     private var telemetryObserver: TelemetryObserver? = null
+    private var mavlinkBroadcaster: MavlinkUdpBroadcaster? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -151,7 +153,9 @@ class AoABridgeService : Service(), UsbSessionListener {
             this.inputStream = inputStream
             this.outputStream = outputStream
             usbTxQueue = UsbTxQueue()
+            mavlinkBroadcaster = MavlinkUdpBroadcaster().also { it.start() }
             telemetryObserver = TelemetryObserver(onSnapshot = { snapshot ->
+                mavlinkBroadcaster?.onSnapshot(snapshot)
                 publishTelemetry(snapshot)
             })
             videoController = PhoneVideoController(
@@ -326,6 +330,8 @@ class AoABridgeService : Service(), UsbSessionListener {
         videoController = null
         telemetryObserver?.reset()
         telemetryObserver = null
+        mavlinkBroadcaster?.stop()
+        mavlinkBroadcaster = null
         usbTxQueue = null
         try { inputStream?.close() } catch (_: Exception) {}
         try { outputStream?.close() } catch (_: Exception) {}

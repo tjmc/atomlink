@@ -8,12 +8,16 @@ data class GpsTelemetryLite(
     val batteryPct: Int,
     val headingDeg: Double,
     val altitudeM: Double,
+    val heightFromHomeM: Double,
+    val horizSpeedMs: Double,
+    val vertSpeedMs: Double,
     val satelliteCount: Int,
     val latitudeDeg: Double,
     val longitudeDeg: Double,
 )
 
 data class FlightStateLite(
+    val unlocked: Boolean,
     val flying: Boolean,
     val gpsDataReceived: Boolean,
     val rcConnected: Boolean,
