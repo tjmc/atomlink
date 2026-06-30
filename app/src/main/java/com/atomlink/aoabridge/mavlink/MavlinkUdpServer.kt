@@ -34,6 +34,11 @@ import com.divpundir.mavlink.definitions.common.GimbalManagerStatus
 import com.divpundir.mavlink.definitions.common.StorageInformation
 import com.divpundir.mavlink.definitions.common.StorageStatus
 import com.divpundir.mavlink.definitions.common.StorageType
+import com.divpundir.mavlink.definitions.common.VideoStreamEncoding
+import com.divpundir.mavlink.definitions.common.VideoStreamInformation
+import com.divpundir.mavlink.definitions.common.VideoStreamStatus
+import com.divpundir.mavlink.definitions.common.VideoStreamStatusFlags
+import com.divpundir.mavlink.definitions.common.VideoStreamType
 import com.divpundir.mavlink.definitions.common.DistanceSensor
 import com.divpundir.mavlink.definitions.common.MavBatteryFunction
 import com.divpundir.mavlink.definitions.common.MavBatteryType
@@ -707,6 +712,30 @@ class MavlinkUdpServer(
                     true
                 }
             }
+            MavCmd.REQUEST_VIDEO_STREAM_INFORMATION -> {
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_VIDEO_STREAM_INFORMATION, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildVideoStreamInformation())
+                println("[MAVLink] COMMAND: request video stream info")
+                true
+            }
+            MavCmd.REQUEST_VIDEO_STREAM_STATUS -> {
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_VIDEO_STREAM_STATUS, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildVideoStreamStatus())
+                println("[MAVLink] COMMAND: request video stream status")
+                true
+            }
+            MavCmd.VIDEO_START_STREAMING -> {
+                val streamId = message.param1.toInt()
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_STREAMING, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                println("[MAVLink] COMMAND: video start streaming (id=$streamId)")
+                true
+            }
+            MavCmd.VIDEO_STOP_STREAMING -> {
+                val streamId = message.param1.toInt()
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_STOP_STREAMING, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                println("[MAVLink] COMMAND: video stop streaming (id=$streamId)")
+                true
+            }
             else -> false
         }
     }
@@ -934,6 +963,41 @@ class MavlinkUdpServer(
             writeSpeed = 0f
             type = StorageType.UNKNOWN.wrap()
             name = "internal"
+        }
+    }
+
+    // -- VIDEO_STREAM_INFORMATION --
+    private fun buildVideoStreamInformation(): VideoStreamInformation {
+        return VideoStreamInformation {
+            streamId = 1.toUByte()
+            count = 1.toUByte()
+            type = VideoStreamType.RTSP.wrap()
+            flags = listOf(VideoStreamStatusFlags.RUNNING).wrap()
+            framerate = 30f
+            resolutionH = 1920.toUShort()
+            resolutionV = 1080.toUShort()
+            bitrate = 0.toUInt()
+            rotation = 0.toUShort()
+            hfov = 70.toUShort()
+            name = "Potensic Atom2"
+            uri = ""
+            encoding = VideoStreamEncoding.H264.wrap()
+            cameraDeviceId = 1.toUByte()
+        }
+    }
+
+    // -- VIDEO_STREAM_STATUS --
+    private fun buildVideoStreamStatus(): VideoStreamStatus {
+        return VideoStreamStatus {
+            streamId = 1.toUByte()
+            flags = listOf(VideoStreamStatusFlags.RUNNING).wrap()
+            framerate = 30f
+            resolutionH = 1920.toUShort()
+            resolutionV = 1080.toUShort()
+            bitrate = 0.toUInt()
+            rotation = 0.toUShort()
+            hfov = 70.toUShort()
+            cameraDeviceId = 1.toUByte()
         }
     }
 
@@ -1208,6 +1272,14 @@ class MavlinkUdpServer(
             262 -> { // CAMERA_CAPTURE_STATUS
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.ACCEPTED)
                 sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+            }
+            269 -> { // VIDEO_STREAM_INFORMATION
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.ACCEPTED)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildVideoStreamInformation())
+            }
+            270 -> { // VIDEO_STREAM_STATUS
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.ACCEPTED)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildVideoStreamStatus())
             }
             else -> {
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.UNSUPPORTED)
