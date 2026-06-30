@@ -20,6 +20,7 @@ import com.divpundir.mavlink.definitions.common.MavCmd
 import com.divpundir.mavlink.definitions.common.MavFrame as MissionFrameEnum
 import com.divpundir.mavlink.definitions.common.MavMissionResult
 import com.divpundir.mavlink.definitions.common.MavMissionType
+import com.divpundir.mavlink.definitions.common.MavOdidArmStatus
 import com.divpundir.mavlink.definitions.common.MavResult
 import com.divpundir.mavlink.definitions.common.MavSysStatusSensor
 import com.divpundir.mavlink.definitions.common.MissionAck
@@ -30,6 +31,7 @@ import com.divpundir.mavlink.definitions.common.MissionItemReached
 import com.divpundir.mavlink.definitions.common.MissionRequest
 import com.divpundir.mavlink.definitions.common.MissionRequestInt
 import com.divpundir.mavlink.definitions.common.MissionState
+import com.divpundir.mavlink.definitions.common.OpenDroneIdArmStatus
 import com.divpundir.mavlink.definitions.common.SysStatus
 import com.divpundir.mavlink.definitions.minimal.Heartbeat
 import com.divpundir.mavlink.definitions.minimal.MavAutopilot
@@ -54,6 +56,7 @@ class MavlinkUdpServer(
         const val UDP_PORT = 14550
         private val SYSTEM_ID: UByte = 1u
         private val COMPONENT_ID: UByte = 1u
+        private val ODID_COMPONENT_ID: UByte = 236u
         private const val HEARTBEAT_MS = 1000L
         private const val CLIENT_TIMEOUT_MS = 10000L
     }
@@ -62,6 +65,10 @@ class MavlinkUdpServer(
     @Volatile private var running = false
     @Volatile private var latestSnapshot: TelemetrySnapshotLite? = null
     @Volatile private var lastClientRxAtMs = 0L
+    @Volatile private var customModeOverride: UInt? = null
+    @Volatile private var customModeOverrideExpiryMs = 0L
+    @Volatile private var armedOverride: Boolean? = null
+    @Volatile private var armedOverrideExpiryMs = 0L
     private var receiverThread: Thread? = null
     private var heartbeatThread: Thread? = null
     private var openingConnection: MavConnection? = null
@@ -106,6 +113,10 @@ class MavlinkUdpServer(
         heartbeatThread = null
         latestSnapshot = null
         lastClientRxAtMs = 0L
+        customModeOverride = null
+        customModeOverrideExpiryMs = 0L
+        armedOverride = null
+        armedOverrideExpiryMs = 0L
         missionProgressTracker.reset()
         closeActiveConnectionLocked()
         openingConnection?.let {
@@ -272,6 +283,28 @@ class MavlinkUdpServer(
         }
     }
 
+    fun setCustomModeOverride(customMode: UInt?, durationMs: Long) {
+        synchronized(lock) {
+            customModeOverride = customMode
+            customModeOverrideExpiryMs = if (customMode != null && durationMs > 0L) {
+                System.currentTimeMillis() + durationMs
+            } else {
+                0L
+            }
+        }
+    }
+
+    fun setArmedOverride(armed: Boolean?, durationMs: Long) {
+        synchronized(lock) {
+            armedOverride = armed
+            armedOverrideExpiryMs = if (armed != null && durationMs > 0L) {
+                System.currentTimeMillis() + durationMs
+            } else {
+                0L
+            }
+        }
+    }
+
     private fun sendHeartbeatLocked(connection: MavConnection, snapshot: TelemetrySnapshotLite?) {
         val flightState = snapshot?.flightState
         val baseModeFlags = mutableListOf(
@@ -279,15 +312,17 @@ class MavlinkUdpServer(
             MavModeFlag.MANUAL_INPUT_ENABLED,
             MavModeFlag.CUSTOM_MODE_ENABLED,
         )
-        if (flightState?.unlocked == true) {
+        val armed = effectiveArmedLocked(flightState)
+        if (armed) {
             baseModeFlags += MavModeFlag.SAFETY_ARMED
             baseModeFlags += MavModeFlag.STABILIZE_ENABLED
         }
 
         val systemStatus = when {
+            flightState == null && armed -> MavState.ACTIVE
             flightState == null -> MavState.STANDBY
             flightState.flying -> MavState.ACTIVE
-            flightState.unlocked -> MavState.ACTIVE
+            armed -> MavState.ACTIVE
             else -> MavState.STANDBY
         }
 
@@ -295,11 +330,67 @@ class MavlinkUdpServer(
             type = MavType.QUADROTOR.wrap()
             autopilot = MavAutopilot.ARDUPILOTMEGA.wrap()
             baseMode = baseModeFlags.wrap()
-            customMode = 0u
+            customMode = effectiveCustomModeLocked(flightState)
             this.systemStatus = systemStatus.wrap()
             mavlinkVersion = 3u
         }
         sendUnsignedV2Locked(connection, heartbeat)
+        sendOpenDroneIdStatusLocked(connection, flightState != null)
+    }
+
+    private fun effectiveArmedLocked(flightState: FlightStateLite?): Boolean {
+        val now = System.currentTimeMillis()
+        val override = armedOverride
+        if (override != null) {
+            if (armedOverrideExpiryMs == 0L || now <= armedOverrideExpiryMs) {
+                return override
+            }
+            armedOverride = null
+            armedOverrideExpiryMs = 0L
+        }
+        return flightState?.unlocked == true
+    }
+
+    private fun effectiveCustomModeLocked(flightState: FlightStateLite?): UInt {
+        val now = System.currentTimeMillis()
+        val override = customModeOverride
+        if (override != null) {
+            if (customModeOverrideExpiryMs == 0L || now <= customModeOverrideExpiryMs) {
+                return override
+            }
+            customModeOverride = null
+            customModeOverrideExpiryMs = 0L
+        }
+        return if (flightState?.waypointMode == true) 3u else 0u
+    }
+
+    private fun sendOpenDroneIdStatusLocked(connection: MavConnection, hasTelemetry: Boolean) {
+        sendUnsignedV2Locked(
+            connection,
+            systemId = SYSTEM_ID,
+            componentId = ODID_COMPONENT_ID,
+            message = Heartbeat {
+                type = MavType.ODID.wrap()
+                autopilot = MavAutopilot.INVALID.wrap()
+                baseMode = emptyList<MavModeFlag>().wrap()
+                customMode = 0u
+                systemStatus = MavState.ACTIVE.wrap()
+                mavlinkVersion = 3u
+            },
+        )
+        sendUnsignedV2Locked(
+            connection,
+            systemId = SYSTEM_ID,
+            componentId = ODID_COMPONENT_ID,
+            message = OpenDroneIdArmStatus {
+                status = if (hasTelemetry) {
+                    MavOdidArmStatus.GOOD_TO_ARM.wrap()
+                } else {
+                    MavOdidArmStatus.PRE_ARM_FAIL_GENERIC.wrap()
+                }
+                error = if (hasTelemetry) "" else "No telemetry"
+            },
+        )
     }
 
     private fun sendBasicTelemetryLocked(connection: MavConnection, snapshot: TelemetrySnapshotLite) {
@@ -429,51 +520,72 @@ class MavlinkUdpServer(
 
     private fun buildMissionResponderLocked(connection: MavConnection): MissionMavlinkResponder =
         object : MissionMavlinkResponder {
-            override fun requestMissionItem(targetSystem: UByte, targetComponent: UByte, seq: Int) {
+            override fun requestMissionItem(
+                targetSystem: UByte,
+                targetComponent: UByte,
+                seq: Int,
+                missionType: MavMissionType,
+            ) {
                 synchronized(lock) {
                     if (activeConnection !== connection) return
                     sendUnsignedV2Locked(connection, MissionRequestInt {
                         this.targetSystem = targetSystem
                         this.targetComponent = targetComponent
                         this.seq = seq.toUShort()
-                        missionType = MavMissionType.MISSION.wrap()
+                        this.missionType = missionType.wrap()
                     })
                     sendUnsignedV2Locked(connection, MissionRequest {
                         this.targetSystem = targetSystem
                         this.targetComponent = targetComponent
                         this.seq = seq.toUShort()
-                        missionType = MavMissionType.MISSION.wrap()
+                        this.missionType = missionType.wrap()
                     })
                 }
             }
 
-            override fun sendMissionAck(targetSystem: UByte, targetComponent: UByte, result: MavMissionResult) {
+            override fun sendMissionAck(
+                targetSystem: UByte,
+                targetComponent: UByte,
+                result: MavMissionResult,
+                missionType: MavMissionType,
+            ) {
                 synchronized(lock) {
                     if (activeConnection !== connection) return
                     sendUnsignedV2Locked(connection, MissionAck {
                         this.targetSystem = targetSystem
                         this.targetComponent = targetComponent
                         type = result.wrap()
-                        missionType = MavMissionType.MISSION.wrap()
+                        this.missionType = missionType.wrap()
                         opaqueId = 0u
                     })
                 }
             }
 
-            override fun sendMissionCount(targetSystem: UByte, targetComponent: UByte, count: Int, opaqueId: Int) {
+            override fun sendMissionCount(
+                targetSystem: UByte,
+                targetComponent: UByte,
+                count: Int,
+                opaqueId: Int,
+                missionType: MavMissionType,
+            ) {
                 synchronized(lock) {
                     if (activeConnection !== connection) return
                     sendUnsignedV2Locked(connection, MissionCount {
                         this.targetSystem = targetSystem
                         this.targetComponent = targetComponent
                         this.count = count.toUShort()
-                        missionType = MavMissionType.MISSION.wrap()
+                        this.missionType = missionType.wrap()
                         this.opaqueId = opaqueId.toUInt()
                     })
                 }
             }
 
-            override fun sendMissionItemInt(targetSystem: UByte, targetComponent: UByte, item: MissionItemIntLite) {
+            override fun sendMissionItemInt(
+                targetSystem: UByte,
+                targetComponent: UByte,
+                item: MissionItemIntLite,
+                missionType: MavMissionType,
+            ) {
                 synchronized(lock) {
                     if (activeConnection !== connection) return
                     sendUnsignedV2Locked(connection, MissionItemInt {
@@ -491,7 +603,7 @@ class MavlinkUdpServer(
                         x = item.x
                         y = item.y
                         z = item.z.toFloat()
-                        missionType = MavMissionType.MISSION.wrap()
+                        this.missionType = missionType.wrap()
                     })
                 }
             }
@@ -520,7 +632,16 @@ class MavlinkUdpServer(
             ?: MavEnumValue.Companion.fromValue(value.toUInt())
 
     private fun <T : MavMessage<T>> sendUnsignedV2Locked(connection: MavConnection, message: T) {
-        connection.sendUnsignedV2(SYSTEM_ID, COMPONENT_ID, message)
-        logger?.logOutbound(SYSTEM_ID, COMPONENT_ID, message)
+        sendUnsignedV2Locked(connection, SYSTEM_ID, COMPONENT_ID, message)
+    }
+
+    private fun <T : MavMessage<T>> sendUnsignedV2Locked(
+        connection: MavConnection,
+        systemId: UByte,
+        componentId: UByte,
+        message: T,
+    ) {
+        connection.sendUnsignedV2(systemId, componentId, message)
+        logger?.logOutbound(systemId, componentId, message)
     }
 }

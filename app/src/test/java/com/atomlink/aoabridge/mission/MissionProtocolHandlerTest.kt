@@ -91,7 +91,9 @@ class MissionProtocolHandlerTest {
 
         assertEquals(2, responder.missionAcks.size)
         assertEquals(MavMissionResult.MAV_MISSION_ACCEPTED, responder.missionAcks[0].result)
+        assertEquals(MavMissionType.FENCE, responder.missionAcks[0].missionType)
         assertEquals(MavMissionResult.MAV_MISSION_ACCEPTED, responder.missionAcks[1].result)
+        assertEquals(MavMissionType.RALLY, responder.missionAcks[1].missionType)
         assertTrue(responder.requestedSeqs.isEmpty())
         assertTrue(uploader.uploadCalls.isEmpty())
     }
@@ -108,10 +110,9 @@ class MissionProtocolHandlerTest {
 
         handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
         assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
-        awaitCommandAcks(responder, 2)
-        assertEquals(2, responder.commandAcks.size)
-        assertEquals(MavResult.IN_PROGRESS, responder.commandAcks[0].result)
-        assertEquals(MavResult.ACCEPTED, responder.commandAcks[1].result)
+        awaitCommandAcks(responder, 1)
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
         assertEquals(1, uploader.startCalls.size)
         assertEquals(0, uploader.startCalls.single().second)
 
@@ -137,10 +138,110 @@ class MissionProtocolHandlerTest {
 
         handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
         assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        awaitCommandAcks(responder, 1)
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
+    }
+
+    @Test
+    fun doSetModeGuidedAndAutoAreHandledLikeQgcExpects() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        val modeOverrides = mutableListOf<Pair<UInt?, Long>>()
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            onCustomModeOverride = { customMode, durationMs ->
+                modeOverrides += customMode to durationMs
+            },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        handler.onFrame(frame(doSetModeCommand(customMode = 4), systemId = 255u, componentId = 190u), responder)
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavCmd.DO_SET_MODE, responder.commandAcks[0].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
+
+        handler.onFrame(frame(doSetModeCommand(customMode = 3), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
         awaitCommandAcks(responder, 2)
         assertEquals(2, responder.commandAcks.size)
-        assertEquals(MavResult.IN_PROGRESS, responder.commandAcks[0].result)
-        assertEquals(MavResult.FAILED, responder.commandAcks[1].result)
+        assertEquals(MavCmd.DO_SET_MODE, responder.commandAcks[1].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[1].result)
+        assertEquals(listOf(4u to 5_000L, 3u to 10_000L), modeOverrides)
+        assertEquals(1, uploader.startCalls.size)
+        assertEquals(0, uploader.startCalls.single().second)
+    }
+
+    @Test
+    fun doSetModeLandAndRtlDispatchFlightCommands() {
+        val uploader = FakeMissionUploader(uploadResult = true)
+        val modeOverrides = mutableListOf<Pair<UInt?, Long>>()
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            onCustomModeOverride = { customMode, durationMs ->
+                modeOverrides += customMode to durationMs
+            },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(doSetModeCommand(customMode = 9), systemId = 255u, componentId = 190u), responder)
+        handler.onFrame(frame(doSetModeCommand(customMode = 6), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(2, responder.commandAcks.size)
+        assertEquals(MavCmd.DO_SET_MODE, responder.commandAcks[0].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
+        assertEquals(MavCmd.DO_SET_MODE, responder.commandAcks[1].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[1].result)
+        assertEquals(1, uploader.landCalls)
+        assertEquals(1, uploader.returnToHomeCalls)
+        assertEquals(listOf(null to 0L, null to 0L), modeOverrides)
+    }
+
+    @Test
+    fun armDisarmAreAcknowledgedAndDriveArmedOverride() {
+        val armedOverrides = mutableListOf<Pair<Boolean?, Long>>()
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { null },
+            onArmedOverride = { armed, durationMs ->
+                armedOverrides += armed to durationMs
+            },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(armDisarmCommand(arm = true), systemId = 255u, componentId = 190u), responder)
+        handler.onFrame(frame(armDisarmCommand(arm = false), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(2, responder.commandAcks.size)
+        assertEquals(MavCmd.COMPONENT_ARM_DISARM, responder.commandAcks[0].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
+        assertEquals(MavCmd.COMPONENT_ARM_DISARM, responder.commandAcks[1].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[1].result)
+        assertEquals(listOf(true to 30_000L, false to 10_000L), armedOverrides)
+    }
+
+    @Test
+    fun navTakeoffLandAndRtlAreAcknowledgedAndSentToUploader() {
+        val uploader = FakeMissionUploader(uploadResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(navTakeoffCommand(), systemId = 255u, componentId = 190u), responder)
+        handler.onFrame(frame(navLandCommand(), systemId = 255u, componentId = 190u), responder)
+        handler.onFrame(frame(navReturnToLaunchCommand(), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(3, responder.commandAcks.size)
+        assertEquals(MavCmd.NAV_TAKEOFF, responder.commandAcks[0].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
+        assertEquals(MavCmd.NAV_LAND, responder.commandAcks[1].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[1].result)
+        assertEquals(MavCmd.NAV_RETURN_TO_LAUNCH, responder.commandAcks[2].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[2].result)
+        assertEquals(1, uploader.takeoffCalls)
+        assertEquals(1, uploader.landCalls)
+        assertEquals(1, uploader.returnToHomeCalls)
     }
 
     private fun missionCount(count: Int, missionType: MavMissionType = MavMissionType.MISSION): MissionCount = MissionCount {
@@ -208,6 +309,76 @@ class MissionProtocolHandlerTest {
         param7 = 0f
     }
 
+    private fun doSetModeCommand(customMode: Int): CommandLong = CommandLong {
+        targetSystem = 1u
+        targetComponent = 1u
+        command = MavCmd.DO_SET_MODE.wrap()
+        confirmation = 0u
+        param1 = 1f
+        param2 = customMode.toFloat()
+        param3 = 0f
+        param4 = 0f
+        param5 = 0f
+        param6 = 0f
+        param7 = 0f
+    }
+
+    private fun armDisarmCommand(arm: Boolean): CommandLong = CommandLong {
+        targetSystem = 1u
+        targetComponent = 1u
+        command = MavCmd.COMPONENT_ARM_DISARM.wrap()
+        confirmation = 0u
+        param1 = if (arm) 1f else 0f
+        param2 = 0f
+        param3 = 0f
+        param4 = 0f
+        param5 = 0f
+        param6 = 0f
+        param7 = 0f
+    }
+
+    private fun navTakeoffCommand(): CommandLong = CommandLong {
+        targetSystem = 1u
+        targetComponent = 1u
+        command = MavCmd.NAV_TAKEOFF.wrap()
+        confirmation = 0u
+        param1 = 0f
+        param2 = 0f
+        param3 = 0f
+        param4 = 0f
+        param5 = 0f
+        param6 = 0f
+        param7 = 3.048f
+    }
+
+    private fun navLandCommand(): CommandLong = CommandLong {
+        targetSystem = 1u
+        targetComponent = 1u
+        command = MavCmd.NAV_LAND.wrap()
+        confirmation = 0u
+        param1 = 0f
+        param2 = 0f
+        param3 = 0f
+        param4 = 0f
+        param5 = 0f
+        param6 = 0f
+        param7 = 0f
+    }
+
+    private fun navReturnToLaunchCommand(): CommandLong = CommandLong {
+        targetSystem = 1u
+        targetComponent = 1u
+        command = MavCmd.NAV_RETURN_TO_LAUNCH.wrap()
+        confirmation = 0u
+        param1 = 0f
+        param2 = 0f
+        param3 = 0f
+        param4 = 0f
+        param5 = 0f
+        param6 = 0f
+        param7 = 0f
+    }
+
     private fun frame(
         message: MavMessage<*>,
         systemId: UByte = 255u,
@@ -240,6 +411,9 @@ class MissionProtocolHandlerTest {
         override var lastError: String? = null
         val uploadCalls = mutableListOf<UploadCall>()
         val startCalls = mutableListOf<Pair<Long, Int>>()
+        var takeoffCalls = 0
+        var landCalls = 0
+        var returnToHomeCalls = 0
         var clearCalls = 0
         val uploadLatch = CountDownLatch(1)
         val startLatch = CountDownLatch(1)
@@ -268,6 +442,21 @@ class MissionProtocolHandlerTest {
             return startResult
         }
 
+        override fun takeoff(): Boolean {
+            takeoffCalls += 1
+            return true
+        }
+
+        override fun land(): Boolean {
+            landCalls += 1
+            return true
+        }
+
+        override fun returnToHome(): Boolean {
+            returnToHomeCalls += 1
+            return true
+        }
+
         override fun stopMission(taskId: Long): Boolean = true
 
         override fun clearMission(): Boolean {
@@ -292,31 +481,66 @@ class MissionProtocolHandlerTest {
     }
 
     private class FakeResponder : MissionMavlinkResponder {
-        data class MissionAckCall(val targetSystem: UByte, val targetComponent: UByte, val result: MavMissionResult)
-        data class MissionCountCall(val targetSystem: UByte, val targetComponent: UByte, val count: Int, val opaqueId: Int)
-        data class MissionItemCall(val targetSystem: UByte, val targetComponent: UByte, val item: MissionItemIntLite)
+        data class MissionRequestCall(val targetSystem: UByte, val targetComponent: UByte, val seq: Int, val missionType: MavMissionType)
+        data class MissionAckCall(
+            val targetSystem: UByte,
+            val targetComponent: UByte,
+            val result: MavMissionResult,
+            val missionType: MavMissionType,
+        )
+        data class MissionCountCall(
+            val targetSystem: UByte,
+            val targetComponent: UByte,
+            val count: Int,
+            val opaqueId: Int,
+            val missionType: MavMissionType,
+        )
+        data class MissionItemCall(
+            val targetSystem: UByte,
+            val targetComponent: UByte,
+            val item: MissionItemIntLite,
+            val missionType: MavMissionType,
+        )
         data class CommandAckCall(val targetSystem: UByte, val targetComponent: UByte, val command: MavCmd, val result: MavResult)
 
+        val missionRequests = Collections.synchronizedList(mutableListOf<MissionRequestCall>())
         val requestedSeqs = Collections.synchronizedList(mutableListOf<Int>())
         val missionAcks = Collections.synchronizedList(mutableListOf<MissionAckCall>())
         val missionCounts = Collections.synchronizedList(mutableListOf<MissionCountCall>())
         val sentMissionItems = Collections.synchronizedList(mutableListOf<MissionItemCall>())
         val commandAcks = Collections.synchronizedList(mutableListOf<CommandAckCall>())
 
-        override fun requestMissionItem(targetSystem: UByte, targetComponent: UByte, seq: Int) {
+        override fun requestMissionItem(targetSystem: UByte, targetComponent: UByte, seq: Int, missionType: MavMissionType) {
+            missionRequests += MissionRequestCall(targetSystem, targetComponent, seq, missionType)
             requestedSeqs += seq
         }
 
-        override fun sendMissionAck(targetSystem: UByte, targetComponent: UByte, result: MavMissionResult) {
-            missionAcks += MissionAckCall(targetSystem, targetComponent, result)
+        override fun sendMissionAck(
+            targetSystem: UByte,
+            targetComponent: UByte,
+            result: MavMissionResult,
+            missionType: MavMissionType,
+        ) {
+            missionAcks += MissionAckCall(targetSystem, targetComponent, result, missionType)
         }
 
-        override fun sendMissionCount(targetSystem: UByte, targetComponent: UByte, count: Int, opaqueId: Int) {
-            missionCounts += MissionCountCall(targetSystem, targetComponent, count, opaqueId)
+        override fun sendMissionCount(
+            targetSystem: UByte,
+            targetComponent: UByte,
+            count: Int,
+            opaqueId: Int,
+            missionType: MavMissionType,
+        ) {
+            missionCounts += MissionCountCall(targetSystem, targetComponent, count, opaqueId, missionType)
         }
 
-        override fun sendMissionItemInt(targetSystem: UByte, targetComponent: UByte, item: MissionItemIntLite) {
-            sentMissionItems += MissionItemCall(targetSystem, targetComponent, item)
+        override fun sendMissionItemInt(
+            targetSystem: UByte,
+            targetComponent: UByte,
+            item: MissionItemIntLite,
+            missionType: MavMissionType,
+        ) {
+            sentMissionItems += MissionItemCall(targetSystem, targetComponent, item, missionType)
         }
 
         override fun sendCommandAck(targetSystem: UByte, targetComponent: UByte, command: MavCmd, result: MavResult) {

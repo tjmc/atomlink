@@ -1,6 +1,7 @@
 package com.atomlink.aoabridge.mission
 
 import android.util.Log
+import com.atomlink.aoabridge.telemetry.RemoteIdConfigLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.telemetry.WaypointDataAckLite
 import com.atomlink.aoabridge.telemetry.WaypointHeadAckLite
@@ -25,6 +26,7 @@ class MissionDebugJsonlLogger(baseDir: File) {
     private var lastDataAck: WaypointDataAckLite? = null
     private var lastTaskAck: WaypointTaskAckLite? = null
     private var lastProgress: WaypointProgressLite? = null
+    private var lastRemoteIdConfig: RemoteIdConfigLite? = null
 
     init {
         val logDir = File(baseDir, "logs")
@@ -56,78 +58,123 @@ class MissionDebugJsonlLogger(baseDir: File) {
         snapshot.waypointHeadAck?.let {
             if (it != lastHeadAck) {
                 lastHeadAck = it
-                writeRecord(
-                    linkedMapOf(
-                        "ts" to (System.currentTimeMillis() / 1000.0),
-                        "dir" to "in",
-                        "event" to "waypoint_head_ack",
-                        "fields" to linkedMapOf(
-                            "success" to it.success,
-                            "error_code" to it.errorCode,
-                        ),
-                    )
+                writeInboundRecord(
+                    event = "waypoint_head_ack",
+                    fields = linkedMapOf(
+                        "success" to it.success,
+                        "error_code" to it.errorCode,
+                    ),
                 )
             }
         }
         snapshot.waypointDataAck?.let {
             if (it != lastDataAck) {
                 lastDataAck = it
-                writeRecord(
-                    linkedMapOf(
-                        "ts" to (System.currentTimeMillis() / 1000.0),
-                        "dir" to "in",
-                        "event" to "waypoint_data_ack",
-                        "fields" to linkedMapOf(
-                            "success" to it.success,
-                            "start_index" to it.startIndex,
-                            "error_code" to it.errorCode,
-                        ),
-                    )
+                writeInboundRecord(
+                    event = "waypoint_data_ack",
+                    fields = linkedMapOf(
+                        "success" to it.success,
+                        "start_index" to it.startIndex,
+                        "error_code" to it.errorCode,
+                    ),
                 )
             }
         }
         snapshot.waypointTaskAck?.let {
             if (it != lastTaskAck) {
                 lastTaskAck = it
-                writeRecord(
-                    linkedMapOf(
-                        "ts" to (System.currentTimeMillis() / 1000.0),
-                        "dir" to "in",
-                        "event" to "waypoint_task_ack",
-                        "fields" to linkedMapOf(
-                            "is_start" to it.isStart,
-                            "task_id" to it.taskId,
-                            "start_index" to it.startIndex,
-                            "ack_status" to it.ackStatus,
-                            "seq_id" to it.seqId,
-                        ),
-                    )
+                writeInboundRecord(
+                    event = "waypoint_task_ack",
+                    fields = linkedMapOf(
+                        "is_start" to it.isStart,
+                        "task_id" to it.taskId,
+                        "start_index" to it.startIndex,
+                        "ack_status" to it.ackStatus,
+                        "seq_id" to it.seqId,
+                    ),
                 )
             }
         }
         snapshot.waypointProgress?.let {
             if (it != lastProgress) {
                 lastProgress = it
-                writeRecord(
-                    linkedMapOf(
-                        "ts" to (System.currentTimeMillis() / 1000.0),
-                        "dir" to "in",
-                        "event" to "waypoint_progress",
-                        "fields" to linkedMapOf(
-                            "route_id" to it.routeId,
-                            "wp_index" to it.wpIndex,
-                            "wp_progress" to it.wpProgress,
-                            "wp_hover_counter" to it.wpHoverCounter,
-                            "wp_sum" to it.wpSum,
-                            "current_time_s" to it.currentTimeS,
-                            "total_time_s" to it.totalTimeS,
-                            "current_distance_m" to it.currentDistanceM,
-                            "total_distance_m" to it.totalDistanceM,
-                        ),
-                    )
+                writeInboundRecord(
+                    event = "waypoint_progress",
+                    fields = progressFields(it),
                 )
             }
         }
+        snapshot.remoteIdConfig?.let {
+            if (it != lastRemoteIdConfig) {
+                lastRemoteIdConfig = it
+                writeInboundRecord(
+                    event = "remote_id_read_rx",
+                    fields = remoteIdFields(it),
+                )
+            }
+        }
+    }
+
+    fun logMissionStartConfirmed(
+        missionId: Long,
+        startIndex: Int,
+        source: String,
+        fields: Map<String, Any?> = emptyMap(),
+    ) {
+        writeLifecycleRecord(
+            event = "mission_start_confirmed",
+            missionId = missionId,
+            startIndex = startIndex,
+            source = source,
+            fields = fields,
+        )
+    }
+
+    fun logMissionStartFailed(
+        missionId: Long,
+        startIndex: Int,
+        source: String,
+        error: String,
+        fields: Map<String, Any?> = emptyMap(),
+    ) {
+        val fullFields = linkedMapOf<String, Any?>("error" to error)
+        fullFields.putAll(fields)
+        writeLifecycleRecord(
+            event = "mission_start_failed",
+            missionId = missionId,
+            startIndex = startIndex,
+            source = source,
+            fields = fullFields,
+        )
+    }
+
+    fun logMissionCompletion(
+        progress: WaypointProgressLite,
+        source: String,
+    ) {
+        writeLifecycleRecord(
+            event = "mission_complete_confirmed",
+            missionId = progress.routeId,
+            startIndex = progress.wpIndex,
+            source = source,
+            fields = progressFields(progress),
+        )
+    }
+
+    fun logInternalEvent(
+        event: String,
+        source: String,
+        fields: Map<String, Any?> = emptyMap(),
+    ) {
+        writeRecord(
+            linkedMapOf(
+                "ts" to (System.currentTimeMillis() / 1000.0),
+                "dir" to "internal",
+                "event" to event,
+                "source" to source,
+                "fields" to fields,
+            )
+        )
     }
 
     fun close() {
@@ -143,6 +190,8 @@ class MissionDebugJsonlLogger(baseDir: File) {
         frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == WaypointProtocol.SUB_WAYPOINT_DATA -> "waypoint_data_tx"
         frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == WaypointProtocol.SUB_WAYPOINT_CLEAR -> "waypoint_clear_tx"
         frame.cmd == WaypointProtocol.CMD_FLIGHT_CTRL && frame.sub == WaypointProtocol.SUB_WAYPOINT_TASK -> if (frame.payloadBytes.getOrNull(2) == 1.toByte()) "waypoint_task_start_tx" else "waypoint_task_stop_tx"
+        frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == 0x6E -> "remote_id_write_tx"
+        frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == 0x73 -> "remote_id_read_tx"
         frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == WaypointProtocol.SUB_PRO_PARAMS -> describeCameraProEvent(frame.payloadBytes)
         frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == WaypointProtocol.SUB_RECORD_VIDEO -> if (frame.payloadBytes.firstOrNull() == 0x01.toByte()) "record_start_tx" else "record_stop_tx"
         frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == WaypointProtocol.SUB_TAKE_PHOTO -> "take_photo_tx"
@@ -179,6 +228,61 @@ class MissionDebugJsonlLogger(baseDir: File) {
 
     private fun u16le(data: ByteArray, offset: Int): Int =
         (data[offset].toInt() and 0xFF) or ((data[offset + 1].toInt() and 0xFF) shl 8)
+
+    private fun progressFields(progress: WaypointProgressLite): LinkedHashMap<String, Any?> = linkedMapOf(
+        "route_id" to progress.routeId,
+        "wp_index" to progress.wpIndex,
+        "wp_progress" to progress.wpProgress,
+        "wp_hover_counter" to progress.wpHoverCounter,
+        "wp_sum" to progress.wpSum,
+        "current_time_s" to progress.currentTimeS,
+        "total_time_s" to progress.totalTimeS,
+        "current_distance_m" to progress.currentDistanceM,
+        "total_distance_m" to progress.totalDistanceM,
+    )
+
+    private fun remoteIdFields(config: RemoteIdConfigLite): LinkedHashMap<String, Any?> = linkedMapOf(
+        "entries" to config.entries.map {
+            linkedMapOf(
+                "region_code" to it.regionCode,
+                "registry_id" to it.registryId,
+                "operator_id" to it.operatorId,
+                "self_id" to it.selfId,
+                "rid_type" to it.ridType,
+            )
+        },
+    )
+
+    private fun writeInboundRecord(event: String, fields: Map<String, Any?>) {
+        writeRecord(
+            linkedMapOf(
+                "ts" to (System.currentTimeMillis() / 1000.0),
+                "dir" to "in",
+                "event" to event,
+                "fields" to fields,
+            )
+        )
+    }
+
+    private fun writeLifecycleRecord(
+        event: String,
+        missionId: Long,
+        startIndex: Int,
+        source: String,
+        fields: Map<String, Any?>,
+    ) {
+        writeRecord(
+            linkedMapOf(
+                "ts" to (System.currentTimeMillis() / 1000.0),
+                "dir" to "internal",
+                "event" to event,
+                "mission_id" to missionId,
+                "start_index" to startIndex,
+                "source" to source,
+                "fields" to fields,
+            )
+        )
+    }
 
     private fun writeRecord(record: Map<String, Any?>) {
         synchronized(lock) {

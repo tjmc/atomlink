@@ -67,6 +67,18 @@ data class WaypointProgressLite(
     val totalDistanceM: Int,
 )
 
+data class RemoteIdEntryLite(
+    val regionCode: String,
+    val registryId: String,
+    val operatorId: String,
+    val selfId: String,
+    val ridType: Int,
+)
+
+data class RemoteIdConfigLite(
+    val entries: List<RemoteIdEntryLite>,
+)
+
 data class TelemetrySnapshotLite(
     val gps: GpsTelemetryLite?,
     val flightState: FlightStateLite?,
@@ -75,6 +87,7 @@ data class TelemetrySnapshotLite(
     val waypointDataAck: WaypointDataAckLite?,
     val waypointTaskAck: WaypointTaskAckLite?,
     val waypointProgress: WaypointProgressLite?,
+    val remoteIdConfig: RemoteIdConfigLite? = null,
     val lastUpdatedAtMs: Long,
 ) {
     fun toDisplayText(): String {
@@ -85,7 +98,8 @@ data class TelemetrySnapshotLite(
             waypointHeadAck == null &&
             waypointDataAck == null &&
             waypointTaskAck == null &&
-            waypointProgress == null
+            waypointProgress == null &&
+            remoteIdConfig == null
         ) {
             return "Waiting for local telemetry..."
         }
@@ -124,6 +138,10 @@ data class TelemetrySnapshotLite(
             lines += "Upload ACK: ${if (it.success) "ok" else "error ${it.errorCode}"} resume=${it.startIndex}"
         } ?: waypointHeadAck?.let {
             lines += "Upload head ACK: ${if (it.success) "ok" else "error ${it.errorCode}"}"
+        }
+        remoteIdConfig?.entries?.firstOrNull()?.let {
+            lines += "Remote ID: ${it.regionCode.ifBlank { "--" }} reg=${it.registryId.ifBlank { "--" }}"
+            lines += "RID IDs: operator=${it.operatorId.ifBlank { "--" }} self=${it.selfId.ifBlank { "--" }}"
         }
         return lines.joinToString("\n")
     }

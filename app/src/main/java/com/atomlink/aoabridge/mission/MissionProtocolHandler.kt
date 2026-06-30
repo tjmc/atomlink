@@ -17,10 +17,31 @@ import com.divpundir.mavlink.definitions.common.MissionRequestList
 import kotlin.math.roundToInt
 
 interface MissionMavlinkResponder {
-    fun requestMissionItem(targetSystem: UByte, targetComponent: UByte, seq: Int)
-    fun sendMissionAck(targetSystem: UByte, targetComponent: UByte, result: MavMissionResult)
-    fun sendMissionCount(targetSystem: UByte, targetComponent: UByte, count: Int, opaqueId: Int = 0)
-    fun sendMissionItemInt(targetSystem: UByte, targetComponent: UByte, item: MissionItemIntLite)
+    fun requestMissionItem(
+        targetSystem: UByte,
+        targetComponent: UByte,
+        seq: Int,
+        missionType: MavMissionType = MavMissionType.MISSION,
+    )
+    fun sendMissionAck(
+        targetSystem: UByte,
+        targetComponent: UByte,
+        result: MavMissionResult,
+        missionType: MavMissionType = MavMissionType.MISSION,
+    )
+    fun sendMissionCount(
+        targetSystem: UByte,
+        targetComponent: UByte,
+        count: Int,
+        opaqueId: Int = 0,
+        missionType: MavMissionType = MavMissionType.MISSION,
+    )
+    fun sendMissionItemInt(
+        targetSystem: UByte,
+        targetComponent: UByte,
+        item: MissionItemIntLite,
+        missionType: MavMissionType = MavMissionType.MISSION,
+    )
     fun sendCommandAck(targetSystem: UByte, targetComponent: UByte, command: MavCmd, result: MavResult)
 }
 
@@ -37,6 +58,12 @@ interface MissionUploader {
 
     fun startMission(taskId: Long, startIndex: Int = 0): Boolean
 
+    fun takeoff(): Boolean
+
+    fun land(): Boolean
+
+    fun returnToHome(): Boolean
+
     fun stopMission(taskId: Long): Boolean
 
     fun clearMission(): Boolean
@@ -51,6 +78,8 @@ class MissionProtocolHandler(
     private val onStatus: (String) -> Unit = {},
     private val normalizer: MissionNormalizer = MissionNormalizer(),
     private val localSystemId: UByte = 1u,
+    private val onCustomModeOverride: (customMode: UInt?, durationMs: Long) -> Unit = { _, _ -> },
+    private val onArmedOverride: (armed: Boolean?, durationMs: Long) -> Unit = { _, _ -> },
 ) {
     private val lock = Any()
 
@@ -64,6 +93,18 @@ class MissionProtocolHandler(
 
     private var storedMissionItems: List<MissionItemIntLite> = emptyList()
     private var storedMissionId = 0L
+
+    companion object {
+        private const val COPTER_MODE_AUTO = 3
+        private const val COPTER_MODE_GUIDED = 4
+        private const val COPTER_MODE_LOITER = 5
+        private const val COPTER_MODE_RTL = 6
+        private const val COPTER_MODE_LAND = 9
+        private const val MODE_OVERRIDE_GUIDED_MS = 5_000L
+        private const val MODE_OVERRIDE_AUTO_MS = 10_000L
+        private const val ARMED_OVERRIDE_ARM_MS = 30_000L
+        private const val ARMED_OVERRIDE_DISARM_MS = 10_000L
+    }
 
     fun onFrame(frame: MavFrame<out MavMessage<*>>, responder: MissionMavlinkResponder) {
         when (val message = frame.message) {
@@ -94,13 +135,23 @@ class MissionProtocolHandler(
                 uploaderProvider()?.clearMission()
             }
             onStatus("MISSION_COUNT ${missionTypeName(missionType)}: empty upload accepted")
-            responder.sendMissionAck(message.targetSystem, message.targetComponent, MavMissionResult.MAV_MISSION_ACCEPTED)
+            responder.sendMissionAck(
+                message.targetSystem,
+                message.targetComponent,
+                MavMissionResult.MAV_MISSION_ACCEPTED,
+                missionType ?: MavMissionType.MISSION,
+            )
             return
         }
 
-        if (missionType != MavMissionType.MISSION) {
+        if (missionType != null && missionType != MavMissionType.MISSION) {
             onStatus("MISSION_COUNT ${missionTypeName(missionType)}: non-mission uploads unsupported")
-            responder.sendMissionAck(message.targetSystem, message.targetComponent, MavMissionResult.MAV_MISSION_UNSUPPORTED)
+            responder.sendMissionAck(
+                message.targetSystem,
+                message.targetComponent,
+                MavMissionResult.MAV_MISSION_UNSUPPORTED,
+                missionType,
+            )
             return
         }
 
@@ -121,7 +172,7 @@ class MissionProtocolHandler(
         }
 
         onStatus("MISSION_COUNT: $count items — requesting first")
-        responder.requestMissionItem(message.targetSystem, message.targetComponent, 0)
+        responder.requestMissionItem(message.targetSystem, message.targetComponent, 0, MavMissionType.MISSION)
     }
 
     private fun handleMissionItemInt(message: MissionItemInt, responder: MissionMavlinkResponder) {
@@ -159,7 +210,7 @@ class MissionProtocolHandler(
         }
 
         if (completedItems == null) {
-            responder.requestMissionItem(requestTargetSystem, requestTargetComponent, nextSeq!!)
+            responder.requestMissionItem(requestTargetSystem, requestTargetComponent, nextSeq!!, MavMissionType.MISSION)
             return
         }
 
@@ -169,7 +220,12 @@ class MissionProtocolHandler(
                 clearPendingLocked()
             }
             onStatus("Mission rejected: ${normalized.error ?: "no navigation waypoints"}")
-            responder.sendMissionAck(requestTargetSystem, requestTargetComponent, MavMissionResult.MAV_MISSION_ERROR)
+            responder.sendMissionAck(
+                requestTargetSystem,
+                requestTargetComponent,
+                MavMissionResult.MAV_MISSION_ERROR,
+                MavMissionType.MISSION,
+            )
             return
         }
 
@@ -180,7 +236,12 @@ class MissionProtocolHandler(
             token = uploadToken
         }
         onStatus("MISSION upload accepted (${completedItems.size} items)")
-        responder.sendMissionAck(requestTargetSystem, requestTargetComponent, MavMissionResult.MAV_MISSION_ACCEPTED)
+        responder.sendMissionAck(
+            requestTargetSystem,
+            requestTargetComponent,
+            MavMissionResult.MAV_MISSION_ACCEPTED,
+            MavMissionType.MISSION,
+        )
         startUploadThread(completedItems, missionId, token)
     }
 
@@ -201,7 +262,12 @@ class MissionProtocolHandler(
             uploaderProvider()?.clearMission()
         }
         onStatus("MISSION_CLEAR_ALL ${missionTypeName(missionType)}: cleared local state")
-        responder.sendMissionAck(message.targetSystem, message.targetComponent, MavMissionResult.MAV_MISSION_ACCEPTED)
+        responder.sendMissionAck(
+            message.targetSystem,
+            message.targetComponent,
+            MavMissionResult.MAV_MISSION_ACCEPTED,
+            missionType ?: MavMissionType.MISSION,
+        )
     }
 
     private fun handleMissionRequestList(
@@ -214,12 +280,12 @@ class MissionProtocolHandler(
             return
         }
         if (missionType != null && missionType != MavMissionType.MISSION && missionType != MavMissionType.ALL) {
-            responder.sendMissionCount(frame.systemId, frame.componentId, 0, 0)
+            responder.sendMissionCount(frame.systemId, frame.componentId, 0, 0, missionType)
             return
         }
         val items = synchronized(lock) { storedMissionItems }
         val missionId = synchronized(lock) { storedMissionId }
-        responder.sendMissionCount(frame.systemId, frame.componentId, items.size, missionId.toInt())
+        responder.sendMissionCount(frame.systemId, frame.componentId, items.size, missionId.toInt(), MavMissionType.MISSION)
     }
 
     private fun handleMissionRequest(
@@ -229,10 +295,15 @@ class MissionProtocolHandler(
     ) {
         val item = synchronized(lock) { storedMissionItems.getOrNull(seq) }
         if (item == null) {
-            responder.sendMissionAck(frame.systemId, frame.componentId, MavMissionResult.MAV_MISSION_INVALID_SEQUENCE)
+            responder.sendMissionAck(
+                frame.systemId,
+                frame.componentId,
+                MavMissionResult.MAV_MISSION_INVALID_SEQUENCE,
+                MavMissionType.MISSION,
+            )
             return
         }
-        responder.sendMissionItemInt(frame.systemId, frame.componentId, item)
+        responder.sendMissionItemInt(frame.systemId, frame.componentId, item, MavMissionType.MISSION)
     }
 
     private fun handleCommandLong(
@@ -243,27 +314,138 @@ class MissionProtocolHandler(
         if (!isForLocalTarget(message.targetSystem)) {
             return
         }
-        if (message.command.entry != MavCmd.MISSION_START) {
+        when (message.command.entry) {
+            MavCmd.MISSION_START -> beginMissionStart(
+                frame = frame,
+                responder = responder,
+                ackCommand = MavCmd.MISSION_START,
+                startIndex = message.param1.toInt().coerceAtLeast(0),
+                statusPrefix = "MISSION_START",
+            )
+            MavCmd.DO_SET_MODE -> handleDoSetMode(frame, message, responder)
+            MavCmd.COMPONENT_ARM_DISARM -> handleArmDisarm(frame, message, responder)
+            MavCmd.NAV_TAKEOFF -> handleSimpleFlightCommand(frame, responder, MavCmd.NAV_TAKEOFF, "TAKEOFF") { it.takeoff() }
+            MavCmd.NAV_LAND -> handleSimpleFlightCommand(frame, responder, MavCmd.NAV_LAND, "LAND") { it.land() }
+            MavCmd.NAV_RETURN_TO_LAUNCH -> handleSimpleFlightCommand(frame, responder, MavCmd.NAV_RETURN_TO_LAUNCH, "RTL") { it.returnToHome() }
+            else -> Unit
+        }
+    }
+
+    private fun handleSimpleFlightCommand(
+        frame: MavFrame<out MavMessage<*>>,
+        responder: MissionMavlinkResponder,
+        command: MavCmd,
+        label: String,
+        action: (MissionUploader) -> Boolean,
+    ) {
+        val uploader = uploaderProvider()
+        if (uploader == null) {
+            onStatus("$label rejected: uploader unavailable")
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.DENIED)
             return
         }
+        if (!action(uploader)) {
+            onStatus("$label failed: ${uploader.lastError ?: "unknown error"}")
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.FAILED)
+            return
+        }
+        onStatus("$label accepted")
+        responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.ACCEPTED)
+    }
 
+    private fun handleArmDisarm(
+        frame: MavFrame<out MavMessage<*>>,
+        message: CommandLong,
+        responder: MissionMavlinkResponder,
+    ) {
+        val arm = message.param1 >= 0.5f
+        if (arm) {
+            onArmedOverride(true, ARMED_OVERRIDE_ARM_MS)
+            onStatus("ARM acknowledged (RC-controlled, faking armed state)")
+        } else {
+            onArmedOverride(false, ARMED_OVERRIDE_DISARM_MS)
+            onStatus("DISARM acknowledged (RC-controlled, faking disarmed state)")
+        }
+        responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.COMPONENT_ARM_DISARM, MavResult.ACCEPTED)
+    }
+
+    private fun handleDoSetMode(
+        frame: MavFrame<out MavMessage<*>>,
+        message: CommandLong,
+        responder: MissionMavlinkResponder,
+    ) {
+        val customMode = message.param2.toInt()
+        when (customMode) {
+            COPTER_MODE_GUIDED -> {
+                onCustomModeOverride(COPTER_MODE_GUIDED.toUInt(), MODE_OVERRIDE_GUIDED_MS)
+                onStatus("DO_SET_MODE GUIDED accepted")
+                responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.DO_SET_MODE, MavResult.ACCEPTED)
+            }
+            COPTER_MODE_AUTO -> {
+                onCustomModeOverride(COPTER_MODE_AUTO.toUInt(), MODE_OVERRIDE_AUTO_MS)
+                beginMissionStart(
+                    frame = frame,
+                    responder = responder,
+                    ackCommand = MavCmd.DO_SET_MODE,
+                    startIndex = 0,
+                    statusPrefix = "DO_SET_MODE AUTO",
+                )
+            }
+            COPTER_MODE_LOITER -> {
+                onStatus("DO_SET_MODE LOITER accepted")
+                responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.DO_SET_MODE, MavResult.ACCEPTED)
+            }
+            COPTER_MODE_RTL -> {
+                onCustomModeOverride(null, 0L)
+                handleSimpleFlightCommand(
+                    frame = frame,
+                    responder = responder,
+                    command = MavCmd.DO_SET_MODE,
+                    label = "DO_SET_MODE RTL",
+                    action = { it.returnToHome() },
+                )
+            }
+            COPTER_MODE_LAND -> {
+                onCustomModeOverride(null, 0L)
+                handleSimpleFlightCommand(
+                    frame = frame,
+                    responder = responder,
+                    command = MavCmd.DO_SET_MODE,
+                    label = "DO_SET_MODE LAND",
+                    action = { it.land() },
+                )
+            }
+            else -> {
+                onStatus("DO_SET_MODE custom_mode=$customMode accepted (no-op)")
+                responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.DO_SET_MODE, MavResult.ACCEPTED)
+            }
+        }
+    }
+
+    private fun beginMissionStart(
+        frame: MavFrame<out MavMessage<*>>,
+        responder: MissionMavlinkResponder,
+        ackCommand: MavCmd,
+        startIndex: Int,
+        statusPrefix: String,
+    ) {
         val uploader = uploaderProvider()
         val missionId: Long
         val token: Long
         synchronized(lock) {
             missionId = storedMissionId
             if (missionId == 0L || uploader == null) {
-                responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.MISSION_START, MavResult.DENIED)
+                responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.DENIED)
                 return
             }
             if (uploadInProgress) {
-                onStatus("MISSION_START rejected: upload in progress")
-                responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.MISSION_START, MavResult.TEMPORARILY_REJECTED)
+                onStatus("$statusPrefix rejected: upload in progress")
+                responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.TEMPORARILY_REJECTED)
                 return
             }
             if (startInProgress) {
-                onStatus("MISSION_START rejected: start already in progress")
-                responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.MISSION_START, MavResult.TEMPORARILY_REJECTED)
+                onStatus("$statusPrefix rejected: start already in progress")
+                responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.TEMPORARILY_REJECTED)
                 return
             }
             startInProgress = true
@@ -271,21 +453,18 @@ class MissionProtocolHandler(
             token = startToken
         }
 
-        val startIndex = message.param1.toInt().coerceAtLeast(0)
         val confirmedUploader = uploader ?: run {
-            responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.MISSION_START, MavResult.DENIED)
+            responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.DENIED)
             return
         }
-        onStatus("MISSION_START requested: mission_id=$missionId start_index=$startIndex")
-        responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.MISSION_START, MavResult.IN_PROGRESS)
+        onStatus("$statusPrefix requested: mission_id=$missionId start_index=$startIndex")
+        responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.ACCEPTED)
         startMissionThread(
             missionId = missionId,
             startIndex = startIndex,
             uploader = confirmedUploader,
-            responder = responder,
-            targetSystem = frame.systemId,
-            targetComponent = frame.componentId,
             token = token,
+            statusPrefix = statusPrefix,
         )
     }
 
@@ -325,10 +504,8 @@ class MissionProtocolHandler(
         missionId: Long,
         startIndex: Int,
         uploader: MissionUploader,
-        responder: MissionMavlinkResponder,
-        targetSystem: UByte,
-        targetComponent: UByte,
         token: Long,
+        statusPrefix: String,
     ) {
         Thread({
             val ok = uploader.startMission(missionId, startIndex)
@@ -345,16 +522,10 @@ class MissionProtocolHandler(
                 return@Thread
             }
             if (ok) {
-                onStatus("MISSION_START confirmed: mission_id=$missionId")
+                onStatus("$statusPrefix confirmed: mission_id=$missionId")
             } else {
-                onStatus("MISSION_START failed: ${error ?: "unknown error"}")
+                onStatus("$statusPrefix failed: ${error ?: "unknown error"}")
             }
-            responder.sendCommandAck(
-                targetSystem,
-                targetComponent,
-                MavCmd.MISSION_START,
-                if (ok) MavResult.ACCEPTED else MavResult.FAILED,
-            )
         }, "MissionStart").start()
     }
 

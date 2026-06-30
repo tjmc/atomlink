@@ -156,6 +156,15 @@ object WaypointProtocol {
     fun buildMissionClearFrame(): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_WAYPOINT_CLEAR, byteArrayOf())
 
+    fun buildTakeoffFrame(): ByteArray =
+        buildKFrame(CMD_FLIGHT_CTRL, byteArrayOf(0x04, 0x8D.toByte(), 0x00, 0x01, 0x01))
+
+    fun buildLandFrame(): ByteArray =
+        buildKFrame(CMD_FLIGHT_CTRL, byteArrayOf(0x04, 0x8F.toByte(), 0x00, 0x02, 0x01))
+
+    fun buildReturnToHomeFrame(): ByteArray =
+        buildKFrame(CMD_FLIGHT_CTRL, byteArrayOf(0x04, 0x00, 0x00, 0x03, 0x01))
+
     fun buildMissionStartFrame(taskId: Long, startIndex: Int = 0): ByteArray =
         buildKFrameWithSub(CMD_FLIGHT_CTRL, SUB_WAYPOINT_TASK, encodeWaypointTask(true, taskId, startIndex))
 

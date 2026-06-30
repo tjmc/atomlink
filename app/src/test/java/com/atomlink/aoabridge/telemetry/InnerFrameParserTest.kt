@@ -102,6 +102,24 @@ class InnerFrameParserTest {
     }
 
     @Test
+    fun parseRemoteIdReadFromMediaFrame() {
+        val json = "{\"region_list\":[{\"region_code\":\"US\",\"registry_id\":\"REG123\",\"operator_id\":\"OP456\",\"self_id\":\"SN789\",\"rid_type\":2}]}"
+        val payload = byteArrayOf(0x00) + json.toByteArray(Charsets.UTF_8)
+        val update = parseSingle(
+            WaypointProtocol.buildKFrameWithSub(0x1200, 0x73, payload),
+            outerType = 0x15,
+        )
+
+        val remoteId = requireNotNull(update.remoteIdConfig)
+        assertEquals(1, remoteId.entries.size)
+        assertEquals("US", remoteId.entries[0].regionCode)
+        assertEquals("REG123", remoteId.entries[0].registryId)
+        assertEquals("OP456", remoteId.entries[0].operatorId)
+        assertEquals("SN789", remoteId.entries[0].selfId)
+        assertEquals(2, remoteId.entries[0].ridType)
+    }
+
+    @Test
     fun missionOnlySnapshotStillDisplaysMissionText() {
         val text = TelemetrySnapshotLite(
             gps = null,
@@ -116,6 +134,34 @@ class InnerFrameParserTest {
 
         assertFalse(text.contains("Waiting for local telemetry"))
         assertTrue(text.contains("Upload head ACK: ok"))
+    }
+
+    @Test
+    fun remoteIdSnapshotDisplaysReadbackText() {
+        val text = TelemetrySnapshotLite(
+            gps = null,
+            flightState = null,
+            flightSettings = null,
+            waypointHeadAck = null,
+            waypointDataAck = null,
+            waypointTaskAck = null,
+            waypointProgress = null,
+            remoteIdConfig = RemoteIdConfigLite(
+                entries = listOf(
+                    RemoteIdEntryLite(
+                        regionCode = "US",
+                        registryId = "REG123",
+                        operatorId = "OP456",
+                        selfId = "SN789",
+                        ridType = 2,
+                    )
+                )
+            ),
+            lastUpdatedAtMs = 1L,
+        ).toDisplayText()
+
+        assertTrue(text.contains("Remote ID: US reg=REG123"))
+        assertTrue(text.contains("RID IDs: operator=OP456 self=SN789"))
     }
 
     private fun parseSingle(frame: ByteArray, outerType: Int): InnerFrameParser.PartialTelemetryUpdate {

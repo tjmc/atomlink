@@ -9,10 +9,17 @@ class MissionProgressTracker {
         const val COMPLETION_TIMEOUT_MS = 10_000L
     }
 
+    enum class CompletionSource {
+        STOP_ACK,
+        WAYPOINT_MODE_EXIT,
+        TIMEOUT,
+    }
+
     data class Event(
         val progress: WaypointProgressLite,
         val missionState: MissionState,
         val itemReachedSeq: Int?,
+        val completionSource: CompletionSource? = null,
     )
 
     private enum class Phase {
@@ -46,10 +53,16 @@ class MissionProgressTracker {
                 val itemReachedSeq = if (previous == null || progress.wpIndex != previous.wpIndex) progress.wpIndex else null
                 lastProgress = progress
                 if (isFinalWaypointCandidate(progress)) {
-                    if (isCompletionConfirmed(snapshot)) {
+                    val completionSource = completionSource(snapshot)
+                    if (completionSource != null) {
                         phase = Phase.COMPLETE
                         pendingCompletionAtMs = 0L
-                        return Event(progress = progress, missionState = MissionState.COMPLETE, itemReachedSeq = itemReachedSeq)
+                        return Event(
+                            progress = progress,
+                            missionState = MissionState.COMPLETE,
+                            itemReachedSeq = itemReachedSeq,
+                            completionSource = completionSource,
+                        )
                     }
                     phase = Phase.COMPLETION_PENDING
                     pendingCompletionAtMs = snapshot.lastUpdatedAtMs
@@ -61,11 +74,19 @@ class MissionProgressTracker {
             }
         }
 
-        if (phase == Phase.COMPLETION_PENDING && isCompletionConfirmed(snapshot)) {
-            val current = lastProgress ?: return null
-            phase = Phase.COMPLETE
-            pendingCompletionAtMs = 0L
-            return Event(progress = current, missionState = MissionState.COMPLETE, itemReachedSeq = null)
+        if (phase == Phase.COMPLETION_PENDING) {
+            val completionSource = completionSource(snapshot)
+            if (completionSource != null) {
+                val current = lastProgress ?: return null
+                phase = Phase.COMPLETE
+                pendingCompletionAtMs = 0L
+                return Event(
+                    progress = current,
+                    missionState = MissionState.COMPLETE,
+                    itemReachedSeq = null,
+                    completionSource = completionSource,
+                )
+            }
         }
 
         return null
@@ -82,7 +103,12 @@ class MissionProgressTracker {
         }
         phase = Phase.COMPLETE
         pendingCompletionAtMs = 0L
-        return Event(progress = current, missionState = MissionState.COMPLETE, itemReachedSeq = null)
+        return Event(
+            progress = current,
+            missionState = MissionState.COMPLETE,
+            itemReachedSeq = null,
+            completionSource = CompletionSource.TIMEOUT,
+        )
     }
 
     private fun isFinalWaypointCandidate(progress: WaypointProgressLite): Boolean {
@@ -93,15 +119,15 @@ class MissionProgressTracker {
         return progress.wpIndex in setOf(wpCount, wpCount - 1) && progress.wpProgress >= 100
     }
 
-    private fun isCompletionConfirmed(snapshot: TelemetrySnapshotLite): Boolean {
+    private fun completionSource(snapshot: TelemetrySnapshotLite): CompletionSource? {
         val taskAck = snapshot.waypointTaskAck
         if (taskAck != null && !taskAck.isStart && taskAck.ackStatus == 0) {
-            return true
+            return CompletionSource.STOP_ACK
         }
         val flightState = snapshot.flightState
         if (flightState != null && !flightState.waypointMode) {
-            return true
+            return CompletionSource.WAYPOINT_MODE_EXIT
         }
-        return false
+        return null
     }
 }

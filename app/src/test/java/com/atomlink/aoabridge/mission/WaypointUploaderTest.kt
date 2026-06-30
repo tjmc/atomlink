@@ -97,6 +97,36 @@ class WaypointUploaderTest {
     }
 
     @Test
+    fun takeoffSendsPythonCompatibleFrame() {
+        val sender = ScriptedMissionSender { _, _ -> }
+        val uploader = WaypointUploader(sender, null)
+
+        assertTrue(uploader.takeoff())
+        assertEquals(1, sender.frames.size)
+        assertEquals("fffd08000103048d00010183", sender.frames.single().joinToString("") { "%02x".format(it.toInt() and 0xFF) })
+    }
+
+    @Test
+    fun landSendsPythonCompatibleFrame() {
+        val sender = ScriptedMissionSender { _, _ -> }
+        val uploader = WaypointUploader(sender, null)
+
+        assertTrue(uploader.land())
+        assertEquals(1, sender.frames.size)
+        assertEquals("fffd08000103048f00020182", sender.frames.single().joinToString("") { "%02x".format(it.toInt() and 0xFF) })
+    }
+
+    @Test
+    fun returnToHomeSendsPythonCompatibleFrame() {
+        val sender = ScriptedMissionSender { _, _ -> }
+        val uploader = WaypointUploader(sender, null)
+
+        assertTrue(uploader.returnToHome())
+        assertEquals(1, sender.frames.size)
+        assertEquals("fffd0800010304000003010c", sender.frames.single().joinToString("") { "%02x".format(it.toInt() and 0xFF) })
+    }
+
+    @Test
     fun startMissionWaitsForTaskAckConfirmation() {
         val latch = MissionTelemetryLatch()
         val sender = ScriptedMissionSender { frame, _ ->

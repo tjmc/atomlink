@@ -7,6 +7,7 @@ fun interface MissionFrameSender {
 class WaypointUploader(
     private val frameSender: MissionFrameSender,
     private val telemetryLatch: MissionTelemetryLatch? = null,
+    private val debugLogger: MissionDebugJsonlLogger? = null,
     private val normalizer: MissionNormalizer = MissionNormalizer(),
     private val ackTimeoutMs: Long = 5000,
     private val missionStartTimeoutMs: Long = 8000,
@@ -142,29 +143,88 @@ class WaypointUploader(
 
         if (!frameSender.sendFrame(startFrame)) {
             lastError = "Failed to send mission start frame"
+            debugLogger?.logMissionStartFailed(
+                missionId = taskId,
+                startIndex = startIndex,
+                source = "send_failure",
+                error = lastError!!,
+            )
             return false
         }
 
         if (latch == null || baseline == null) {
+            debugLogger?.logMissionStartConfirmed(
+                missionId = taskId,
+                startIndex = startIndex,
+                source = "frame_sent_no_latch",
+            )
             return true
         }
 
         return when (val confirmation = latch.waitForMissionStartConfirmation(taskId, baseline, missionStartTimeoutMs)) {
             null -> {
                 lastError = "Mission start confirmation timeout"
+                debugLogger?.logMissionStartFailed(
+                    missionId = taskId,
+                    startIndex = startIndex,
+                    source = "timeout",
+                    error = lastError!!,
+                )
                 false
             }
             else -> when (confirmation.source) {
                 MissionTelemetryLatch.MissionStartConfirmation.Source.TASK_ACK,
                 MissionTelemetryLatch.MissionStartConfirmation.Source.PROGRESS,
                 MissionTelemetryLatch.MissionStartConfirmation.Source.FLIGHT_STATE,
-                    -> true
+                    -> {
+                        debugLogger?.logMissionStartConfirmed(
+                            missionId = taskId,
+                            startIndex = startIndex,
+                            source = confirmation.source.toLogSource(),
+                            fields = confirmation.toLogFields(),
+                        )
+                        true
+                    }
                 MissionTelemetryLatch.MissionStartConfirmation.Source.TASK_ACK_REJECTED -> {
                     lastError = "Mission start rejected (ack_status=${confirmation.taskAck?.ackStatus ?: -1})"
+                    debugLogger?.logMissionStartFailed(
+                        missionId = taskId,
+                        startIndex = startIndex,
+                        source = confirmation.source.toLogSource(),
+                        error = lastError!!,
+                        fields = confirmation.toLogFields(),
+                    )
                     false
                 }
             }
         }
+    }
+
+    override fun takeoff(): Boolean {
+        lastError = null
+        if (!frameSender.sendFrame(WaypointProtocol.buildTakeoffFrame())) {
+            lastError = "Failed to send takeoff frame"
+            return false
+        }
+        return true
+    }
+
+    override fun land(): Boolean {
+        lastError = null
+        if (!frameSender.sendFrame(WaypointProtocol.buildLandFrame())) {
+            lastError = "Failed to send land frame"
+            return false
+        }
+        return true
+    }
+
+    override fun returnToHome(): Boolean {
+        lastError = null
+        if (!frameSender.sendFrame(WaypointProtocol.buildReturnToHomeFrame())) {
+            lastError = "Failed to send return-to-home frame"
+            return false
+        }
+        return true
     }
 
     override fun stopMission(taskId: Long): Boolean =
@@ -178,4 +238,31 @@ class WaypointUploader(
 
     override fun disableCameraTrigger(): Boolean =
         frameSender.sendFrame(WaypointProtocol.buildCameraTriggerDisableFrame())
+
+    private fun MissionTelemetryLatch.MissionStartConfirmation.Source.toLogSource(): String = when (this) {
+        MissionTelemetryLatch.MissionStartConfirmation.Source.TASK_ACK -> "task_ack"
+        MissionTelemetryLatch.MissionStartConfirmation.Source.TASK_ACK_REJECTED -> "task_ack_rejected"
+        MissionTelemetryLatch.MissionStartConfirmation.Source.PROGRESS -> "progress"
+        MissionTelemetryLatch.MissionStartConfirmation.Source.FLIGHT_STATE -> "flight_state"
+    }
+
+    private fun MissionTelemetryLatch.MissionStartConfirmation.toLogFields(): Map<String, Any?> = buildMap {
+        taskAck?.let {
+            put("task_id", it.taskId)
+            put("ack_status", it.ackStatus)
+            put("seq_id", it.seqId)
+            put("ack_start_index", it.startIndex)
+        }
+        progress?.let {
+            put("route_id", it.routeId)
+            put("wp_index", it.wpIndex)
+            put("wp_progress", it.wpProgress)
+            put("wp_sum", it.wpSum)
+        }
+        flightState?.let {
+            put("waypoint_mode", it.waypointMode)
+            put("flying", it.flying)
+            put("unlocked", it.unlocked)
+        }
+    }
 }

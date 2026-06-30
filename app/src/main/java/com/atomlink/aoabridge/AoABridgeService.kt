@@ -19,6 +19,7 @@ import com.atomlink.aoabridge.mission.MissionFrameSender
 import com.atomlink.aoabridge.mission.MissionProtocolHandler
 import com.atomlink.aoabridge.mission.MissionTelemetryLatch
 import com.atomlink.aoabridge.mission.WaypointUploader
+import com.atomlink.aoabridge.remoteid.RemoteIdManager
 import com.atomlink.aoabridge.telemetry.TelemetryObserver
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.video.PhoneVideoController
@@ -36,6 +37,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         const val ACTION_REDISCOVER_ACCESSORY = "com.atomlink.aoabridge.REDISCOVER_ACCESSORY"
         const val ACTION_STOP = "com.atomlink.aoabridge.STOP"
         const val ACTION_STATUS_UPDATE = "com.atomlink.aoabridge.STATUS_UPDATE"
+        const val ACTION_REMOTE_ID_READ = "com.atomlink.aoabridge.REMOTE_ID_READ"
         const val EXTRA_STATUS_TEXT = "status_text"
         const val EXTRA_STATUS_STATE = "status_state"
         const val EXTRA_CLIENT_COUNT = "client_count"
@@ -83,6 +85,7 @@ class AoABridgeService : Service(), UsbSessionListener {
     private var missionDebugLogger: MissionDebugJsonlLogger? = null
     private var missionTelemetryLatch: MissionTelemetryLatch? = null
     private var missionProtocolHandler: MissionProtocolHandler? = null
+    private var remoteIdManager: RemoteIdManager? = null
     private var waypointUploader: WaypointUploader? = null
     @Volatile private var latestTelemetrySnapshot: TelemetrySnapshotLite? = null
     @Volatile private var latestMavlinkText = "MAVLink UDP: not started"
@@ -122,6 +125,10 @@ class AoABridgeService : Service(), UsbSessionListener {
             android.hardware.usb.UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
                 updateNotification("connecting", "Discovering accessory...")
                 usbSession?.discoverAndRequestPermission()
+                return START_STICKY
+            }
+            ACTION_REMOTE_ID_READ -> {
+                remoteIdManager?.requestRead()
                 return START_STICKY
             }
         }
@@ -183,11 +190,24 @@ class AoABridgeService : Service(), UsbSessionListener {
                     usbTxQueue?.offer(frame, "mission") == true
                 },
                 telemetryLatch = missionTelemetryLatch,
+                debugLogger = missionDebugLogger,
             )
             missionProtocolHandler = MissionProtocolHandler(
                 uploaderProvider = { waypointUploader },
                 onStatus = { text -> Log.i(TAG, text) },
+                onCustomModeOverride = { customMode, durationMs ->
+                    mavlinkServer?.setCustomModeOverride(customMode, durationMs)
+                },
+                onArmedOverride = { armed, durationMs ->
+                    mavlinkServer?.setArmedOverride(armed, durationMs)
+                },
             )
+            remoteIdManager = RemoteIdManager(
+                sendFrame = { frame -> usbTxQueue?.offer(frame, "remote_id") == true },
+                debugLogger = missionDebugLogger,
+                onStatus = { text -> Log.i(TAG, text) },
+            )
+            remoteIdManager?.requestRead()
             mavlinkJsonlLogger = try {
                 MavlinkJsonlLogger(filesDir).also {
                     Log.i(TAG, "MAVLink JSONL logging enabled: ${it.path}")
@@ -202,12 +222,14 @@ class AoABridgeService : Service(), UsbSessionListener {
                 },
                 onFrame = { frame, responder ->
                     missionProtocolHandler?.onFrame(frame, responder)
+                    remoteIdManager?.onFrame(frame)
                 },
                 logger = mavlinkJsonlLogger,
             ).also { it.start() }
             telemetryObserver = TelemetryObserver(onSnapshot = { snapshot ->
                 missionTelemetryLatch?.onSnapshot(snapshot)
                 missionDebugLogger?.onSnapshot(snapshot)
+                remoteIdManager?.onRemoteIdConfig(snapshot.remoteIdConfig)
                 mavlinkServer?.onSnapshot(snapshot)
                 publishTelemetry(snapshot)
             })
@@ -392,6 +414,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         missionTelemetryLatch?.reset()
         missionTelemetryLatch = null
         missionProtocolHandler = null
+        remoteIdManager = null
         waypointUploader = null
         usbTxQueue = null
         try { inputStream?.close() } catch (_: Exception) {}

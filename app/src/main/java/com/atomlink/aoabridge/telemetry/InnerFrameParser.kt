@@ -12,6 +12,7 @@ object InnerFrameParser {
         val waypointDataAck: WaypointDataAckLite? = null,
         val waypointTaskAck: WaypointTaskAckLite? = null,
         val waypointProgress: WaypointProgressLite? = null,
+        val remoteIdConfig: RemoteIdConfigLite? = null,
     )
 
     fun parse(outerType: Int, data: ByteArray, onUpdate: (PartialTelemetryUpdate) -> Unit) {
@@ -73,6 +74,9 @@ object InnerFrameParser {
             msgId == 0x0202 -> parseFlightState(payload)?.let { PartialTelemetryUpdate(flightState = it) }
             msgId == 0x020A || msgId == 0x0A02 -> parseFlightSettingsCv1(payload)
             msgId == 0x0012 || msgId == 0x1200 -> routeMediaAckPayload(payload)
+            msgId == 0x0073 || msgId == 0x7300 -> parseRemoteIdConfig(payload)?.let {
+                PartialTelemetryUpdate(remoteIdConfig = it)
+            }
             msgId == 0x1502 || msgId == 0x0215 -> parseWaypointProgress(payload)?.let {
                 PartialTelemetryUpdate(waypointProgress = it)
             }
@@ -97,6 +101,9 @@ object InnerFrameParser {
             return null
         }
         return when (payload[0].u8()) {
+            0x73 -> parseRemoteIdConfig(payload.copyOfRange(1, payload.size))?.let {
+                PartialTelemetryUpdate(remoteIdConfig = it)
+            }
             0x80 -> parseWaypointHeadAck(payload.copyOfRange(1, payload.size))?.let {
                 PartialTelemetryUpdate(waypointHeadAck = it)
             }
@@ -255,6 +262,54 @@ object InnerFrameParser {
             totalDistanceM = data.i32le(24),
         )
     }
+
+    private fun parseRemoteIdConfig(data: ByteArray): RemoteIdConfigLite? {
+        val jsonStart = data.indexOfFirst { it.toInt().toChar() == '{' }
+        if (jsonStart < 0) {
+            return null
+        }
+        val json = data.copyOfRange(jsonStart, data.size).toString(Charsets.UTF_8)
+        val regionList = Regex("\"region_list\"\\s*:\\s*\\[(.*)]", setOf(RegexOption.DOT_MATCHES_ALL))
+            .find(json)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?: return null
+
+        val objectRegex = Regex("\\{[^{}]*}")
+        val entries = objectRegex.findAll(regionList).mapNotNull { match ->
+            val item = match.value
+            val regionCode = jsonStringField(item, "region_code")
+            val registryId = jsonStringField(item, "registry_id")
+            val operatorId = jsonStringField(item, "operator_id")
+            val selfId = jsonStringField(item, "self_id")
+            val ridType = jsonIntField(item, "rid_type") ?: 0
+            if (regionCode == null && registryId == null && operatorId == null && selfId == null && ridType == 0) {
+                null
+            } else {
+                RemoteIdEntryLite(
+                    regionCode = regionCode.orEmpty(),
+                    registryId = registryId.orEmpty(),
+                    operatorId = operatorId.orEmpty(),
+                    selfId = selfId.orEmpty(),
+                    ridType = ridType,
+                )
+            }
+        }.toList()
+        return if (entries.isEmpty()) null else RemoteIdConfigLite(entries = entries)
+    }
+
+    private fun jsonStringField(json: String, name: String): String? =
+        Regex("\"${Regex.escape(name)}\"\\s*:\\s*\"([^\"]*)\"")
+            .find(json)
+            ?.groupValues
+            ?.getOrNull(1)
+
+    private fun jsonIntField(json: String, name: String): Int? =
+        Regex("\"${Regex.escape(name)}\"\\s*:\\s*(-?\\d+)")
+            .find(json)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
 
     private fun Byte.u8(): Int = toInt() and 0xFF
 
