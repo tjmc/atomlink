@@ -149,6 +149,8 @@ object InnerFrameParser {
             abs(altRaw / 1000.0) > 2000.0 -> 0.0
             else -> altRaw / 1000.0
         }
+        val pitchDeg = if (data.size > 28) data.i16le(27) / 100.0 else 0.0
+        val rollDeg = if (data.size > 30) data.i16le(29) / 100.0 else 0.0
         return GpsTelemetryLite(
             voltage = voltage,
             remoteVoltage = remoteVoltage,
@@ -161,6 +163,8 @@ object InnerFrameParser {
             satelliteCount = satelliteCount,
             latitudeDeg = latitudeDeg,
             longitudeDeg = longitudeDeg,
+            pitchDeg = pitchDeg,
+            rollDeg = rollDeg,
         )
     }
 

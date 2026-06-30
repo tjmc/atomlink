@@ -14,6 +14,8 @@ data class GpsTelemetryLite(
     val satelliteCount: Int,
     val latitudeDeg: Double,
     val longitudeDeg: Double,
+    val pitchDeg: Double = 0.0,
+    val rollDeg: Double = 0.0,
 )
 
 data class GeoTelemetryLite(

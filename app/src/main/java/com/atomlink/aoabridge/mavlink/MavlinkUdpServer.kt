@@ -14,9 +14,11 @@ import com.divpundir.mavlink.api.wrap
 import com.divpundir.mavlink.connection.MavConnection
 import com.divpundir.mavlink.connection.udp.UdpServerMavConnection
 import com.divpundir.mavlink.definitions.ardupilotmega.ArdupilotmegaDialect
+import com.divpundir.mavlink.definitions.common.Attitude
 import com.divpundir.mavlink.definitions.common.CommandAck
 import com.divpundir.mavlink.definitions.common.DistanceSensor
 import com.divpundir.mavlink.definitions.common.MavDistanceSensor
+import com.divpundir.mavlink.definitions.common.NavControllerOutput
 import com.divpundir.mavlink.definitions.common.MavSensorOrientation
 import com.divpundir.mavlink.definitions.common.CommandLong
 import com.divpundir.mavlink.definitions.common.FileTransferProtocol
@@ -669,6 +671,18 @@ class MavlinkUdpServer(
             guard = { it.geo?.tofHeightM?.let { h -> h > 0 } == true }) { conn, snap ->
             snap.geo?.let { sendUnsignedV2Locked(conn, buildDistanceSensor(it)) }
         }
+
+        // ATTITUDE (~10 Hz) — roll/pitch from GPS frame, yaw from heading
+        telemetryScheduler.register("attitude", 100,
+            guard = { it.gps != null }) { conn, snap ->
+            snap.gps?.let { sendUnsignedV2Locked(conn, buildAttitude(it)) }
+        }
+
+        // NAV_CONTROLLER_OUTPUT (~5 Hz) — nav bearing, WP distance
+        telemetryScheduler.register("nav_controller_output", 200,
+            guard = { it.gps != null }) { conn, snap ->
+            snap.gps?.let { sendUnsignedV2Locked(conn, buildNavControllerOutput(it, snap.flightState)) }
+        }
     }
 
     // -- HOME_POSITION --
@@ -723,6 +737,38 @@ class MavlinkUdpServer(
     }
 
     // -- SYSTEM_TIME --
+    // -- ATTITUDE --
+    // Mirrors tx.py:emit_attitude (roll/pitch/yaw in radians).
+    private fun buildAttitude(gps: GpsTelemetryLite): Attitude {
+        return Attitude {
+            timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
+            this.roll = Math.toRadians(gps.rollDeg).toFloat()
+            this.pitch = Math.toRadians(gps.pitchDeg).toFloat()
+            this.yaw = Math.toRadians(gps.headingDeg).toFloat()
+            rollspeed = 0f
+            pitchspeed = 0f
+            yawspeed = 0f
+        }
+    }
+
+    // -- NAV_CONTROLLER_OUTPUT --
+    // Mirrors tx.py:emit_nav_controller_output.
+    private fun buildNavControllerOutput(gps: GpsTelemetryLite, flightState: FlightStateLite?): NavControllerOutput {
+        val heading = (gps.headingDeg.roundToInt() % 360).toShort()
+        val homeDistM = gps.heightFromHomeM
+        val isReturning = flightState?.returningHome == true
+        return NavControllerOutput {
+            navRoll = 0f
+            navPitch = 0f
+            this.navBearing = heading
+            targetBearing = if (isReturning) heading else 0.toShort()
+            wpDist = if (isReturning) homeDistM.roundToInt().toUShort() else 0.toUShort()
+            altError = 0f
+            aspdError = 0f
+            xtrackError = 0f
+        }
+    }
+
     // -- DISTANCE_SENSOR --
     // Mirrors tx.py:emit_distance_sensor (infrared, downward-facing TOF).
     private fun buildDistanceSensor(geo: GeoTelemetryLite): DistanceSensor {
