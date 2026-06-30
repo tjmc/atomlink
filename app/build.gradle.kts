@@ -41,5 +41,10 @@ dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
+
+    implementation("com.divpundir.mavlink:definitions:1.2.15")
+    implementation("com.divpundir.mavlink:connection-udp:1.2.15")
+    implementation("com.divpundir.mavlink:adapter-coroutines:1.2.15")
+
     testImplementation("junit:junit:4.13.2")
 }
