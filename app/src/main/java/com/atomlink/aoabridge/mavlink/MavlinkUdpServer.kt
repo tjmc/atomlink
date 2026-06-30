@@ -4,9 +4,10 @@ import android.util.Log
 import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.GpsTelemetryLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
+import com.divpundir.mavlink.api.MavMessage
 import com.divpundir.mavlink.api.wrap
 import com.divpundir.mavlink.connection.MavConnection
-import com.divpundir.mavlink.connection.udp.UdpClientMavConnection
+import com.divpundir.mavlink.connection.udp.UdpServerMavConnection
 import com.divpundir.mavlink.definitions.ardupilotmega.ArdupilotmegaDialect
 import com.divpundir.mavlink.definitions.common.GpsFixType
 import com.divpundir.mavlink.definitions.common.GpsRawInt
@@ -19,46 +20,39 @@ import com.divpundir.mavlink.definitions.minimal.MavState
 import com.divpundir.mavlink.definitions.minimal.MavType
 import com.divpundir.mavlink.definitions.standard.GlobalPositionInt
 import java.io.IOException
-import java.net.Inet4Address
-import java.net.NetworkInterface
+import java.net.InetSocketAddress
+import java.nio.channels.DatagramChannel
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-class MavlinkUdpBroadcaster {
+class MavlinkUdpServer(
+    private val onStatus: (String) -> Unit = {},
+) {
     companion object {
         private const val TAG = "MavlinkUdp"
-        private const val UDP_PORT = 14550
+        const val UDP_PORT = 14550
         private val SYSTEM_ID: UByte = 1u
         private val COMPONENT_ID: UByte = 1u
         private const val HEARTBEAT_MS = 1000L
+        private const val CLIENT_TIMEOUT_MS = 10000L
     }
 
     private val lock = Any()
-    private val connections = mutableListOf<MavConnection>()
     @Volatile private var running = false
     @Volatile private var latestSnapshot: TelemetrySnapshotLite? = null
+    @Volatile private var lastClientRxAtMs = 0L
+    private var receiverThread: Thread? = null
     private var heartbeatThread: Thread? = null
+    private var openingConnection: MavConnection? = null
+    private var activeConnection: MavConnection? = null
 
     fun start() {
         synchronized(lock) {
             stopLocked()
-            val hosts = discoverTargetHosts()
-            for (host in hosts) {
-                try {
-                    val connection = UdpClientMavConnection(host, UDP_PORT, ArdupilotmegaDialect)
-                    connection.connect()
-                    connections += connection
-                    Log.i(TAG, "Connected UDP MAVLink target $host:$UDP_PORT")
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed UDP MAVLink target $host:$UDP_PORT", e)
-                }
-            }
-            if (connections.isEmpty()) {
-                Log.w(TAG, "No UDP MAVLink targets available")
-                return
-            }
             running = true
+            publishStatus("MAVLink UDP: listening on :$UDP_PORT, waiting for QGC")
+            receiverThread = Thread({ receiverLoop() }, "MavlinkUdpReceiver").apply { start() }
             heartbeatThread = Thread({ heartbeatLoop() }, "MavlinkUdpHeartbeat").apply { start() }
         }
     }
@@ -72,50 +66,172 @@ class MavlinkUdpBroadcaster {
     fun onSnapshot(snapshot: TelemetrySnapshotLite) {
         latestSnapshot = snapshot
         synchronized(lock) {
-            if (!running) {
-                return
-            }
+            val connection = activeConnection ?: return
             try {
-                sendBasicTelemetryLocked(snapshot)
+                sendBasicTelemetryLocked(connection, snapshot)
             } catch (e: Exception) {
-                Log.w(TAG, "Failed sending basic MAVLink telemetry", e)
+                Log.w(TAG, "Failed sending MAVLink telemetry", e)
+                closeActiveConnectionLocked()
             }
         }
     }
 
     private fun stopLocked() {
         running = false
+        receiverThread?.interrupt()
         heartbeatThread?.interrupt()
+        receiverThread = null
         heartbeatThread = null
-        for (connection in connections) {
+        latestSnapshot = null
+        lastClientRxAtMs = 0L
+        closeActiveConnectionLocked()
+        openingConnection?.let {
             try {
-                connection.close()
+                it.close()
             } catch (_: Exception) {
             }
         }
-        connections.clear()
+        openingConnection = null
+    }
+
+    private fun receiverLoop() {
+        while (running) {
+            val connection = UdpServerMavConnection(UDP_PORT, ArdupilotmegaDialect)
+            synchronized(lock) {
+                if (!running) {
+                    try {
+                        connection.close()
+                    } catch (_: Exception) {
+                    }
+                    return
+                }
+                openingConnection = connection
+            }
+            try {
+                publishStatus("MAVLink UDP: listening on :$UDP_PORT, waiting for QGC")
+                connection.connect()
+                val peer = describePeer(connection)
+                synchronized(lock) {
+                    openingConnection = null
+                    if (!running) {
+                        try {
+                            connection.close()
+                        } catch (_: Exception) {
+                        }
+                        return
+                    }
+                    activeConnection = connection
+                    lastClientRxAtMs = System.currentTimeMillis()
+                }
+                publishStatus(
+                    if (peer != null) {
+                        "MAVLink UDP: connected to $peer"
+                    } else {
+                        "MAVLink UDP: client connected on :$UDP_PORT"
+                    }
+                )
+                synchronized(lock) {
+                    if (activeConnection === connection) {
+                        sendHeartbeatLocked(connection, latestSnapshot)
+                        latestSnapshot?.let { sendBasicTelemetryLocked(connection, it) }
+                    }
+                }
+                while (running) {
+                    connection.next()
+                    lastClientRxAtMs = System.currentTimeMillis()
+                }
+            } catch (e: IOException) {
+                if (running) {
+                    Log.w(TAG, "UDP MAVLink listener error", e)
+                }
+            } catch (e: Exception) {
+                if (running) {
+                    Log.w(TAG, "UDP MAVLink listener failed", e)
+                }
+            } finally {
+                synchronized(lock) {
+                    if (openingConnection === connection) {
+                        openingConnection = null
+                    }
+                    if (activeConnection === connection) {
+                        closeActiveConnectionLocked()
+                    } else {
+                        try {
+                            connection.close()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                if (running) {
+                    publishStatus("MAVLink UDP: listening on :$UDP_PORT, waiting for QGC")
+                }
+            }
+        }
     }
 
     private fun heartbeatLoop() {
         while (running) {
             try {
-                val snapshot = latestSnapshot
-                synchronized(lock) {
-                    if (running) {
-                        sendHeartbeatLocked(snapshot)
-                    }
-                }
                 Thread.sleep(HEARTBEAT_MS)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
-                break
-            } catch (e: Exception) {
-                Log.w(TAG, "Heartbeat loop error", e)
+                return
+            }
+
+            var statusToPublish: String? = null
+            synchronized(lock) {
+                val connection = activeConnection
+                if (connection != null) {
+                    val now = System.currentTimeMillis()
+                    if (lastClientRxAtMs > 0L && now - lastClientRxAtMs > CLIENT_TIMEOUT_MS) {
+                        Log.i(TAG, "UDP MAVLink client timed out")
+                        closeActiveConnectionLocked()
+                        statusToPublish = "MAVLink UDP: client timed out, waiting for QGC"
+                    } else {
+                        try {
+                            sendHeartbeatLocked(connection, latestSnapshot)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "UDP MAVLink heartbeat failed", e)
+                            closeActiveConnectionLocked()
+                            statusToPublish = "MAVLink UDP: client disconnected, waiting for QGC"
+                        }
+                    }
+                }
+            }
+            statusToPublish?.let { publishStatus(it) }
+        }
+    }
+
+    private fun closeActiveConnectionLocked() {
+        val connection = activeConnection
+        activeConnection = null
+        lastClientRxAtMs = 0L
+        connection?.let {
+            try {
+                it.close()
+            } catch (_: Exception) {
             }
         }
     }
 
-    private fun sendHeartbeatLocked(snapshot: TelemetrySnapshotLite?) {
+    private fun publishStatus(text: String) {
+        Log.i(TAG, text)
+        onStatus(text)
+    }
+
+    private fun describePeer(connection: MavConnection): String? {
+        return try {
+            val field = connection.javaClass.getDeclaredField("channel")
+            field.isAccessible = true
+            val channel = field.get(connection) as? DatagramChannel ?: return null
+            val remote = channel.remoteAddress as? InetSocketAddress ?: return null
+            "${remote.address?.hostAddress ?: remote.hostString}:${remote.port}"
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun sendHeartbeatLocked(connection: MavConnection, snapshot: TelemetrySnapshotLite?) {
         val flightState = snapshot?.flightState
         val baseModeFlags = mutableListOf(
             MavModeFlag.GUIDED_ENABLED,
@@ -142,15 +258,15 @@ class MavlinkUdpBroadcaster {
             this.systemStatus = systemStatus.wrap()
             mavlinkVersion = 3u
         }
-        sendUnsignedV2Locked(heartbeat)
+        sendUnsignedV2Locked(connection, heartbeat)
     }
 
-    private fun sendBasicTelemetryLocked(snapshot: TelemetrySnapshotLite) {
+    private fun sendBasicTelemetryLocked(connection: MavConnection, snapshot: TelemetrySnapshotLite) {
         val gps = snapshot.gps
         val flightState = snapshot.flightState
-        sendUnsignedV2Locked(buildSysStatus(gps, flightState))
-        sendUnsignedV2Locked(buildGpsRawInt(gps, flightState))
-        sendUnsignedV2Locked(buildGlobalPositionInt(gps))
+        sendUnsignedV2Locked(connection, buildSysStatus(gps, flightState))
+        sendUnsignedV2Locked(connection, buildGpsRawInt(gps, flightState))
+        sendUnsignedV2Locked(connection, buildGlobalPositionInt(gps))
     }
 
     private fun buildSysStatus(gps: GpsTelemetryLite?, flightState: FlightStateLite?): SysStatus {
@@ -242,52 +358,7 @@ class MavlinkUdpBroadcaster {
         }
     }
 
-    private fun <T : com.divpundir.mavlink.api.MavMessage<T>> sendUnsignedV2Locked(message: T) {
-        val failures = mutableListOf<MavConnection>()
-        for (connection in connections) {
-            try {
-                connection.sendUnsignedV2(SYSTEM_ID, COMPONENT_ID, message)
-            } catch (e: IOException) {
-                Log.w(TAG, "UDP MAVLink send failed", e)
-                failures += connection
-            }
-        }
-        if (failures.isNotEmpty()) {
-            failures.forEach {
-                try {
-                    it.close()
-                } catch (_: Exception) {
-                }
-                connections.remove(it)
-            }
-            if (connections.isEmpty()) {
-                running = false
-            }
-        }
-    }
-
-    private fun discoverTargetHosts(): List<String> {
-        val hosts = linkedSetOf<String>()
-        try {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return listOf("255.255.255.255")
-            while (interfaces.hasMoreElements()) {
-                val network = interfaces.nextElement()
-                if (!network.isUp || network.isLoopback) {
-                    continue
-                }
-                for (address in network.interfaceAddresses) {
-                    val broadcast = address.broadcast
-                    if (broadcast is Inet4Address) {
-                        hosts += broadcast.hostAddress ?: continue
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to discover broadcast hosts", e)
-        }
-        if (hosts.isEmpty()) {
-            hosts += "255.255.255.255"
-        }
-        return hosts.toList()
+    private fun <T : MavMessage<T>> sendUnsignedV2Locked(connection: MavConnection, message: T) {
+        connection.sendUnsignedV2(SYSTEM_ID, COMPONENT_ID, message)
     }
 }

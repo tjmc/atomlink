@@ -12,7 +12,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.atomlink.aoabridge.UsbAccessorySession.UsbSessionListener
-import com.atomlink.aoabridge.mavlink.MavlinkUdpBroadcaster
+import com.atomlink.aoabridge.mavlink.MavlinkUdpServer
 import com.atomlink.aoabridge.telemetry.TelemetryObserver
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.video.PhoneVideoController
@@ -72,7 +72,9 @@ class AoABridgeService : Service(), UsbSessionListener {
     private var usbTxQueue: UsbTxQueue? = null
     private var videoController: PhoneVideoController? = null
     private var telemetryObserver: TelemetryObserver? = null
-    private var mavlinkBroadcaster: MavlinkUdpBroadcaster? = null
+    private var mavlinkServer: MavlinkUdpServer? = null
+    @Volatile private var latestTelemetrySnapshot: TelemetrySnapshotLite? = null
+    @Volatile private var latestMavlinkText = "MAVLink UDP: not started"
 
     override fun onCreate() {
         super.onCreate()
@@ -153,9 +155,13 @@ class AoABridgeService : Service(), UsbSessionListener {
             this.inputStream = inputStream
             this.outputStream = outputStream
             usbTxQueue = UsbTxQueue()
-            mavlinkBroadcaster = MavlinkUdpBroadcaster().also { it.start() }
+            latestTelemetrySnapshot = null
+            latestMavlinkText = "MAVLink UDP: listening on :14550, waiting for QGC"
+            mavlinkServer = MavlinkUdpServer(onStatus = { text ->
+                updateMavlinkStatus(text)
+            }).also { it.start() }
             telemetryObserver = TelemetryObserver(onSnapshot = { snapshot ->
-                mavlinkBroadcaster?.onSnapshot(snapshot)
+                mavlinkServer?.onSnapshot(snapshot)
                 publishTelemetry(snapshot)
             })
             videoController = PhoneVideoController(
@@ -330,8 +336,8 @@ class AoABridgeService : Service(), UsbSessionListener {
         videoController = null
         telemetryObserver?.reset()
         telemetryObserver = null
-        mavlinkBroadcaster?.stop()
-        mavlinkBroadcaster = null
+        mavlinkServer?.stop()
+        mavlinkServer = null
         usbTxQueue = null
         try { inputStream?.close() } catch (_: Exception) {}
         try { outputStream?.close() } catch (_: Exception) {}
@@ -342,7 +348,9 @@ class AoABridgeService : Service(), UsbSessionListener {
         heartbeatThread = null
         tcpServer?.stop()
         tcpServer = null
-        publishTelemetryText("Waiting for local telemetry...")
+        latestTelemetrySnapshot = null
+        latestMavlinkText = "MAVLink UDP: stopped"
+        publishTelemetryText(composeTelemetryText(null))
         if (reason != null) {
             Log.i(TAG, reason)
         }
@@ -389,7 +397,18 @@ class AoABridgeService : Service(), UsbSessionListener {
     }
 
     private fun publishTelemetry(snapshot: TelemetrySnapshotLite) {
-        publishTelemetryText(snapshot.toDisplayText())
+        latestTelemetrySnapshot = snapshot
+        publishTelemetryText(composeTelemetryText(snapshot))
+    }
+
+    private fun updateMavlinkStatus(text: String) {
+        latestMavlinkText = text
+        publishTelemetryText(composeTelemetryText(latestTelemetrySnapshot))
+    }
+
+    private fun composeTelemetryText(snapshot: TelemetrySnapshotLite?): String {
+        val base = snapshot?.toDisplayText() ?: "Waiting for local telemetry..."
+        return "$base\n\n$latestMavlinkText"
     }
 
     private fun publishTelemetryText(text: String) {
