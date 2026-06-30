@@ -19,6 +19,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -106,8 +107,11 @@ class MissionProtocolHandlerTest {
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
 
         handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
-        assertEquals(1, responder.commandAcks.size)
-        assertEquals(MavResult.ACCEPTED, responder.commandAcks.single().result)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        awaitCommandAcks(responder, 2)
+        assertEquals(2, responder.commandAcks.size)
+        assertEquals(MavResult.IN_PROGRESS, responder.commandAcks[0].result)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[1].result)
         assertEquals(1, uploader.startCalls.size)
         assertEquals(0, uploader.startCalls.single().second)
 
@@ -119,6 +123,24 @@ class MissionProtocolHandlerTest {
         handler.onFrame(frame(missionRequestList(), systemId = 255u, componentId = 190u), responder)
         val finalCount = responder.missionCounts.last().count
         assertEquals(0, finalCount)
+    }
+
+    @Test
+    fun missionStartFailureReturnsFinalFailedAck() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = false)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        awaitCommandAcks(responder, 2)
+        assertEquals(2, responder.commandAcks.size)
+        assertEquals(MavResult.IN_PROGRESS, responder.commandAcks[0].result)
+        assertEquals(MavResult.FAILED, responder.commandAcks[1].result)
     }
 
     private fun missionCount(count: Int, missionType: MavMissionType = MavMissionType.MISSION): MissionCount = MissionCount {
@@ -220,6 +242,7 @@ class MissionProtocolHandlerTest {
         val startCalls = mutableListOf<Pair<Long, Int>>()
         var clearCalls = 0
         val uploadLatch = CountDownLatch(1)
+        val startLatch = CountDownLatch(1)
 
         override fun upload(
             missionItems: List<MissionItemIntLite>,
@@ -238,6 +261,10 @@ class MissionProtocolHandlerTest {
 
         override fun startMission(taskId: Long, startIndex: Int): Boolean {
             startCalls += taskId to startIndex
+            if (!startResult) {
+                lastError = "start failed"
+            }
+            startLatch.countDown()
             return startResult
         }
 
@@ -253,17 +280,28 @@ class MissionProtocolHandlerTest {
         override fun disableCameraTrigger(): Boolean = true
     }
 
+    private fun awaitCommandAcks(responder: FakeResponder, expected: Int) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (System.nanoTime() < deadline) {
+            if (responder.commandAcks.size >= expected) {
+                return
+            }
+            Thread.sleep(10)
+        }
+        assertTrue("expected at least $expected command ACKs, got ${responder.commandAcks.size}", responder.commandAcks.size >= expected)
+    }
+
     private class FakeResponder : MissionMavlinkResponder {
         data class MissionAckCall(val targetSystem: UByte, val targetComponent: UByte, val result: MavMissionResult)
         data class MissionCountCall(val targetSystem: UByte, val targetComponent: UByte, val count: Int, val opaqueId: Int)
         data class MissionItemCall(val targetSystem: UByte, val targetComponent: UByte, val item: MissionItemIntLite)
         data class CommandAckCall(val targetSystem: UByte, val targetComponent: UByte, val command: MavCmd, val result: MavResult)
 
-        val requestedSeqs = mutableListOf<Int>()
-        val missionAcks = mutableListOf<MissionAckCall>()
-        val missionCounts = mutableListOf<MissionCountCall>()
-        val sentMissionItems = mutableListOf<MissionItemCall>()
-        val commandAcks = mutableListOf<CommandAckCall>()
+        val requestedSeqs = Collections.synchronizedList(mutableListOf<Int>())
+        val missionAcks = Collections.synchronizedList(mutableListOf<MissionAckCall>())
+        val missionCounts = Collections.synchronizedList(mutableListOf<MissionCountCall>())
+        val sentMissionItems = Collections.synchronizedList(mutableListOf<MissionItemCall>())
+        val commandAcks = Collections.synchronizedList(mutableListOf<CommandAckCall>())
 
         override fun requestMissionItem(targetSystem: UByte, targetComponent: UByte, seq: Int) {
             requestedSeqs += seq

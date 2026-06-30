@@ -390,69 +390,84 @@ class MavlinkUdpServer(
     private fun buildMissionResponderLocked(connection: MavConnection): MissionMavlinkResponder =
         object : MissionMavlinkResponder {
             override fun requestMissionItem(targetSystem: UByte, targetComponent: UByte, seq: Int) {
-                sendUnsignedV2Locked(connection, MissionRequestInt {
-                    this.targetSystem = targetSystem
-                    this.targetComponent = targetComponent
-                    this.seq = seq.toUShort()
-                    missionType = MavMissionType.MISSION.wrap()
-                })
-                sendUnsignedV2Locked(connection, MissionRequest {
-                    this.targetSystem = targetSystem
-                    this.targetComponent = targetComponent
-                    this.seq = seq.toUShort()
-                    missionType = MavMissionType.MISSION.wrap()
-                })
+                synchronized(lock) {
+                    if (activeConnection !== connection) return
+                    sendUnsignedV2Locked(connection, MissionRequestInt {
+                        this.targetSystem = targetSystem
+                        this.targetComponent = targetComponent
+                        this.seq = seq.toUShort()
+                        missionType = MavMissionType.MISSION.wrap()
+                    })
+                    sendUnsignedV2Locked(connection, MissionRequest {
+                        this.targetSystem = targetSystem
+                        this.targetComponent = targetComponent
+                        this.seq = seq.toUShort()
+                        missionType = MavMissionType.MISSION.wrap()
+                    })
+                }
             }
 
             override fun sendMissionAck(targetSystem: UByte, targetComponent: UByte, result: MavMissionResult) {
-                sendUnsignedV2Locked(connection, MissionAck {
-                    this.targetSystem = targetSystem
-                    this.targetComponent = targetComponent
-                    type = result.wrap()
-                    missionType = MavMissionType.MISSION.wrap()
-                    opaqueId = 0u
-                })
+                synchronized(lock) {
+                    if (activeConnection !== connection) return
+                    sendUnsignedV2Locked(connection, MissionAck {
+                        this.targetSystem = targetSystem
+                        this.targetComponent = targetComponent
+                        type = result.wrap()
+                        missionType = MavMissionType.MISSION.wrap()
+                        opaqueId = 0u
+                    })
+                }
             }
 
             override fun sendMissionCount(targetSystem: UByte, targetComponent: UByte, count: Int, opaqueId: Int) {
-                sendUnsignedV2Locked(connection, MissionCount {
-                    this.targetSystem = targetSystem
-                    this.targetComponent = targetComponent
-                    this.count = count.toUShort()
-                    missionType = MavMissionType.MISSION.wrap()
-                    this.opaqueId = opaqueId.toUInt()
-                })
+                synchronized(lock) {
+                    if (activeConnection !== connection) return
+                    sendUnsignedV2Locked(connection, MissionCount {
+                        this.targetSystem = targetSystem
+                        this.targetComponent = targetComponent
+                        this.count = count.toUShort()
+                        missionType = MavMissionType.MISSION.wrap()
+                        this.opaqueId = opaqueId.toUInt()
+                    })
+                }
             }
 
             override fun sendMissionItemInt(targetSystem: UByte, targetComponent: UByte, item: MissionItemIntLite) {
-                sendUnsignedV2Locked(connection, MissionItemInt {
-                    this.targetSystem = targetSystem
-                    this.targetComponent = targetComponent
-                    seq = item.seq.toUShort()
-                    frame = frameEnumValue(item.frame)
-                    command = cmdEnumValue(item.command)
-                    current = item.current.toUByte()
-                    autocontinue = item.autocontinue.toUByte()
-                    param1 = item.param1.toFloat()
-                    param2 = item.param2.toFloat()
-                    param3 = item.param3.toFloat()
-                    param4 = item.param4.toFloat()
-                    x = item.x
-                    y = item.y
-                    z = item.z.toFloat()
-                    missionType = MavMissionType.MISSION.wrap()
-                })
+                synchronized(lock) {
+                    if (activeConnection !== connection) return
+                    sendUnsignedV2Locked(connection, MissionItemInt {
+                        this.targetSystem = targetSystem
+                        this.targetComponent = targetComponent
+                        seq = item.seq.toUShort()
+                        frame = frameEnumValue(item.frame)
+                        command = cmdEnumValue(item.command)
+                        current = item.current.toUByte()
+                        autocontinue = item.autocontinue.toUByte()
+                        param1 = item.param1.toFloat()
+                        param2 = item.param2.toFloat()
+                        param3 = item.param3.toFloat()
+                        param4 = item.param4.toFloat()
+                        x = item.x
+                        y = item.y
+                        z = item.z.toFloat()
+                        missionType = MavMissionType.MISSION.wrap()
+                    })
+                }
             }
 
             override fun sendCommandAck(targetSystem: UByte, targetComponent: UByte, command: MavCmd, result: MavResult) {
-                sendUnsignedV2Locked(connection, CommandAck {
-                    this.command = command.wrap()
-                    this.result = result.wrap()
-                    progress = 0.toUByte()
-                    resultParam2 = 0
-                    this.targetSystem = targetSystem
-                    this.targetComponent = targetComponent
-                })
+                synchronized(lock) {
+                    if (activeConnection !== connection) return
+                    sendUnsignedV2Locked(connection, CommandAck {
+                        this.command = command.wrap()
+                        this.result = result.wrap()
+                        progress = 0.toUByte()
+                        resultParam2 = 0
+                        this.targetSystem = targetSystem
+                        this.targetComponent = targetComponent
+                    })
+                }
             }
         }
 

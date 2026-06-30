@@ -1,8 +1,11 @@
 package com.atomlink.aoabridge.mission
 
+import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.telemetry.WaypointDataAckLite
 import com.atomlink.aoabridge.telemetry.WaypointHeadAckLite
+import com.atomlink.aoabridge.telemetry.WaypointProgressLite
+import com.atomlink.aoabridge.telemetry.WaypointTaskAckLite
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -93,17 +96,125 @@ class WaypointUploaderTest {
         assertEquals(1, sender.frames.size)
     }
 
+    @Test
+    fun startMissionWaitsForTaskAckConfirmation() {
+        val latch = MissionTelemetryLatch()
+        val sender = ScriptedMissionSender { frame, _ ->
+            if (isTaskFrame(frame)) {
+                latch.onSnapshot(
+                    snapshot(
+                        taskAck = WaypointTaskAckLite(
+                            isStart = true,
+                            taskId = 0x1234L,
+                            startIndex = 0,
+                            ackStatus = 0,
+                            seqId = 1,
+                        )
+                    )
+                )
+            }
+        }
+        val uploader = WaypointUploader(sender, latch)
+
+        assertTrue(uploader.startMission(0x1234L, 0))
+        assertEquals(1, sender.frames.size)
+        assertTrue(isTaskFrame(sender.frames.single()))
+    }
+
+    @Test
+    fun startMissionFailsOnRejectedTaskAck() {
+        val latch = MissionTelemetryLatch()
+        val sender = ScriptedMissionSender { frame, _ ->
+            if (isTaskFrame(frame)) {
+                latch.onSnapshot(
+                    snapshot(
+                        taskAck = WaypointTaskAckLite(
+                            isStart = true,
+                            taskId = 0x1234L,
+                            startIndex = 0,
+                            ackStatus = 2,
+                            seqId = 1,
+                        )
+                    )
+                )
+            }
+        }
+        val uploader = WaypointUploader(sender, latch)
+
+        assertFalse(uploader.startMission(0x1234L, 0))
+        assertEquals("Mission start rejected (ack_status=2)", uploader.lastError)
+    }
+
+    @Test
+    fun startMissionCanConfirmFromProgressRouteChange() {
+        val latch = MissionTelemetryLatch()
+        latch.onSnapshot(
+            snapshot(
+                progress = WaypointProgressLite(
+                    routeId = 10L,
+                    wpIndex = 0,
+                    wpProgress = 0,
+                    wpHoverCounter = 0,
+                    wpSum = 2,
+                    currentTimeS = 0,
+                    totalTimeS = 0,
+                    currentDistanceM = 0,
+                    totalDistanceM = 0,
+                )
+            )
+        )
+        val sender = ScriptedMissionSender { frame, _ ->
+            if (isTaskFrame(frame)) {
+                latch.onSnapshot(
+                    snapshot(
+                        progress = WaypointProgressLite(
+                            routeId = 11L,
+                            wpIndex = 0,
+                            wpProgress = 5,
+                            wpHoverCounter = 0,
+                            wpSum = 2,
+                            currentTimeS = 1,
+                            totalTimeS = 30,
+                            currentDistanceM = 1,
+                            totalDistanceM = 100,
+                        )
+                    )
+                )
+            }
+        }
+        val uploader = WaypointUploader(sender, latch)
+
+        assertTrue(uploader.startMission(0x1234L, 0))
+    }
+
+    @Test
+    fun startMissionCanConfirmFromWaypointMode() {
+        val latch = MissionTelemetryLatch()
+        latch.onSnapshot(snapshot(flightState = flightState(waypointMode = false)))
+        val sender = ScriptedMissionSender { frame, _ ->
+            if (isTaskFrame(frame)) {
+                latch.onSnapshot(snapshot(flightState = flightState(waypointMode = true)))
+            }
+        }
+        val uploader = WaypointUploader(sender, latch)
+
+        assertTrue(uploader.startMission(0x1234L, 0))
+    }
+
     private fun snapshot(
+        flightState: FlightStateLite? = null,
         headAck: WaypointHeadAckLite? = null,
         dataAck: WaypointDataAckLite? = null,
+        taskAck: WaypointTaskAckLite? = null,
+        progress: WaypointProgressLite? = null,
     ): TelemetrySnapshotLite = TelemetrySnapshotLite(
         gps = null,
-        flightState = null,
+        flightState = flightState,
         flightSettings = null,
         waypointHeadAck = headAck,
         waypointDataAck = dataAck,
-        waypointTaskAck = null,
-        waypointProgress = null,
+        waypointTaskAck = taskAck,
+        waypointProgress = progress,
         lastUpdatedAtMs = System.currentTimeMillis(),
     )
 
@@ -140,6 +251,25 @@ class WaypointUploaderTest {
             (frame[4].toInt() and 0xFF) == 0x00 &&
             (frame[5].toInt() and 0xFF) == 0x12 &&
             (frame[6].toInt() and 0xFF) == WaypointProtocol.SUB_WAYPOINT_DATA
+
+    private fun isTaskFrame(frame: ByteArray): Boolean =
+        frame.size >= 7 &&
+            (frame[4].toInt() and 0xFF) == 0x01 &&
+            (frame[5].toInt() and 0xFF) == 0x03 &&
+            (frame[6].toInt() and 0xFF) == WaypointProtocol.SUB_WAYPOINT_TASK
+
+    private fun flightState(waypointMode: Boolean): FlightStateLite = FlightStateLite(
+        unlocked = true,
+        flying = true,
+        gpsDataReceived = true,
+        rcConnected = true,
+        indoor = false,
+        attitudeMode = "gps",
+        speedMode = "high",
+        waypointMode = waypointMode,
+        takingOff = false,
+        cannotTakeoff = false,
+    )
 
     private class ScriptedMissionSender(
         private val onSend: (ByteArray, Int) -> Unit,

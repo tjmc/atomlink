@@ -1,5 +1,6 @@
 package com.atomlink.aoabridge.mission
 
+import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.telemetry.WaypointDataAckLite
 import com.atomlink.aoabridge.telemetry.WaypointHeadAckLite
@@ -10,6 +11,27 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 class MissionTelemetryLatch {
+    data class MissionStartBaseline(
+        val taskAckVersion: Long,
+        val progressVersion: Long,
+        val flightStateVersion: Long,
+        val routeId: Long,
+    )
+
+    data class MissionStartConfirmation(
+        val source: Source,
+        val taskAck: WaypointTaskAckLite? = null,
+        val progress: WaypointProgressLite? = null,
+        val flightState: FlightStateLite? = null,
+    ) {
+        enum class Source {
+            TASK_ACK,
+            TASK_ACK_REJECTED,
+            PROGRESS,
+            FLIGHT_STATE,
+        }
+    }
+
     private val lock = ReentrantLock()
     private val changed = lock.newCondition()
 
@@ -17,11 +39,13 @@ class MissionTelemetryLatch {
     private var latestDataAck: WaypointDataAckLite? = null
     private var latestTaskAck: WaypointTaskAckLite? = null
     private var latestProgress: WaypointProgressLite? = null
+    private var latestFlightState: FlightStateLite? = null
 
     private var headAckVersion = 0L
     private var dataAckVersion = 0L
     private var taskAckVersion = 0L
     private var progressVersion = 0L
+    private var flightStateVersion = 0L
 
     fun reset() {
         lock.withLock {
@@ -29,10 +53,12 @@ class MissionTelemetryLatch {
             latestDataAck = null
             latestTaskAck = null
             latestProgress = null
+            latestFlightState = null
             headAckVersion = 0L
             dataAckVersion = 0L
             taskAckVersion = 0L
             progressVersion = 0L
+            flightStateVersion = 0L
             changed.signalAll()
         }
     }
@@ -41,6 +67,13 @@ class MissionTelemetryLatch {
         lock.withLock {
             var didChange = false
 
+            snapshot.flightState?.let { state ->
+                if (state !== latestFlightState) {
+                    latestFlightState = state
+                    flightStateVersion += 1
+                    didChange = true
+                }
+            }
             snapshot.waypointHeadAck?.let { ack ->
                 if (ack !== latestHeadAck) {
                     latestHeadAck = ack
@@ -84,6 +117,17 @@ class MissionTelemetryLatch {
 
     fun progressVersion(): Long = lock.withLock { progressVersion }
 
+    fun flightStateVersion(): Long = lock.withLock { flightStateVersion }
+
+    fun missionStartBaseline(): MissionStartBaseline = lock.withLock {
+        MissionStartBaseline(
+            taskAckVersion = taskAckVersion,
+            progressVersion = progressVersion,
+            flightStateVersion = flightStateVersion,
+            routeId = latestProgress?.routeId ?: 0L,
+        )
+    }
+
     fun waitForHeadAck(afterVersion: Long, timeoutMs: Long): WaypointHeadAckLite? =
         waitForVersion(afterVersion, timeoutMs, { headAckVersion }, { latestHeadAck })
 
@@ -95,6 +139,67 @@ class MissionTelemetryLatch {
 
     fun waitForProgress(afterVersion: Long, timeoutMs: Long): WaypointProgressLite? =
         waitForVersion(afterVersion, timeoutMs, { progressVersion }, { latestProgress })
+
+    fun waitForFlightState(afterVersion: Long, timeoutMs: Long): FlightStateLite? =
+        waitForVersion(afterVersion, timeoutMs, { flightStateVersion }, { latestFlightState })
+
+    fun waitForMissionStartConfirmation(
+        taskId: Long,
+        baseline: MissionStartBaseline,
+        timeoutMs: Long,
+    ): MissionStartConfirmation? {
+        lock.withLock {
+            var remainingNs = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            while (true) {
+                latestTaskAck?.let { ack ->
+                    if (
+                        taskAckVersion > baseline.taskAckVersion &&
+                        ack.isStart &&
+                        (taskId == 0L || ack.taskId == taskId)
+                    ) {
+                        return if (ack.ackStatus == 0) {
+                            MissionStartConfirmation(
+                                source = MissionStartConfirmation.Source.TASK_ACK,
+                                taskAck = ack,
+                            )
+                        } else {
+                            MissionStartConfirmation(
+                                source = MissionStartConfirmation.Source.TASK_ACK_REJECTED,
+                                taskAck = ack,
+                            )
+                        }
+                    }
+                }
+
+                latestProgress?.let { progress ->
+                    if (
+                        progressVersion > baseline.progressVersion &&
+                        progress.routeId != 0L &&
+                        progress.routeId != baseline.routeId
+                    ) {
+                        return MissionStartConfirmation(
+                            source = MissionStartConfirmation.Source.PROGRESS,
+                            progress = progress,
+                        )
+                    }
+                }
+
+                latestFlightState?.let { state ->
+                    if (flightStateVersion > baseline.flightStateVersion && state.waypointMode) {
+                        return MissionStartConfirmation(
+                            source = MissionStartConfirmation.Source.FLIGHT_STATE,
+                            flightState = state,
+                        )
+                    }
+                }
+
+                if (remainingNs <= 0L) {
+                    return null
+                }
+                remainingNs = changed.awaitNanos(remainingNs)
+            }
+        }
+    }
 
     private fun <T> waitForVersion(
         afterVersion: Long,

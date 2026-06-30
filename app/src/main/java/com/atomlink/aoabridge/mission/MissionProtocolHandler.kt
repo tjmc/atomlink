@@ -59,6 +59,8 @@ class MissionProtocolHandler(
     private var pendingMissionId = 0L
     private var uploadInProgress = false
     private var uploadToken = 0L
+    private var startInProgress = false
+    private var startToken = 0L
 
     private var storedMissionItems: List<MissionItemIntLite> = emptyList()
     private var storedMissionId = 0L
@@ -189,8 +191,10 @@ class MissionProtocolHandler(
         }
         synchronized(lock) {
             uploadToken += 1L
+            startToken += 1L
             clearPendingLocked()
             uploadInProgress = false
+            startInProgress = false
             clearStoredForTypeLocked(missionType)
         }
         if (missionType == MavMissionType.MISSION || missionType == MavMissionType.ALL) {
@@ -243,20 +247,45 @@ class MissionProtocolHandler(
             return
         }
 
-        val missionId = synchronized(lock) { storedMissionId }
         val uploader = uploaderProvider()
-        if (missionId == 0L || uploader == null) {
-            responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.MISSION_START, MavResult.DENIED)
-            return
+        val missionId: Long
+        val token: Long
+        synchronized(lock) {
+            missionId = storedMissionId
+            if (missionId == 0L || uploader == null) {
+                responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.MISSION_START, MavResult.DENIED)
+                return
+            }
+            if (uploadInProgress) {
+                onStatus("MISSION_START rejected: upload in progress")
+                responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.MISSION_START, MavResult.TEMPORARILY_REJECTED)
+                return
+            }
+            if (startInProgress) {
+                onStatus("MISSION_START rejected: start already in progress")
+                responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.MISSION_START, MavResult.TEMPORARILY_REJECTED)
+                return
+            }
+            startInProgress = true
+            startToken += 1L
+            token = startToken
         }
 
         val startIndex = message.param1.toInt().coerceAtLeast(0)
-        val ok = uploader.startMission(missionId, startIndex)
-        responder.sendCommandAck(
-            frame.systemId,
-            frame.componentId,
-            MavCmd.MISSION_START,
-            if (ok) MavResult.ACCEPTED else MavResult.FAILED,
+        val confirmedUploader = uploader ?: run {
+            responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.MISSION_START, MavResult.DENIED)
+            return
+        }
+        onStatus("MISSION_START requested: mission_id=$missionId start_index=$startIndex")
+        responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.MISSION_START, MavResult.IN_PROGRESS)
+        startMissionThread(
+            missionId = missionId,
+            startIndex = startIndex,
+            uploader = confirmedUploader,
+            responder = responder,
+            targetSystem = frame.systemId,
+            targetComponent = frame.componentId,
+            token = token,
         )
     }
 
@@ -290,6 +319,43 @@ class MissionProtocolHandler(
                 onStatus("Mission upload failed: ${uploader.lastError ?: "unknown error"}")
             }
         }, "MissionUpload").start()
+    }
+
+    private fun startMissionThread(
+        missionId: Long,
+        startIndex: Int,
+        uploader: MissionUploader,
+        responder: MissionMavlinkResponder,
+        targetSystem: UByte,
+        targetComponent: UByte,
+        token: Long,
+    ) {
+        Thread({
+            val ok = uploader.startMission(missionId, startIndex)
+            val error = uploader.lastError
+            val shouldReply = synchronized(lock) {
+                if (token != startToken) {
+                    false
+                } else {
+                    startInProgress = false
+                    true
+                }
+            }
+            if (!shouldReply) {
+                return@Thread
+            }
+            if (ok) {
+                onStatus("MISSION_START confirmed: mission_id=$missionId")
+            } else {
+                onStatus("MISSION_START failed: ${error ?: "unknown error"}")
+            }
+            responder.sendCommandAck(
+                targetSystem,
+                targetComponent,
+                MavCmd.MISSION_START,
+                if (ok) MavResult.ACCEPTED else MavResult.FAILED,
+            )
+        }, "MissionStart").start()
     }
 
     private fun clearPendingLocked() {

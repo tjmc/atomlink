@@ -9,6 +9,7 @@ class WaypointUploader(
     private val telemetryLatch: MissionTelemetryLatch? = null,
     private val normalizer: MissionNormalizer = MissionNormalizer(),
     private val ackTimeoutMs: Long = 5000,
+    private val missionStartTimeoutMs: Long = 8000,
     private val maxRetries: Int = 3,
 ) : MissionUploader {
     override var lastError: String? = null
@@ -133,8 +134,38 @@ class WaypointUploader(
         return true
     }
 
-    override fun startMission(taskId: Long, startIndex: Int): Boolean =
-        frameSender.sendFrame(WaypointProtocol.buildMissionStartFrame(taskId, startIndex))
+    override fun startMission(taskId: Long, startIndex: Int): Boolean {
+        lastError = null
+        val startFrame = WaypointProtocol.buildMissionStartFrame(taskId, startIndex)
+        val latch = telemetryLatch
+        val baseline = latch?.missionStartBaseline()
+
+        if (!frameSender.sendFrame(startFrame)) {
+            lastError = "Failed to send mission start frame"
+            return false
+        }
+
+        if (latch == null || baseline == null) {
+            return true
+        }
+
+        return when (val confirmation = latch.waitForMissionStartConfirmation(taskId, baseline, missionStartTimeoutMs)) {
+            null -> {
+                lastError = "Mission start confirmation timeout"
+                false
+            }
+            else -> when (confirmation.source) {
+                MissionTelemetryLatch.MissionStartConfirmation.Source.TASK_ACK,
+                MissionTelemetryLatch.MissionStartConfirmation.Source.PROGRESS,
+                MissionTelemetryLatch.MissionStartConfirmation.Source.FLIGHT_STATE,
+                    -> true
+                MissionTelemetryLatch.MissionStartConfirmation.Source.TASK_ACK_REJECTED -> {
+                    lastError = "Mission start rejected (ack_status=${confirmation.taskAck?.ackStatus ?: -1})"
+                    false
+                }
+            }
+        }
+    }
 
     override fun stopMission(taskId: Long): Boolean =
         frameSender.sendFrame(WaypointProtocol.buildMissionStopFrame(taskId))
