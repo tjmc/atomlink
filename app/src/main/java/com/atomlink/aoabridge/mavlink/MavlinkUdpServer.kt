@@ -1005,6 +1005,11 @@ class MavlinkUdpServer(
     }
 
     // -- VIDEO_STREAM_INFORMATION --
+    // Field values mirror the Python oracle (emit_video_stream_information).
+    // uri is intentionally empty: Android hosts video locally via
+    // PhoneVideoController rather than advertising an RTSP/UDP endpoint, so
+    // there is no stream URI to publish (Python passes its configured
+    // video_uri here).
     private fun buildVideoStreamInformation(): VideoStreamInformation {
         return VideoStreamInformation {
             streamId = 1.toUByte()
@@ -1014,10 +1019,10 @@ class MavlinkUdpServer(
             framerate = 30f
             resolutionH = 1920.toUShort()
             resolutionV = 1080.toUShort()
-            bitrate = 0.toUInt()
+            bitrate = 4000.toUInt()
             rotation = 0.toUShort()
-            hfov = 70.toUShort()
-            name = "Potensic Atom2"
+            hfov = 0.toUShort()
+            name = "Atom2 Camera"
             uri = ""
             encoding = VideoStreamEncoding.H264.wrap()
             cameraDeviceId = 1.toUByte()
@@ -1034,7 +1039,7 @@ class MavlinkUdpServer(
             resolutionV = 1080.toUShort()
             bitrate = 0.toUInt()
             rotation = 0.toUShort()
-            hfov = 70.toUShort()
+            hfov = 0.toUShort()
             cameraDeviceId = 1.toUByte()
         }
     }
