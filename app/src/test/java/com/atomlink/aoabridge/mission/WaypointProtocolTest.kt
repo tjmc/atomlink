@@ -1,0 +1,143 @@
+package com.atomlink.aoabridge.mission
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class WaypointProtocolTest {
+    @Test
+    fun encodeWaypointMatchesParityFixtureHex() {
+        val wp1 = WaypointProtocol.encodeWaypoint(
+            latE7 = 399602343,
+            lngE7 = -829262401,
+            altM = 30.0,
+            speedMs = 10.0,
+            gimbalType = 2,
+            gimbalPitchDeg = -90.0,
+            hoverTime = 2,
+            action = WaypointProtocol.ACTION_PHOTO,
+        )
+        val wp2 = WaypointProtocol.encodeWaypoint(
+            latE7 = 399602322,
+            lngE7 = -829262401,
+            altM = 36.0,
+            speedMs = 10.0,
+            gimbalType = 2,
+            gimbalPitchDeg = -90.0,
+            hoverTime = 3,
+            action = WaypointProtocol.ACTION_PHOTO,
+        )
+
+        assertEquals(
+            "a772d117bf7592ce2c01640000000002a60102000a000000000000000000f401",
+            wp1.toHex(),
+        )
+        assertEquals(
+            "9272d117bf7592ce6801640000000002a60103000a000000000000000000f401",
+            wp2.toHex(),
+        )
+
+        val batch = WaypointProtocol.encodeDataBatch(0, listOf(wp1, wp2))
+        assertEquals(
+            "0201" +
+                "a772d117bf7592ce2c01640000000002a60102000a000000000000000000f401" +
+                "9272d117bf7592ce6801640000000002a60103000a000000000000000000f401",
+            batch.toHex(),
+        )
+    }
+
+    @Test
+    fun encodeHeadMatchesPythonLayout() {
+        val head = WaypointProtocol.encodeHead(
+            missionId = 12345L,
+            count = 10,
+            start = 0,
+            finishAction = WaypointProtocol.FINISH_LAND,
+            lostAction = WaypointProtocol.LOST_RETURN,
+        )
+
+        val bb = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(14, head.size)
+        assertEquals(12345L, bb.long)
+        assertEquals(10, head[8].u8())
+        assertEquals(1, head[9].u8())
+        assertEquals(WaypointProtocol.FINISH_LAND, head[10].u8())
+        assertEquals(WaypointProtocol.LOST_RETURN, head[11].u8())
+        assertEquals(32, ByteBuffer.wrap(head, 12, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt())
+    }
+
+    @Test
+    fun buildKFramesUseExpectedChecksumAndHeaders() {
+        val payload = byteArrayOf(0x01, 0x02, 0x03, 0x04)
+        val frame = WaypointProtocol.buildKFrameWithSub(
+            WaypointProtocol.CMD_MEDIA,
+            WaypointProtocol.SUB_WAYPOINT_HEAD,
+            payload,
+        )
+
+        assertTrue(frame.copyOfRange(0, 2).contentEquals(byteArrayOf(0xFF.toByte(), 0xFD.toByte())))
+        assertEquals(payload.size + 4, le16(frame, 2))
+        assertEquals(WaypointProtocol.CMD_MEDIA, le16(frame, 4))
+        assertEquals(WaypointProtocol.SUB_WAYPOINT_HEAD, frame[6].u8())
+        assertEquals(frame.last().u8(), xor(frame, 2, frame.lastIndex))
+
+        val simple = WaypointProtocol.buildKFrame(WaypointProtocol.CMD_FLIGHT_CTRL, byteArrayOf(0x55.toByte()))
+        assertEquals(4, le16(simple, 2))
+        assertEquals(WaypointProtocol.CMD_FLIGHT_CTRL, le16(simple, 4))
+        assertEquals(simple.last().u8(), xor(simple, 2, simple.lastIndex))
+    }
+
+    @Test
+    fun encodeWaypointTaskAndMissionStartFrameMatchCurrentPythonBehavior() {
+        val payload = WaypointProtocol.encodeWaypointTask(true, 12345L, 0)
+        assertEquals(12, payload.size)
+        assertEquals(0x0088, le16(payload, 0))
+        assertEquals(1, payload[2].u8())
+        assertEquals(12345L, ByteBuffer.wrap(payload, 3, 8).order(ByteOrder.LITTLE_ENDIAN).long)
+        assertEquals(1, payload[11].u8())
+
+        val startFrame = WaypointProtocol.buildMissionStartFrame(12345L, 0)
+        assertEquals("fffd100001031a88000139300000000000000189", startFrame.toHex())
+
+        val stopFrame = WaypointProtocol.buildMissionStopFrame(999L)
+        assertEquals(0, stopFrame[9].u8())
+    }
+
+    @Test
+    fun cameraTriggerFramesClampAndResetLikePython() {
+        val enable = WaypointProtocol.buildCameraTriggerEnableFrame(500)
+        assertEquals("fffd0c0000121a0101d00700000000d3", enable.toHex())
+
+        val disable = WaypointProtocol.buildCameraTriggerDisableFrame()
+        assertEquals("fffd0c0000121a010000000000000005", disable.toHex())
+
+        val takePhoto = WaypointProtocol.buildTakePhotoFrame()
+        assertEquals("fffd040000125147", takePhoto.toHex())
+
+        val recordStart = WaypointProtocol.buildRecordVideoFrame(true)
+        assertEquals("fffd05000012500146", recordStart.toHex())
+    }
+
+    @Test
+    fun missionClearFrameUsesMediaChannelSubcommand() {
+        val clear = WaypointProtocol.buildMissionClearFrame()
+        assertEquals("fffd040000128492", clear.toHex())
+    }
+
+    private fun Byte.u8(): Int = toInt() and 0xFF
+
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.u8()) }
+
+    private fun le16(data: ByteArray, offset: Int): Int =
+        (data[offset].u8()) or (data[offset + 1].u8() shl 8)
+
+    private fun xor(data: ByteArray, start: Int, endExclusive: Int): Int {
+        var value = 0
+        for (i in start until endExclusive) {
+            value = value xor data[i].u8()
+        }
+        return value
+    }
+}

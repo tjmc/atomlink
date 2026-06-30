@@ -1,0 +1,145 @@
+package com.atomlink.aoabridge.telemetry
+
+import com.atomlink.aoabridge.mission.WaypointProtocol
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class InnerFrameParserTest {
+
+    @Test
+    fun parseFlightStateIncludesMissionBits() {
+        val payload = ByteArray(32)
+        payload[0] = 0x07 // unlocked + flying + gps
+        payload[1] = 0x18 // rcConnected(bit3) + takingOff(bit4)
+        payload[2] = 0x12 // speed=high(2), attitude=gps(2)
+        payload[11] = 0x80.toByte() // cannotTakeoff
+        payload[25] = 0x40 // waypointMode
+
+        val update = parseSingle(buildSlinkFrame(0x0202, payload), outerType = 0x14)
+        val state = update.flightState
+        assertNotNull(state)
+        assertTrue(state!!.unlocked)
+        assertTrue(state.flying)
+        assertTrue(state.gpsDataReceived)
+        assertTrue(state.rcConnected)
+        assertEquals("gps", state.attitudeMode)
+        assertEquals("high", state.speedMode)
+        assertTrue(state.waypointMode)
+        assertTrue(state.takingOff)
+        assertTrue(state.cannotTakeoff)
+    }
+
+    @Test
+    fun parseWaypointUploadAcksFromMediaFrames() {
+        val head = parseSingle(
+            WaypointProtocol.buildKFrameWithSub(0x1200, 0x80, byteArrayOf(0x00)),
+            outerType = 0x15,
+        )
+        val headAck = requireNotNull(head.waypointHeadAck)
+        assertTrue(headAck.success)
+        assertEquals(0, headAck.errorCode)
+
+        val data = parseSingle(
+            WaypointProtocol.buildKFrameWithSub(0x1200, 0x82, byteArrayOf(0x01, 0x05)),
+            outerType = 0x15,
+        )
+        val dataAck = requireNotNull(data.waypointDataAck)
+        assertFalse(dataAck.success)
+        assertEquals(4, dataAck.startIndex)
+        assertEquals(1, dataAck.errorCode)
+    }
+
+    @Test
+    fun parseWaypointTaskAckFromFlightControlFrame() {
+        val payload = ByteBuffer.allocate(14).order(ByteOrder.LITTLE_ENDIAN)
+            .put(0x1A.toByte())
+            .putShort(7)
+            .put(0x00.toByte())
+            .put(0x01.toByte())
+            .putLong(99999L)
+            .put(0x03.toByte())
+            .array()
+
+        val update = parseSingle(buildSlinkFrame(0x0301, payload), outerType = 0x14)
+        val ack = update.waypointTaskAck
+        assertNotNull(ack)
+        assertEquals(7, ack!!.seqId)
+        assertEquals(0, ack.ackStatus)
+        assertTrue(ack.isStart)
+        assertEquals(99999L, ack.taskId)
+        assertEquals(3, ack.startIndex)
+    }
+
+    @Test
+    fun parseWaypointProgressFromSlinkFrame() {
+        val payload = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(7777L)
+            .put(0x02.toByte())
+            .put(0x50.toByte())
+            .put(0x00.toByte())
+            .put(0x0A.toByte())
+            .putInt(120)
+            .putInt(300)
+            .putInt(250)
+            .putInt(1500)
+            .putInt(0)
+            .array()
+
+        val update = parseSingle(buildSlinkFrame(0x0215, payload), outerType = 0x14)
+        val progress = update.waypointProgress
+        assertNotNull(progress)
+        assertEquals(7777L, progress!!.routeId)
+        assertEquals(2, progress.wpIndex)
+        assertEquals(80, progress.wpProgress)
+        assertEquals(10, progress.wpSum)
+        assertEquals(120, progress.currentTimeS)
+        assertEquals(1500, progress.totalDistanceM)
+    }
+
+    @Test
+    fun missionOnlySnapshotStillDisplaysMissionText() {
+        val text = TelemetrySnapshotLite(
+            gps = null,
+            flightState = null,
+            flightSettings = null,
+            waypointHeadAck = WaypointHeadAckLite(success = true, errorCode = 0),
+            waypointDataAck = null,
+            waypointTaskAck = null,
+            waypointProgress = null,
+            lastUpdatedAtMs = 1L,
+        ).toDisplayText()
+
+        assertFalse(text.contains("Waiting for local telemetry"))
+        assertTrue(text.contains("Upload head ACK: ok"))
+    }
+
+    private fun parseSingle(frame: ByteArray, outerType: Int): InnerFrameParser.PartialTelemetryUpdate {
+        val updates = mutableListOf<InnerFrameParser.PartialTelemetryUpdate>()
+        InnerFrameParser.parse(outerType, frame) { updates += it }
+        assertTrue("expected at least one parsed update", updates.isNotEmpty())
+        return updates.last()
+    }
+
+    private fun buildSlinkFrame(cmd: Int, payload: ByteArray): ByteArray {
+        val length = payload.size + 3
+        val frame = ByteArray(2 + 2 + 2 + payload.size)
+        frame[0] = 0xFF.toByte()
+        frame[1] = 0xFD.toByte()
+        frame[2] = (length and 0xFF).toByte()
+        frame[3] = ((length ushr 8) and 0xFF).toByte()
+        frame[4] = (cmd and 0xFF).toByte()
+        frame[5] = ((cmd ushr 8) and 0xFF).toByte()
+        payload.copyInto(frame, 6)
+
+        var checksum = 0
+        for (i in 2 until frame.size) {
+            checksum = checksum xor (frame[i].toInt() and 0xFF)
+        }
+        return frame + byteArrayOf(checksum.toByte())
+    }
+}

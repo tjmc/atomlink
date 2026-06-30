@@ -13,6 +13,10 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.atomlink.aoabridge.UsbAccessorySession.UsbSessionListener
 import com.atomlink.aoabridge.mavlink.MavlinkUdpServer
+import com.atomlink.aoabridge.mission.MissionFrameSender
+import com.atomlink.aoabridge.mission.MissionProtocolHandler
+import com.atomlink.aoabridge.mission.MissionTelemetryLatch
+import com.atomlink.aoabridge.mission.WaypointUploader
 import com.atomlink.aoabridge.telemetry.TelemetryObserver
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.video.PhoneVideoController
@@ -73,6 +77,9 @@ class AoABridgeService : Service(), UsbSessionListener {
     private var videoController: PhoneVideoController? = null
     private var telemetryObserver: TelemetryObserver? = null
     private var mavlinkServer: MavlinkUdpServer? = null
+    private var missionTelemetryLatch: MissionTelemetryLatch? = null
+    private var missionProtocolHandler: MissionProtocolHandler? = null
+    private var waypointUploader: WaypointUploader? = null
     @Volatile private var latestTelemetrySnapshot: TelemetrySnapshotLite? = null
     @Volatile private var latestMavlinkText = "MAVLink UDP: not started"
 
@@ -157,10 +164,27 @@ class AoABridgeService : Service(), UsbSessionListener {
             usbTxQueue = UsbTxQueue()
             latestTelemetrySnapshot = null
             latestMavlinkText = "MAVLink UDP: listening on :14550, waiting for QGC"
-            mavlinkServer = MavlinkUdpServer(onStatus = { text ->
-                updateMavlinkStatus(text)
-            }).also { it.start() }
+            missionTelemetryLatch = MissionTelemetryLatch()
+            waypointUploader = WaypointUploader(
+                frameSender = MissionFrameSender { frame ->
+                    usbTxQueue?.offer(frame, "mission") == true
+                },
+                telemetryLatch = missionTelemetryLatch,
+            )
+            missionProtocolHandler = MissionProtocolHandler(
+                uploaderProvider = { waypointUploader },
+                onStatus = { text -> Log.i(TAG, text) },
+            )
+            mavlinkServer = MavlinkUdpServer(
+                onStatus = { text ->
+                    updateMavlinkStatus(text)
+                },
+                onFrame = { frame, responder ->
+                    missionProtocolHandler?.onFrame(frame, responder)
+                }
+            ).also { it.start() }
             telemetryObserver = TelemetryObserver(onSnapshot = { snapshot ->
+                missionTelemetryLatch?.onSnapshot(snapshot)
                 mavlinkServer?.onSnapshot(snapshot)
                 publishTelemetry(snapshot)
             })
@@ -338,6 +362,10 @@ class AoABridgeService : Service(), UsbSessionListener {
         telemetryObserver = null
         mavlinkServer?.stop()
         mavlinkServer = null
+        missionTelemetryLatch?.reset()
+        missionTelemetryLatch = null
+        missionProtocolHandler = null
+        waypointUploader = null
         usbTxQueue = null
         try { inputStream?.close() } catch (_: Exception) {}
         try { outputStream?.close() } catch (_: Exception) {}

@@ -1,0 +1,363 @@
+package com.atomlink.aoabridge.mission
+
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+class MissionNormalizer {
+    companion object {
+        const val DEFAULT_SURVEY_SPEED_MS = 5.0
+
+        const val MAV_CMD_NAV_WAYPOINT = 16
+        const val MAV_CMD_NAV_RETURN_TO_LAUNCH = 20
+        const val MAV_CMD_NAV_TAKEOFF = 22
+        const val MAV_CMD_DO_CHANGE_SPEED = 178
+        const val MAV_CMD_DO_DIGICAM_CONTROL = 203
+        const val MAV_CMD_DO_MOUNT_CONTROL = 205
+        const val MAV_CMD_DO_SET_CAM_TRIGG_DIST = 206
+        const val MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL = 214
+        const val MAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW = 2055
+        const val MAV_CMD_IMAGE_START_CAPTURE = 2000
+    }
+
+    fun parseMissionTriggerConfig(
+        items: List<MissionItemIntLite>,
+        cliSpeedMs: Double = 0.0,
+    ): CameraTriggerConfig {
+        var triggerDist = 0.0
+        var triggerEnabled = false
+        var changeSpeed = 0.0
+        var foundTrigger = false
+
+        for (item in items) {
+            when (item.command) {
+                MAV_CMD_DO_CHANGE_SPEED -> {
+                    if (!foundTrigger) {
+                        val speedType = item.param1.toInt()
+                        val speedMs = item.param2
+                        if (speedType in 0..1 && speedMs > 0.0) {
+                            changeSpeed = speedMs
+                        }
+                    }
+                }
+
+                MAV_CMD_DO_SET_CAM_TRIGG_DIST -> {
+                    triggerDist = item.param1
+                    triggerEnabled = triggerDist > 0.0
+                    foundTrigger = true
+                }
+            }
+        }
+
+        if (!foundTrigger) {
+            return CameraTriggerConfig()
+        }
+
+        val speedMs = when {
+            changeSpeed > 0.0 -> changeSpeed
+            cliSpeedMs > 0.0 -> cliSpeedMs
+            else -> DEFAULT_SURVEY_SPEED_MS
+        }
+        val source = when {
+            changeSpeed > 0.0 -> "do_change_speed"
+            cliSpeedMs > 0.0 -> "cli"
+            else -> "default"
+        }
+        val rawMs = ((triggerDist / speedMs) * 1000.0).roundToInt()
+        val intervalMs = rawMs.coerceIn(
+            WaypointProtocol.TRIGGER_INTERVAL_MIN_MS,
+            WaypointProtocol.TRIGGER_INTERVAL_MAX_MS,
+        )
+
+        return CameraTriggerConfig(
+            enabled = triggerEnabled,
+            triggerDistM = triggerDist,
+            speedMs = speedMs,
+            intervalMs = intervalMs,
+            rawIntervalMs = rawMs,
+            source = source,
+        )
+    }
+
+    fun normalizeMissionItems(
+        items: List<MissionItemIntLite>,
+        cliSpeedMs: Double = 0.0,
+        cliFinishAction: Int? = null,
+        cliLostAction: Int? = null,
+    ): NormalizedMission {
+        var finishAction = cliFinishAction ?: WaypointProtocol.FINISH_HOVER
+        val lostAction = cliLostAction ?: WaypointProtocol.LOST_RETURN
+
+        if (items.isEmpty()) {
+            return NormalizedMission(finishAction = finishAction, lostAction = lostAction)
+        }
+
+        val waypoints = mutableListOf<NormalizedWaypoint>()
+        var speedMs = if (cliSpeedMs > 0.0) cliSpeedMs else DEFAULT_SURVEY_SPEED_MS
+        var gimbalPitchDeg = 0.0
+        var hasNavWaypoint = false
+        var triggerDistEnabledVal = 0.0
+        var triggerDistEnabled = false
+        var triggerIntervalEnabledVal = 0.0
+        var triggerIntervalEnabled = false
+        var triggerSpeedSource = "none"
+        var triggerMomentSpeedMs = speedMs
+        var foundTrigger = false
+        var triggerKind = ""
+        var triggerDisableOnLastWaypoint = false
+        var sawTakeoff = false
+        var takeoffIndex: Int? = null
+
+        for ((index, item) in items.withIndex()) {
+            val cmd = item.command
+
+            if (isLeadingHomeItem(items, index, item)) {
+                continue
+            }
+
+            when (cmd) {
+                MAV_CMD_NAV_TAKEOFF -> {
+                    sawTakeoff = true
+                    takeoffIndex = index
+                }
+
+                MAV_CMD_NAV_WAYPOINT -> {
+                    waypoints += NormalizedWaypoint(
+                        latE7 = item.x,
+                        lngE7 = item.y,
+                        altM = item.z,
+                        speedMs = speedMs,
+                        yawDeg = safeYaw(item.param4),
+                        gimbalPitchDeg = gimbalPitchDeg,
+                        gimbalType = if (gimbalPitchDeg != 0.0) 2 else 0,
+                        hoverTime = item.param1.toInt().coerceIn(0, 255),
+                    )
+                    hasNavWaypoint = true
+                }
+
+                MAV_CMD_NAV_RETURN_TO_LAUNCH -> {
+                    if (hasNavWaypoint && index == items.lastIndex) {
+                        finishAction = WaypointProtocol.FINISH_RETURN
+                    } else {
+                        return NormalizedMission(
+                            finishAction = finishAction,
+                            lostAction = lostAction,
+                            error = "Non-final RTL is not supported",
+                        )
+                    }
+                }
+
+                MAV_CMD_DO_CHANGE_SPEED -> {
+                    val speedType = item.param1.toInt()
+                    val newSpeed = item.param2
+                    if (speedType in 0..1 && newSpeed > 0.0) {
+                        speedMs = newSpeed
+                        if (!triggerDistEnabled) {
+                            triggerSpeedSource = "do_change_speed"
+                        }
+                    }
+                }
+
+                MAV_CMD_DO_MOUNT_CONTROL,
+                MAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW,
+                -> {
+                    gimbalPitchDeg = item.param1
+                }
+
+                MAV_CMD_DO_SET_CAM_TRIGG_DIST -> {
+                    val triggerDist = item.param1
+                    if (triggerDist > 0.0) {
+                        if (foundTrigger) {
+                            if (triggerKind == "dist" && nearlyEqual(triggerDistEnabledVal, triggerDist)) {
+                                continue
+                            }
+                            return NormalizedMission(
+                                finishAction = finishAction,
+                                lostAction = lostAction,
+                                error = "Changing camera trigger commands mid-mission is not supported",
+                            )
+                        }
+                        triggerDistEnabledVal = triggerDist
+                        triggerDistEnabled = true
+                        triggerMomentSpeedMs = speedMs
+                        foundTrigger = true
+                        triggerKind = "dist"
+                    } else if (foundTrigger) {
+                        if (hasRemainingNavWaypoints(items, index + 1)) {
+                            return NormalizedMission(
+                                finishAction = finishAction,
+                                lostAction = lostAction,
+                                error = "Camera trigger disable before remaining navigation waypoints is not supported; split the survey into separate missions or leave trigger disable at the end",
+                            )
+                        }
+                        triggerDisableOnLastWaypoint = true
+                    }
+                }
+
+                MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL -> {
+                    val interval = item.param1
+                    if (interval > 0.0) {
+                        if (foundTrigger) {
+                            if (triggerKind == "interval" && nearlyEqual(triggerIntervalEnabledVal, interval)) {
+                                continue
+                            }
+                            return NormalizedMission(
+                                finishAction = finishAction,
+                                lostAction = lostAction,
+                                error = "Changing camera trigger commands mid-mission is not supported",
+                            )
+                        }
+                        triggerIntervalEnabledVal = interval
+                        triggerIntervalEnabled = true
+                        foundTrigger = true
+                        triggerKind = "interval"
+                    } else if (foundTrigger) {
+                        if (hasRemainingNavWaypoints(items, index + 1)) {
+                            return NormalizedMission(
+                                finishAction = finishAction,
+                                lostAction = lostAction,
+                                error = "Camera trigger disable before remaining navigation waypoints is not supported; split the survey into separate missions or leave trigger disable at the end",
+                            )
+                        }
+                        triggerDisableOnLastWaypoint = true
+                    }
+                }
+
+                MAV_CMD_DO_DIGICAM_CONTROL -> {
+                    if (!hasNavWaypoint) {
+                        return NormalizedMission(
+                            finishAction = finishAction,
+                            lostAction = lostAction,
+                            error = "DO_DIGICAM_CONTROL before any navigation waypoint is not supported",
+                        )
+                    }
+                    waypoints[waypoints.lastIndex] = waypoints.last().copy(action = WaypointProtocol.ACTION_PHOTO)
+                }
+
+                MAV_CMD_IMAGE_START_CAPTURE -> {
+                    val interval = item.param2
+                    val count = item.param3
+                    if (interval > 0.0 || count != 1.0) {
+                        return NormalizedMission(
+                            finishAction = finishAction,
+                            lostAction = lostAction,
+                            error = "Multi-shot or interval image capture in mission is not supported; use single-shot hover-and-capture or trigger-distance/interval commands",
+                        )
+                    }
+                    if (!hasNavWaypoint) {
+                        return NormalizedMission(
+                            finishAction = finishAction,
+                            lostAction = lostAction,
+                            error = "IMAGE_START_CAPTURE before any navigation waypoint is not supported",
+                        )
+                    }
+                    waypoints[waypoints.lastIndex] = waypoints.last().copy(action = WaypointProtocol.ACTION_PHOTO)
+                }
+            }
+        }
+
+        var triggerSource = triggerSpeedSource
+        val triggerEnabled = triggerDistEnabled || triggerIntervalEnabled
+        var rawIntervalMs = 0
+        val triggerIntervalMs = when {
+            triggerDistEnabled -> {
+                val tSpeed = if (triggerSpeedSource == "do_change_speed") {
+                    triggerMomentSpeedMs
+                } else {
+                    if (cliSpeedMs > 0.0) cliSpeedMs else DEFAULT_SURVEY_SPEED_MS
+                }
+                if (triggerSpeedSource != "do_change_speed") {
+                    triggerSource = if (cliSpeedMs > 0.0) "cli" else "default"
+                }
+                rawIntervalMs = ((triggerDistEnabledVal / tSpeed) * 1000.0).roundToInt()
+                rawIntervalMs.coerceIn(
+                    WaypointProtocol.TRIGGER_INTERVAL_MIN_MS,
+                    WaypointProtocol.TRIGGER_INTERVAL_MAX_MS,
+                )
+            }
+
+            triggerIntervalEnabled -> {
+                rawIntervalMs = (triggerIntervalEnabledVal * 1000.0).roundToInt()
+                triggerSource = "interval"
+                rawIntervalMs.coerceIn(
+                    WaypointProtocol.TRIGGER_INTERVAL_MIN_MS,
+                    WaypointProtocol.TRIGGER_INTERVAL_MAX_MS,
+                )
+            }
+
+            else -> 0
+        }
+
+        var triggerConfig = CameraTriggerConfig(
+            enabled = triggerEnabled,
+            triggerDistM = if (triggerDistEnabled) triggerDistEnabledVal else 0.0,
+            speedMs = if (triggerDistEnabled) triggerMomentSpeedMs else 0.0,
+            intervalMs = triggerIntervalMs,
+            rawIntervalMs = rawIntervalMs,
+            source = triggerSource,
+            disableOnLastWaypoint = triggerDisableOnLastWaypoint,
+        )
+
+        var finalWaypoints = waypoints.toList()
+        if (triggerDistEnabled && rawIntervalMs in 1 until WaypointProtocol.TRIGGER_INTERVAL_MIN_MS) {
+            val maxSpeed = triggerDistEnabledVal / (WaypointProtocol.TRIGGER_INTERVAL_MIN_MS / 1000.0)
+            finalWaypoints = finalWaypoints.map { wp ->
+                if (wp.speedMs > maxSpeed) wp.copy(speedMs = maxSpeed) else wp
+            }
+            triggerConfig = triggerConfig.copy(
+                speedAdjusted = true,
+                originalSpeedMs = triggerConfig.speedMs,
+                speedMs = maxSpeed,
+            )
+        }
+
+        if (takeoffIndex != null) {
+            val validLeadingHome = items.isNotEmpty() && isLeadingHomeItem(items, 0, items[0])
+            if (takeoffIndex > 1 || (takeoffIndex == 1 && !validLeadingHome)) {
+                return NormalizedMission(
+                    finishAction = finishAction,
+                    lostAction = lostAction,
+                    error = "NAV_TAKEOFF must be the first mission item (or second after home)",
+                )
+            }
+        }
+
+        return NormalizedMission(
+            waypoints = finalWaypoints,
+            finishAction = finishAction,
+            lostAction = lostAction,
+            triggerConfig = triggerConfig,
+            requiresTakeoff = sawTakeoff,
+        )
+    }
+
+    private fun hasRemainingNavWaypoints(items: List<MissionItemIntLite>, startIndex: Int): Boolean {
+        for (i in startIndex until items.size) {
+            if (items[i].command == MAV_CMD_NAV_WAYPOINT) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isLeadingHomeItem(items: List<MissionItemIntLite>, index: Int, item: MissionItemIntLite): Boolean {
+        if (index != 0 || item.command != MAV_CMD_NAV_WAYPOINT) {
+            return false
+        }
+        if (item.seq != 0 || item.current != 1) {
+            return false
+        }
+        if (items.size < 2) {
+            return false
+        }
+        return items[1].command == MAV_CMD_NAV_TAKEOFF
+    }
+
+    private fun safeYaw(value: Double): Double {
+        if (value.isNaN() || value.isInfinite()) {
+            return 0.0
+        }
+        return value
+    }
+
+    private fun nearlyEqual(a: Double, b: Double): Boolean = abs(a - b) <= 1e-3
+}

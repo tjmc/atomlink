@@ -1,0 +1,215 @@
+package com.atomlink.aoabridge.mission
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+object WaypointProtocol {
+    const val CMD_MEDIA = 0x1200
+    const val CMD_FLIGHT_CTRL = 0x0301
+
+    const val SUB_WAYPOINT_HEAD = 0x80
+    const val SUB_WAYPOINT_DATA = 0x81
+    const val SUB_WAYPOINT_CLEAR = 0x84
+    const val SUB_WAYPOINT_TASK = 0x1A
+    const val SUB_PRO_PARAMS = 0x1A
+    const val SUB_RECORD_VIDEO = 0x50
+    const val SUB_TAKE_PHOTO = 0x51
+
+    const val CAML_MODE_RECORD = 0
+    const val CAML_MODE_PHOTO = 1
+    const val CAML_SUB_SINGLE = 0
+    const val CAML_SUB_LAPSE = 1
+    const val CAML_SUB_BURST = 2
+    const val CAML_SUB_CONTINUOUS = 3
+
+    const val TRIGGER_INTERVAL_MIN_MS = 2000
+    const val TRIGGER_INTERVAL_MAX_MS = 65535
+
+    const val FINISH_HOVER = 0
+    const val FINISH_LAND = 1
+    const val FINISH_RETURN = 2
+    const val FINISH_BACK = 3
+
+    const val LOST_RETURN = 0
+    const val LOST_KEEP = 3
+
+    const val ACTION_NONE = 0
+    const val ACTION_PHOTO = 1
+    const val ACTION_START_RECORD = 2
+    const val ACTION_STOP_RECORD = 3
+
+    const val WAYPOINT_HEAD_LEN = 32
+    const val WAYPOINT_BATCH_SIZE = 10
+    private const val WAYPOINT_PLATFORM = 0x0088
+
+    fun buildKFrame(cmd: Int, payload: ByteArray): ByteArray {
+        val length = payload.size + 3
+        val frame = ByteArray(2 + 2 + 2 + payload.size)
+        frame[0] = 0xFF.toByte()
+        frame[1] = 0xFD.toByte()
+        writeLe16(frame, 2, length)
+        writeLe16(frame, 4, cmd)
+        payload.copyInto(frame, 6)
+        return frame + xorChecksum(frame, start = 2)
+    }
+
+    fun buildKFrameWithSub(cmd: Int, sub: Int, payload: ByteArray): ByteArray {
+        val length = payload.size + 4
+        val frame = ByteArray(2 + 2 + 2 + 1 + payload.size)
+        frame[0] = 0xFF.toByte()
+        frame[1] = 0xFD.toByte()
+        writeLe16(frame, 2, length)
+        writeLe16(frame, 4, cmd)
+        frame[6] = sub.toByte()
+        payload.copyInto(frame, 7)
+        return frame + xorChecksum(frame, start = 2)
+    }
+
+    fun encodeWaypoint(wp: NormalizedWaypoint): ByteArray =
+        encodeWaypoint(
+            latE7 = wp.latE7,
+            lngE7 = wp.lngE7,
+            altM = wp.altM,
+            speedMs = wp.speedMs,
+            yawDeg = wp.yawDeg,
+            gimbalType = wp.gimbalType,
+            gimbalPitchDeg = wp.gimbalPitchDeg,
+            hoverTime = wp.hoverTime,
+            action = wp.action,
+        )
+
+    fun encodeWaypoint(
+        latE7: Int,
+        lngE7: Int,
+        altM: Double,
+        speedMs: Double,
+        yawDeg: Double = 0.0,
+        cmd: Int = 16,
+        gimbalType: Int = 0,
+        gimbalPitchDeg: Double = 0.0,
+        hoverTime: Int = 0,
+        action: Int? = null,
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(latE7)
+        buf.putInt(lngE7)
+        buf.putShort(clamp(roundToInt(altM * 10.0), 0, 32767).toShort())
+        buf.put(clamp(roundToInt(speedMs * 10.0), 0, 255).toByte())
+        buf.put(0.toByte())
+        buf.put(0.toByte())
+        buf.putShort(clamp(roundToInt(yawDeg), -32768, 32767).toShort())
+        buf.put(gimbalType.toByte())
+        buf.put(clamp(roundToInt(gimbalPitchDeg), -90, 0).toByte())
+        buf.put((action ?: mavCmdToAction(cmd)).toByte())
+        buf.put(clamp(hoverTime, 0, 255).toByte())
+        buf.put(0.toByte())
+        buf.putShort(10)
+        buf.putInt(0)
+        buf.putInt(0)
+        buf.putShort(500)
+        return buf.array()
+    }
+
+    fun encodeHead(
+        missionId: Long,
+        count: Int,
+        start: Int = 0,
+        finishAction: Int = FINISH_HOVER,
+        lostAction: Int = LOST_RETURN,
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(14).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putLong(missionId)
+        buf.put(clamp(count, 0, 255).toByte())
+        buf.put(clamp(start + 1, 0, 255).toByte())
+        buf.put(finishAction.toByte())
+        buf.put(lostAction.toByte())
+        buf.putShort(WAYPOINT_HEAD_LEN.toShort())
+        return buf.array()
+    }
+
+    fun encodeDataBatch(start: Int, waypoints: List<ByteArray>): ByteArray {
+        val buf = ByteArray(2 + 32 * waypoints.size)
+        buf[0] = clamp(waypoints.size, 0, 255).toByte()
+        buf[1] = clamp(start + 1, 0, 255).toByte()
+        waypoints.forEachIndexed { index, wp ->
+            require(wp.size == 32) { "waypoint must be 32 bytes, got ${wp.size}" }
+            wp.copyInto(buf, destinationOffset = 2 + index * 32)
+        }
+        return buf
+    }
+
+    fun encodeWaypointTask(isStart: Boolean, taskId: Long, startIndex: Int = 0): ByteArray {
+        val buf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putShort(WAYPOINT_PLATFORM.toShort())
+        buf.put(if (isStart) 1.toByte() else 0.toByte())
+        buf.putLong(taskId)
+        buf.put(clamp(startIndex + 1, 0, 255).toByte())
+        return buf.array()
+    }
+
+    fun buildCameraTriggerEnableFrame(intervalMs: Int): ByteArray =
+        buildCameraProFrame(CAML_MODE_PHOTO, CAML_SUB_LAPSE, intervalMs)
+
+    fun buildCameraTriggerDisableFrame(): ByteArray =
+        buildCameraSingleShotFrame()
+
+    fun buildMissionClearFrame(): ByteArray =
+        buildKFrameWithSub(CMD_MEDIA, SUB_WAYPOINT_CLEAR, byteArrayOf())
+
+    fun buildMissionStartFrame(taskId: Long, startIndex: Int = 0): ByteArray =
+        buildKFrameWithSub(CMD_FLIGHT_CTRL, SUB_WAYPOINT_TASK, encodeWaypointTask(true, taskId, startIndex))
+
+    fun buildMissionStopFrame(taskId: Long): ByteArray =
+        buildKFrameWithSub(CMD_FLIGHT_CTRL, SUB_WAYPOINT_TASK, encodeWaypointTask(false, taskId, 0))
+
+    fun buildCameraProFrame(mode: Int, subMode: Int, intervalMs: Int = 0): ByteArray =
+        buildKFrameWithSub(CMD_MEDIA, SUB_PRO_PARAMS, buildCameraProParams(mode, subMode, intervalMs))
+
+    fun buildCameraSingleShotFrame(): ByteArray =
+        buildCameraProFrame(CAML_MODE_PHOTO, CAML_SUB_SINGLE, 0)
+
+    fun buildTakePhotoFrame(): ByteArray =
+        buildKFrameWithSub(CMD_MEDIA, SUB_TAKE_PHOTO, byteArrayOf())
+
+    fun buildRecordVideoFrame(start: Boolean): ByteArray =
+        buildKFrameWithSub(CMD_MEDIA, SUB_RECORD_VIDEO, byteArrayOf(if (start) 0x01.toByte() else 0x00.toByte()))
+
+    fun buildCameraProParams(mode: Int, subMode: Int, intervalMs: Int = 0): ByteArray {
+        val payload = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+        payload.put(mode.toByte())
+        payload.put(subMode.toByte())
+        val clampedInterval =
+            if (subMode == CAML_SUB_LAPSE && intervalMs > 0) {
+                clamp(intervalMs, TRIGGER_INTERVAL_MIN_MS, TRIGGER_INTERVAL_MAX_MS)
+            } else {
+                intervalMs and 0xFFFF
+            }
+        payload.putShort(clampedInterval.toShort())
+        payload.putInt(0)
+        return payload.array()
+    }
+
+    fun mavCmdToAction(cmd: Int): Int = when (cmd) {
+        2000 -> ACTION_PHOTO
+        2004 -> ACTION_START_RECORD
+        2005 -> ACTION_STOP_RECORD
+        else -> ACTION_NONE
+    }
+
+    private fun xorChecksum(data: ByteArray, start: Int): ByteArray {
+        var value = 0
+        for (i in start until data.size) {
+            value = value xor (data[i].toInt() and 0xFF)
+        }
+        return byteArrayOf(value.toByte())
+    }
+
+    private fun writeLe16(dest: ByteArray, offset: Int, value: Int) {
+        dest[offset] = (value and 0xFF).toByte()
+        dest[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+    }
+
+    private fun roundToInt(value: Double): Int = kotlin.math.round(value).toInt()
+
+    private fun clamp(value: Int, min: Int, max: Int): Int = value.coerceIn(min, max)
+}

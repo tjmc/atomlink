@@ -1,17 +1,32 @@
 package com.atomlink.aoabridge.mavlink
 
 import android.util.Log
+import com.atomlink.aoabridge.mission.MissionItemIntLite
+import com.atomlink.aoabridge.mission.MissionMavlinkResponder
 import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.GpsTelemetryLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
+import com.divpundir.mavlink.api.MavFrame
 import com.divpundir.mavlink.api.MavMessage
+import com.divpundir.mavlink.api.MavEnumValue
 import com.divpundir.mavlink.api.wrap
 import com.divpundir.mavlink.connection.MavConnection
 import com.divpundir.mavlink.connection.udp.UdpServerMavConnection
 import com.divpundir.mavlink.definitions.ardupilotmega.ArdupilotmegaDialect
+import com.divpundir.mavlink.definitions.common.CommandAck
 import com.divpundir.mavlink.definitions.common.GpsFixType
 import com.divpundir.mavlink.definitions.common.GpsRawInt
+import com.divpundir.mavlink.definitions.common.MavCmd
+import com.divpundir.mavlink.definitions.common.MavFrame as MissionFrameEnum
+import com.divpundir.mavlink.definitions.common.MavMissionResult
+import com.divpundir.mavlink.definitions.common.MavMissionType
+import com.divpundir.mavlink.definitions.common.MavResult
 import com.divpundir.mavlink.definitions.common.MavSysStatusSensor
+import com.divpundir.mavlink.definitions.common.MissionAck
+import com.divpundir.mavlink.definitions.common.MissionCount
+import com.divpundir.mavlink.definitions.common.MissionItemInt
+import com.divpundir.mavlink.definitions.common.MissionRequest
+import com.divpundir.mavlink.definitions.common.MissionRequestInt
 import com.divpundir.mavlink.definitions.common.SysStatus
 import com.divpundir.mavlink.definitions.minimal.Heartbeat
 import com.divpundir.mavlink.definitions.minimal.MavAutopilot
@@ -28,6 +43,7 @@ import kotlin.math.sin
 
 class MavlinkUdpServer(
     private val onStatus: (String) -> Unit = {},
+    private val onFrame: ((MavFrame<out MavMessage<*>>, MissionMavlinkResponder) -> Unit)? = null,
 ) {
     companion object {
         private const val TAG = "MavlinkUdp"
@@ -137,8 +153,19 @@ class MavlinkUdpServer(
                     }
                 }
                 while (running) {
-                    connection.next()
-                    lastClientRxAtMs = System.currentTimeMillis()
+                    val frame = connection.next()
+                    synchronized(lock) {
+                        if (activeConnection === connection) {
+                            lastClientRxAtMs = System.currentTimeMillis()
+                            onFrame?.let { callback ->
+                                try {
+                                    callback(frame, buildMissionResponderLocked(connection))
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Inbound MAVLink handler failed", e)
+                                }
+                            }
+                        }
+                    }
                 }
             } catch (e: IOException) {
                 if (running) {
@@ -357,6 +384,83 @@ class MavlinkUdpServer(
             this.hdg = hdg.toUShort()
         }
     }
+
+    private fun buildMissionResponderLocked(connection: MavConnection): MissionMavlinkResponder =
+        object : MissionMavlinkResponder {
+            override fun requestMissionItem(targetSystem: UByte, targetComponent: UByte, seq: Int) {
+                sendUnsignedV2Locked(connection, MissionRequestInt {
+                    this.targetSystem = targetSystem
+                    this.targetComponent = targetComponent
+                    this.seq = seq.toUShort()
+                    missionType = MavMissionType.MISSION.wrap()
+                })
+                sendUnsignedV2Locked(connection, MissionRequest {
+                    this.targetSystem = targetSystem
+                    this.targetComponent = targetComponent
+                    this.seq = seq.toUShort()
+                    missionType = MavMissionType.MISSION.wrap()
+                })
+            }
+
+            override fun sendMissionAck(targetSystem: UByte, targetComponent: UByte, result: MavMissionResult) {
+                sendUnsignedV2Locked(connection, MissionAck {
+                    this.targetSystem = targetSystem
+                    this.targetComponent = targetComponent
+                    type = result.wrap()
+                    missionType = MavMissionType.MISSION.wrap()
+                    opaqueId = 0u
+                })
+            }
+
+            override fun sendMissionCount(targetSystem: UByte, targetComponent: UByte, count: Int, opaqueId: Int) {
+                sendUnsignedV2Locked(connection, MissionCount {
+                    this.targetSystem = targetSystem
+                    this.targetComponent = targetComponent
+                    this.count = count.toUShort()
+                    missionType = MavMissionType.MISSION.wrap()
+                    this.opaqueId = opaqueId.toUInt()
+                })
+            }
+
+            override fun sendMissionItemInt(targetSystem: UByte, targetComponent: UByte, item: MissionItemIntLite) {
+                sendUnsignedV2Locked(connection, MissionItemInt {
+                    this.targetSystem = targetSystem
+                    this.targetComponent = targetComponent
+                    seq = item.seq.toUShort()
+                    frame = frameEnumValue(item.frame)
+                    command = cmdEnumValue(item.command)
+                    current = item.current.toUByte()
+                    autocontinue = item.autocontinue.toUByte()
+                    param1 = item.param1.toFloat()
+                    param2 = item.param2.toFloat()
+                    param3 = item.param3.toFloat()
+                    param4 = item.param4.toFloat()
+                    x = item.x
+                    y = item.y
+                    z = item.z.toFloat()
+                    missionType = MavMissionType.MISSION.wrap()
+                })
+            }
+
+            override fun sendCommandAck(targetSystem: UByte, targetComponent: UByte, command: MavCmd, result: MavResult) {
+                sendUnsignedV2Locked(connection, CommandAck {
+                    this.command = command.wrap()
+                    this.result = result.wrap()
+                    progress = 0.toUByte()
+                    resultParam2 = 0
+                    this.targetSystem = targetSystem
+                    this.targetComponent = targetComponent
+                })
+            }
+        }
+
+    private fun frameEnumValue(value: Int): MavEnumValue<MissionFrameEnum> =
+        MissionFrameEnum.entries.firstOrNull { it.value == value.toUInt() }?.wrap()
+            ?: MavEnumValue.Companion.fromValue(value.toUInt())
+
+    private fun cmdEnumValue(value: Int): MavEnumValue<MavCmd> =
+        MavCmd.entries.firstOrNull { it.value == value.toUInt() }?.wrap()
+            ?: MavEnumValue.Companion.fromValue(value.toUInt())
 
     private fun <T : MavMessage<T>> sendUnsignedV2Locked(connection: MavConnection, message: T) {
         connection.sendUnsignedV2(SYSTEM_ID, COMPONENT_ID, message)

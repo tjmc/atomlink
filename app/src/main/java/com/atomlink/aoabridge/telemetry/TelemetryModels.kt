@@ -24,6 +24,9 @@ data class FlightStateLite(
     val indoor: Boolean,
     val attitudeMode: String,
     val speedMode: String,
+    val waypointMode: Boolean = false,
+    val takingOff: Boolean = false,
+    val cannotTakeoff: Boolean = false,
 )
 
 data class FlightSettingsLite(
@@ -33,14 +36,57 @@ data class FlightSettingsLite(
     val beginnerMode: Boolean,
 )
 
+data class WaypointHeadAckLite(
+    val success: Boolean,
+    val errorCode: Int,
+)
+
+data class WaypointDataAckLite(
+    val success: Boolean,
+    val startIndex: Int,
+    val errorCode: Int,
+)
+
+data class WaypointTaskAckLite(
+    val isStart: Boolean,
+    val taskId: Long,
+    val startIndex: Int,
+    val ackStatus: Int,
+    val seqId: Int,
+)
+
+data class WaypointProgressLite(
+    val routeId: Long,
+    val wpIndex: Int,
+    val wpProgress: Int,
+    val wpHoverCounter: Int,
+    val wpSum: Int,
+    val currentTimeS: Int,
+    val totalTimeS: Int,
+    val currentDistanceM: Int,
+    val totalDistanceM: Int,
+)
+
 data class TelemetrySnapshotLite(
     val gps: GpsTelemetryLite?,
     val flightState: FlightStateLite?,
     val flightSettings: FlightSettingsLite?,
+    val waypointHeadAck: WaypointHeadAckLite?,
+    val waypointDataAck: WaypointDataAckLite?,
+    val waypointTaskAck: WaypointTaskAckLite?,
+    val waypointProgress: WaypointProgressLite?,
     val lastUpdatedAtMs: Long,
 ) {
     fun toDisplayText(): String {
-        if (gps == null && flightState == null && flightSettings == null) {
+        if (
+            gps == null &&
+            flightState == null &&
+            flightSettings == null &&
+            waypointHeadAck == null &&
+            waypointDataAck == null &&
+            waypointTaskAck == null &&
+            waypointProgress == null
+        ) {
             return "Waiting for local telemetry..."
         }
 
@@ -56,10 +102,28 @@ data class TelemetrySnapshotLite(
             lines += "RC: ${if (it.rcConnected) "connected" else "disconnected"}"
             lines += "Flight: ${if (it.flying) "flying" else "grounded"} / ${it.attitudeMode} / ${it.speedMode}"
             lines += "Env: ${if (it.indoor) "indoor" else "outdoor"} / gps=${if (it.gpsDataReceived) "yes" else "no"}"
+            if (it.waypointMode) {
+                lines += "Mission mode: active"
+            }
+            if (it.takingOff) {
+                lines += "Takeoff: in progress"
+            } else if (it.cannotTakeoff) {
+                lines += "Takeoff: blocked"
+            }
         }
         flightSettings?.let {
             lines += "Beginner: ${if (it.beginnerMode) "on" else "off"}"
             lines += "Limits: ${it.limitHeightM}m alt / ${it.limitDistanceM}m dist / ${it.returnHeightM}m RTH"
+        }
+        waypointProgress?.let {
+            lines += "Mission progress: wp ${it.wpIndex + 1}/${it.wpSum} ${it.wpProgress}%"
+        } ?: waypointTaskAck?.let {
+            val verb = if (it.isStart) "start" else "stop"
+            lines += "Mission ACK: $verb status=${it.ackStatus} task=${it.taskId} idx=${it.startIndex}"
+        } ?: waypointDataAck?.let {
+            lines += "Upload ACK: ${if (it.success) "ok" else "error ${it.errorCode}"} resume=${it.startIndex}"
+        } ?: waypointHeadAck?.let {
+            lines += "Upload head ACK: ${if (it.success) "ok" else "error ${it.errorCode}"}"
         }
         return lines.joinToString("\n")
     }

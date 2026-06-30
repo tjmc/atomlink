@@ -9,12 +9,20 @@ class TelemetryObserver(
     private var gps: GpsTelemetryLite? = null
     private var flightState: FlightStateLite? = null
     private var flightSettings: FlightSettingsLite? = null
+    private var waypointHeadAck: WaypointHeadAckLite? = null
+    private var waypointDataAck: WaypointDataAckLite? = null
+    private var waypointTaskAck: WaypointTaskAckLite? = null
+    private var waypointProgress: WaypointProgressLite? = null
     private var lastBroadcastAtMs: Long = 0L
 
     fun reset() {
         gps = null
         flightState = null
         flightSettings = null
+        waypointHeadAck = null
+        waypointDataAck = null
+        waypointTaskAck = null
+        waypointProgress = null
         lastBroadcastAtMs = 0L
     }
 
@@ -33,6 +41,22 @@ class TelemetryObserver(
                 flightSettings = it
                 changed = true
             }
+            update.waypointHeadAck?.let {
+                waypointHeadAck = it
+                changed = true
+            }
+            update.waypointDataAck?.let {
+                waypointDataAck = it
+                changed = true
+            }
+            update.waypointTaskAck?.let {
+                waypointTaskAck = it
+                changed = true
+            }
+            update.waypointProgress?.let {
+                waypointProgress = it
+                changed = true
+            }
         }
 
         if (!changed) {
@@ -47,6 +71,10 @@ class TelemetryObserver(
                     gps = gps,
                     flightState = flightState,
                     flightSettings = flightSettings,
+                    waypointHeadAck = waypointHeadAck,
+                    waypointDataAck = waypointDataAck,
+                    waypointTaskAck = waypointTaskAck,
+                    waypointProgress = waypointProgress,
                     lastUpdatedAtMs = now,
                 )
             )

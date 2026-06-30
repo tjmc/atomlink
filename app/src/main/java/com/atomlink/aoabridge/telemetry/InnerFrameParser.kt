@@ -8,6 +8,10 @@ object InnerFrameParser {
         val gps: GpsTelemetryLite? = null,
         val flightState: FlightStateLite? = null,
         val flightSettings: FlightSettingsLite? = null,
+        val waypointHeadAck: WaypointHeadAckLite? = null,
+        val waypointDataAck: WaypointDataAckLite? = null,
+        val waypointTaskAck: WaypointTaskAckLite? = null,
+        val waypointProgress: WaypointProgressLite? = null,
     )
 
     fun parse(outerType: Int, data: ByteArray, onUpdate: (PartialTelemetryUpdate) -> Unit) {
@@ -67,7 +71,11 @@ object InnerFrameParser {
         return when {
             msgId == 0x0002 -> parseGps(payload)?.let { PartialTelemetryUpdate(gps = it) }
             msgId == 0x0202 -> parseFlightState(payload)?.let { PartialTelemetryUpdate(flightState = it) }
-            outerType == 0x21 && (msgId == 0x020A || msgId == 0x0A02) -> parseFlightSettingsCv1(payload)
+            msgId == 0x020A || msgId == 0x0A02 -> parseFlightSettingsCv1(payload)
+            msgId == 0x0012 || msgId == 0x1200 -> routeMediaAckPayload(payload)
+            msgId == 0x1502 || msgId == 0x0215 -> parseWaypointProgress(payload)?.let {
+                PartialTelemetryUpdate(waypointProgress = it)
+            }
             else -> null
         }
     }
@@ -77,6 +85,24 @@ object InnerFrameParser {
             0x0200 -> parseGps(payload)?.let { PartialTelemetryUpdate(gps = it) }
             0x0202 -> parseFlightState(payload)?.let { PartialTelemetryUpdate(flightState = it) }
             0x020A -> parseFlightSettingsCv1(payload)
+            0x0215 -> parseWaypointProgress(payload)?.let { PartialTelemetryUpdate(waypointProgress = it) }
+            0x1200 -> routeMediaAckPayload(payload)
+            0x0301 -> parseWaypointTaskAck(payload)?.let { PartialTelemetryUpdate(waypointTaskAck = it) }
+            else -> null
+        }
+    }
+
+    private fun routeMediaAckPayload(payload: ByteArray): PartialTelemetryUpdate? {
+        if (payload.isEmpty()) {
+            return null
+        }
+        return when (payload[0].u8()) {
+            0x80 -> parseWaypointHeadAck(payload.copyOfRange(1, payload.size))?.let {
+                PartialTelemetryUpdate(waypointHeadAck = it)
+            }
+            0x82 -> parseWaypointDataAck(payload.copyOfRange(1, payload.size))?.let {
+                PartialTelemetryUpdate(waypointDataAck = it)
+            }
             else -> null
         }
     }
@@ -103,7 +129,7 @@ object InnerFrameParser {
         val latitudeDeg = data.i32le(8) / 1e7
         val satelliteCount = data[12].u8()
         val headingDeg = if (data.size > 14) data.u16le(13) / 100.0 else 0.0
-        val heightFromHomeM = if (data.size > 20) kotlin.math.abs(data.i16le(19) / 10.0) else 0.0
+        val heightFromHomeM = if (data.size > 20) abs(data.i16le(19) / 10.0) else 0.0
         val horizSpeedMs = if (data.size > 22) data.u16le(21) / 10.0 else 0.0
         val vertSpeedMs = if (data.size > 24) data.i16le(23) / 10.0 else 0.0
         val batteryPct = if (data.size > 25) data[25].u8() else 0
@@ -155,6 +181,9 @@ object InnerFrameParser {
             indoor = !data.bit(7, 6),
             attitudeMode = attitudeMode,
             speedMode = speedMode,
+            waypointMode = data.bit(25, 6),
+            takingOff = data.bit(1, 4),
+            cannotTakeoff = data.bit(11, 7),
         )
     }
 
@@ -167,6 +196,63 @@ object InnerFrameParser {
             limitDistanceM = data.u16le(5),
             returnHeightM = data.u16le(7),
             beginnerMode = data[9].u8() != 0,
+        )
+    }
+
+    private fun parseWaypointHeadAck(data: ByteArray): WaypointHeadAckLite? {
+        if (data.size < 1) {
+            return null
+        }
+        val code = data[0].u8()
+        return WaypointHeadAckLite(
+            success = code == 0x00,
+            errorCode = code,
+        )
+    }
+
+    private fun parseWaypointDataAck(data: ByteArray): WaypointDataAckLite? {
+        if (data.size < 2) {
+            return null
+        }
+        val code = data[0].u8()
+        var startIndex = data[1].u8()
+        if (startIndex > 0) {
+            startIndex -= 1
+        }
+        return WaypointDataAckLite(
+            success = code == 0x00,
+            startIndex = startIndex,
+            errorCode = code,
+        )
+    }
+
+    private fun parseWaypointTaskAck(data: ByteArray): WaypointTaskAckLite? {
+        if (data.size < 14 || data[0].u8() != 0x1A) {
+            return null
+        }
+        return WaypointTaskAckLite(
+            seqId = data.u16le(1),
+            ackStatus = data[3].u8(),
+            isStart = data[4].u8() != 0,
+            taskId = data.i64le(5),
+            startIndex = data[13].u8(),
+        )
+    }
+
+    private fun parseWaypointProgress(data: ByteArray): WaypointProgressLite? {
+        if (data.size < 32) {
+            return null
+        }
+        return WaypointProgressLite(
+            routeId = data.i64le(0),
+            wpIndex = data[8].u8(),
+            wpProgress = data[9].u8(),
+            wpHoverCounter = data[10].u8(),
+            wpSum = data[11].u8(),
+            currentTimeS = data.i32le(12),
+            totalTimeS = data.i32le(16),
+            currentDistanceM = data.i32le(20),
+            totalDistanceM = data.i32le(24),
         )
     }
 
@@ -193,6 +279,18 @@ object InnerFrameParser {
             (this[offset + 1].u8() shl 8) or
             (this[offset + 2].u8() shl 16) or
             (this[offset + 3].toInt() shl 24)
+    }
+
+    private fun ByteArray.i64le(offset: Int): Long {
+        if (offset + 7 >= size) return 0L
+        return this[offset].u8().toLong() or
+            (this[offset + 1].u8().toLong() shl 8) or
+            (this[offset + 2].u8().toLong() shl 16) or
+            (this[offset + 3].u8().toLong() shl 24) or
+            (this[offset + 4].u8().toLong() shl 32) or
+            (this[offset + 5].u8().toLong() shl 40) or
+            (this[offset + 6].u8().toLong() shl 48) or
+            (this[offset + 7].toLong() shl 56)
     }
 
     private fun ByteArray.bit(byteIndex: Int, bitIndex: Int): Boolean {

@@ -1,0 +1,289 @@
+package com.atomlink.aoabridge.mission
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MissionNormalizerTest {
+    private val normalizer = MissionNormalizer()
+
+    @Test
+    fun normalizeEmptyMission() {
+        val mission = normalizer.normalizeMissionItems(emptyList())
+        assertTrue(mission.success)
+        assertTrue(mission.waypoints.isEmpty())
+        assertEquals(WaypointProtocol.FINISH_HOVER, mission.finishAction)
+        assertFalse(mission.triggerConfig.enabled)
+    }
+
+    @Test
+    fun normalizeSkipsTakeoffAndLeadingHome() {
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 39.9,
+                    lng = 116.4,
+                    alt = 50.0,
+                    seq = 0,
+                    current = 1,
+                ),
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_TAKEOFF,
+                    lat = 39.9,
+                    lng = 116.4,
+                    alt = 50.0,
+                    seq = 1,
+                ),
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 39.91,
+                    lng = 116.41,
+                    alt = 60.0,
+                    seq = 2,
+                ),
+            )
+        )
+
+        assertTrue(mission.success)
+        assertTrue(mission.requiresTakeoff)
+        assertEquals(1, mission.waypoints.size)
+        assertEquals(e7(39.91), mission.waypoints[0].latE7)
+    }
+
+    @Test
+    fun normalizeTrailingRtlSetsFinishReturnAndRejectsNonFinalRtl() {
+        val ok = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+                item(command = MissionNormalizer.MAV_CMD_NAV_RETURN_TO_LAUNCH),
+            )
+        )
+        assertTrue(ok.success)
+        assertEquals(WaypointProtocol.FINISH_RETURN, ok.finishAction)
+
+        val bad = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+                item(command = MissionNormalizer.MAV_CMD_NAV_RETURN_TO_LAUNCH),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.91, lng = 116.41),
+            )
+        )
+        assertFalse(bad.success)
+        assertTrue(bad.error!!.contains("Non-final RTL"))
+    }
+
+    @Test
+    fun normalizeDigicamAttachesToPriorWaypointAndRejectsEarlyTrigger() {
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+                item(command = MissionNormalizer.MAV_CMD_DO_DIGICAM_CONTROL),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.91, lng = 116.41),
+            )
+        )
+        assertTrue(mission.success)
+        assertEquals(WaypointProtocol.ACTION_PHOTO, mission.waypoints[0].action)
+        assertEquals(WaypointProtocol.ACTION_NONE, mission.waypoints[1].action)
+
+        val bad = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_DO_DIGICAM_CONTROL),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+            )
+        )
+        assertFalse(bad.success)
+        assertTrue(bad.error!!.contains("DIGICAM"))
+    }
+
+    @Test
+    fun normalizePropagatesYawSpeedAndGimbal() {
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_DO_CHANGE_SPEED, param1 = 0.0, param2 = 8.0),
+                item(command = MissionNormalizer.MAV_CMD_DO_MOUNT_CONTROL, param1 = -90.0),
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 39.9,
+                    lng = 116.4,
+                    param1 = 3.0,
+                    param4 = 90.0,
+                ),
+                item(command = MissionNormalizer.MAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW, param1 = -45.0),
+                item(command = MissionNormalizer.MAV_CMD_DO_CHANGE_SPEED, param1 = 1.0, param2 = 12.0),
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 39.91,
+                    lng = 116.41,
+                    param4 = Double.NaN,
+                ),
+            )
+        )
+
+        assertTrue(mission.success)
+        assertEquals(2, mission.waypoints.size)
+        assertEquals(8.0, mission.waypoints[0].speedMs, 0.0001)
+        assertEquals(12.0, mission.waypoints[1].speedMs, 0.0001)
+        assertEquals(90.0, mission.waypoints[0].yawDeg, 0.0001)
+        assertEquals(0.0, mission.waypoints[1].yawDeg, 0.0001)
+        assertEquals(-90.0, mission.waypoints[0].gimbalPitchDeg, 0.0001)
+        assertEquals(2, mission.waypoints[0].gimbalType)
+        assertEquals(-45.0, mission.waypoints[1].gimbalPitchDeg, 0.0001)
+    }
+
+    @Test
+    fun normalizeCameraTriggerIntervalAndDisableAtEnd() {
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL, param1 = 2.0),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL, param1 = 0.0),
+                item(command = MissionNormalizer.MAV_CMD_NAV_RETURN_TO_LAUNCH),
+            )
+        )
+
+        assertTrue(mission.success)
+        assertTrue(mission.triggerConfig.enabled)
+        assertEquals(2000, mission.triggerConfig.intervalMs)
+        assertEquals("interval", mission.triggerConfig.source)
+        assertTrue(mission.triggerConfig.disableOnLastWaypoint)
+    }
+
+    @Test
+    fun normalizeCameraTriggerDistanceUsesMomentSpeedAndCanAdjustWaypointSpeed() {
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_DO_CHANGE_SPEED, param1 = 0.0, param2 = 10.0),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 3.0),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+                item(command = MissionNormalizer.MAV_CMD_DO_CHANGE_SPEED, param1 = 0.0, param2 = 12.0),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.91, lng = 116.41),
+            )
+        )
+
+        assertTrue(mission.success)
+        assertTrue(mission.triggerConfig.enabled)
+        assertEquals("do_change_speed", mission.triggerConfig.source)
+        assertEquals(300, mission.triggerConfig.rawIntervalMs)
+        assertEquals(2000, mission.triggerConfig.intervalMs)
+        assertTrue(mission.triggerConfig.speedAdjusted)
+        assertEquals(10.0, mission.triggerConfig.originalSpeedMs, 0.0001)
+        assertEquals(1.5, mission.triggerConfig.speedMs, 0.0001)
+        assertEquals(1.5, mission.waypoints[0].speedMs, 0.0001)
+        assertEquals(1.5, mission.waypoints[1].speedMs, 0.0001)
+    }
+
+    @Test
+    fun normalizeRejectsMidMissionTriggerChangeButAllowsRepeatedSameDistance() {
+        val repeated = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 5.0),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.91, lng = 116.41),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 5.0),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 0.0),
+                item(command = MissionNormalizer.MAV_CMD_NAV_RETURN_TO_LAUNCH),
+            )
+        )
+        assertTrue(repeated.success)
+        assertTrue(repeated.triggerConfig.disableOnLastWaypoint)
+
+        val changed = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 5.0),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 7.0),
+            )
+        )
+        assertFalse(changed.success)
+        assertTrue(changed.error!!.contains("Changing camera trigger commands"))
+    }
+
+    @Test
+    fun parseMissionTriggerConfigUsesChangeSpeedThenCliThenDefault() {
+        val withSpeed = normalizer.parseMissionTriggerConfig(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_DO_CHANGE_SPEED, param1 = 0.0, param2 = 6.0),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 30.0),
+            )
+        )
+        assertTrue(withSpeed.enabled)
+        assertEquals(5000, withSpeed.intervalMs)
+        assertEquals("do_change_speed", withSpeed.source)
+
+        val withCli = normalizer.parseMissionTriggerConfig(
+            listOf(item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 20.0)),
+            cliSpeedMs = 4.0,
+        )
+        assertEquals("cli", withCli.source)
+        assertEquals(5000, withCli.intervalMs)
+
+        val defaulted = normalizer.parseMissionTriggerConfig(
+            listOf(item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 20.0)),
+        )
+        assertEquals("default", defaulted.source)
+        assertEquals(4000, defaulted.intervalMs)
+    }
+
+    @Test
+    fun normalizeImageStartCaptureSingleShotAttachesAndRejectsMultiShot() {
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+                item(
+                    command = MissionNormalizer.MAV_CMD_IMAGE_START_CAPTURE,
+                    param2 = 0.0,
+                    param3 = 1.0,
+                ),
+            )
+        )
+        assertTrue(mission.success)
+        assertEquals(WaypointProtocol.ACTION_PHOTO, mission.waypoints.single().action)
+
+        val bad = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+                item(
+                    command = MissionNormalizer.MAV_CMD_IMAGE_START_CAPTURE,
+                    param2 = 1.0,
+                    param3 = 2.0,
+                ),
+            )
+        )
+        assertFalse(bad.success)
+        assertNotNull(bad.error)
+        assertTrue(bad.error!!.contains("Multi-shot or interval image capture"))
+    }
+
+    private fun item(
+        command: Int,
+        lat: Double = 0.0,
+        lng: Double = 0.0,
+        alt: Double = 50.0,
+        seq: Int = 0,
+        current: Int = 0,
+        param1: Double = 0.0,
+        param2: Double = 0.0,
+        param3: Double = 0.0,
+        param4: Double = 0.0,
+    ): MissionItemIntLite = MissionItemIntLite(
+        targetSystem = 1,
+        targetComponent = 1,
+        seq = seq,
+        frame = 3,
+        command = command,
+        current = current,
+        autocontinue = 1,
+        param1 = param1,
+        param2 = param2,
+        param3 = param3,
+        param4 = param4,
+        x = e7(lat),
+        y = e7(lng),
+        z = alt,
+    )
+
+    private fun e7(value: Double): Int = (value * 1e7).toInt()
+}

@@ -1,0 +1,150 @@
+package com.atomlink.aoabridge.mission
+
+fun interface MissionFrameSender {
+    fun sendFrame(frame: ByteArray): Boolean
+}
+
+class WaypointUploader(
+    private val frameSender: MissionFrameSender,
+    private val telemetryLatch: MissionTelemetryLatch? = null,
+    private val normalizer: MissionNormalizer = MissionNormalizer(),
+    private val ackTimeoutMs: Long = 5000,
+    private val maxRetries: Int = 3,
+) : MissionUploader {
+    override var lastError: String? = null
+        private set
+
+    var lastTriggerConfig: CameraTriggerConfig = CameraTriggerConfig()
+        private set
+
+    var lastWaypointCount: Int = 0
+        private set
+
+    var lastRequiresTakeoff: Boolean = false
+        private set
+
+    override fun upload(
+        missionItems: List<MissionItemIntLite>,
+        missionId: Long?,
+        finishAction: Int,
+        lostAction: Int,
+        cliSpeedMs: Double,
+    ): Boolean {
+        lastError = null
+        lastWaypointCount = 0
+        lastRequiresTakeoff = false
+        lastTriggerConfig = CameraTriggerConfig()
+
+        if (missionItems.isEmpty()) {
+            lastError = "Empty mission"
+            return false
+        }
+
+        val normalized = normalizer.normalizeMissionItems(
+            items = missionItems,
+            cliSpeedMs = cliSpeedMs,
+            cliFinishAction = finishAction,
+            cliLostAction = lostAction,
+        )
+        if (!normalized.success) {
+            lastError = normalized.error
+            return false
+        }
+
+        val count = normalized.waypoints.size
+        if (count == 0) {
+            lastError = "No navigation waypoints to upload"
+            return false
+        }
+
+        val effectiveMissionId = missionId ?: (System.currentTimeMillis() and 0xFFFFFFFFL)
+        val wpBinaries = normalized.waypoints.map { WaypointProtocol.encodeWaypoint(it) }
+
+        lastTriggerConfig = normalized.triggerConfig
+        lastWaypointCount = count
+        lastRequiresTakeoff = normalized.requiresTakeoff
+
+        val headPayload = WaypointProtocol.encodeHead(
+            missionId = effectiveMissionId,
+            count = count,
+            start = 0,
+            finishAction = normalized.finishAction,
+            lostAction = normalized.lostAction,
+        )
+        val headFrame = WaypointProtocol.buildKFrameWithSub(
+            WaypointProtocol.CMD_MEDIA,
+            WaypointProtocol.SUB_WAYPOINT_HEAD,
+            headPayload,
+        )
+
+        val headVersion = telemetryLatch?.headAckVersion() ?: 0L
+        if (!frameSender.sendFrame(headFrame)) {
+            lastError = "Failed to send waypoint head frame"
+            return false
+        }
+
+        val headAck = telemetryLatch?.waitForHeadAck(headVersion, ackTimeoutMs)
+        if (headAck != null && !headAck.success) {
+            lastError = "Head upload rejected (error_code=${headAck.errorCode})"
+            return false
+        }
+
+        var offset = 0
+        var retries = 0
+        while (offset < count) {
+            val batch = wpBinaries.subList(offset, minOf(count, offset + WaypointProtocol.WAYPOINT_BATCH_SIZE))
+            val dataPayload = WaypointProtocol.encodeDataBatch(offset, batch)
+            val dataFrame = WaypointProtocol.buildKFrameWithSub(
+                WaypointProtocol.CMD_MEDIA,
+                WaypointProtocol.SUB_WAYPOINT_DATA,
+                dataPayload,
+            )
+
+            val dataVersion = telemetryLatch?.dataAckVersion() ?: 0L
+            if (!frameSender.sendFrame(dataFrame)) {
+                lastError = "Failed to send waypoint data frame"
+                return false
+            }
+
+            val ack = telemetryLatch?.waitForDataAck(dataVersion, ackTimeoutMs)
+            if (ack == null) {
+                retries += 1
+                if (retries >= maxRetries) {
+                    lastError = "No data ACK after $maxRetries retries"
+                    return false
+                }
+                continue
+            }
+
+            if (!ack.success) {
+                retries += 1
+                if (retries >= maxRetries) {
+                    lastError = "Data upload failed after $maxRetries retries (error_code=${ack.errorCode})"
+                    return false
+                }
+                offset = ack.startIndex.coerceIn(0, count - 1)
+                continue
+            }
+
+            retries = 0
+            offset += batch.size
+        }
+
+        return true
+    }
+
+    override fun startMission(taskId: Long, startIndex: Int): Boolean =
+        frameSender.sendFrame(WaypointProtocol.buildMissionStartFrame(taskId, startIndex))
+
+    override fun stopMission(taskId: Long): Boolean =
+        frameSender.sendFrame(WaypointProtocol.buildMissionStopFrame(taskId))
+
+    override fun clearMission(): Boolean =
+        frameSender.sendFrame(WaypointProtocol.buildMissionClearFrame())
+
+    override fun enableCameraTrigger(intervalMs: Int): Boolean =
+        frameSender.sendFrame(WaypointProtocol.buildCameraTriggerEnableFrame(intervalMs))
+
+    override fun disableCameraTrigger(): Boolean =
+        frameSender.sendFrame(WaypointProtocol.buildCameraTriggerDisableFrame())
+}
