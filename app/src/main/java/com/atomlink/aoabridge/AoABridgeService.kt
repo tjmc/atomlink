@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.atomlink.aoabridge.UsbAccessorySession.UsbSessionListener
+import com.atomlink.aoabridge.mavlink.MavlinkJsonlLogger
 import com.atomlink.aoabridge.mavlink.MavlinkUdpServer
 import com.atomlink.aoabridge.mission.MissionFrameSender
 import com.atomlink.aoabridge.mission.MissionProtocolHandler
@@ -77,6 +78,7 @@ class AoABridgeService : Service(), UsbSessionListener {
     private var videoController: PhoneVideoController? = null
     private var telemetryObserver: TelemetryObserver? = null
     private var mavlinkServer: MavlinkUdpServer? = null
+    private var mavlinkJsonlLogger: MavlinkJsonlLogger? = null
     private var missionTelemetryLatch: MissionTelemetryLatch? = null
     private var missionProtocolHandler: MissionProtocolHandler? = null
     private var waypointUploader: WaypointUploader? = null
@@ -175,13 +177,22 @@ class AoABridgeService : Service(), UsbSessionListener {
                 uploaderProvider = { waypointUploader },
                 onStatus = { text -> Log.i(TAG, text) },
             )
+            mavlinkJsonlLogger = try {
+                MavlinkJsonlLogger(filesDir).also {
+                    Log.i(TAG, "MAVLink JSONL logging enabled: ${it.path}")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to start MAVLink JSONL logger", e)
+                null
+            }
             mavlinkServer = MavlinkUdpServer(
                 onStatus = { text ->
                     updateMavlinkStatus(text)
                 },
                 onFrame = { frame, responder ->
                     missionProtocolHandler?.onFrame(frame, responder)
-                }
+                },
+                logger = mavlinkJsonlLogger,
             ).also { it.start() }
             telemetryObserver = TelemetryObserver(onSnapshot = { snapshot ->
                 missionTelemetryLatch?.onSnapshot(snapshot)
@@ -362,6 +373,8 @@ class AoABridgeService : Service(), UsbSessionListener {
         telemetryObserver = null
         mavlinkServer?.stop()
         mavlinkServer = null
+        try { mavlinkJsonlLogger?.close() } catch (_: Exception) {}
+        mavlinkJsonlLogger = null
         missionTelemetryLatch?.reset()
         missionTelemetryLatch = null
         missionProtocolHandler = null

@@ -44,6 +44,7 @@ import kotlin.math.sin
 class MavlinkUdpServer(
     private val onStatus: (String) -> Unit = {},
     private val onFrame: ((MavFrame<out MavMessage<*>>, MissionMavlinkResponder) -> Unit)? = null,
+    private val logger: MavlinkJsonlLogger? = null,
 ) {
     companion object {
         private const val TAG = "MavlinkUdp"
@@ -157,6 +158,7 @@ class MavlinkUdpServer(
                     synchronized(lock) {
                         if (activeConnection === connection) {
                             lastClientRxAtMs = System.currentTimeMillis()
+                            logger?.logInbound(frame)
                             onFrame?.let { callback ->
                                 try {
                                     callback(frame, buildMissionResponderLocked(connection))
@@ -464,5 +466,6 @@ class MavlinkUdpServer(
 
     private fun <T : MavMessage<T>> sendUnsignedV2Locked(connection: MavConnection, message: T) {
         connection.sendUnsignedV2(SYSTEM_ID, COMPONENT_ID, message)
+        logger?.logOutbound(SYSTEM_ID, COMPONENT_ID, message)
     }
 }
