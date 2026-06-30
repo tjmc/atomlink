@@ -244,6 +244,23 @@ class MissionProtocolHandlerTest {
         assertEquals(1, uploader.returnToHomeCalls)
     }
 
+    @Test
+    fun uploadUsesResolvedWpnavSpeedForUploader() {
+        val uploader = FakeMissionUploader(uploadResult = true)
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            defaultCruiseSpeedMsProvider = { 7.5 },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        assertEquals(1, uploader.uploadCalls.size)
+        assertEquals(7.5, uploader.uploadCalls.single().cliSpeedMs, 0.0001)
+    }
+
     private fun missionCount(count: Int, missionType: MavMissionType = MavMissionType.MISSION): MissionCount = MissionCount {
         targetSystem = 1u
         targetComponent = 1u
@@ -406,7 +423,7 @@ class MissionProtocolHandlerTest {
         private val uploadResult: Boolean,
         private val startResult: Boolean = true,
     ) : MissionUploader {
-        data class UploadCall(val items: List<MissionItemIntLite>, val missionId: Long?)
+        data class UploadCall(val items: List<MissionItemIntLite>, val missionId: Long?, val cliSpeedMs: Double)
 
         override var lastError: String? = null
         val uploadCalls = mutableListOf<UploadCall>()
@@ -425,7 +442,7 @@ class MissionProtocolHandlerTest {
             lostAction: Int,
             cliSpeedMs: Double,
         ): Boolean {
-            uploadCalls += UploadCall(missionItems, missionId)
+            uploadCalls += UploadCall(missionItems, missionId, cliSpeedMs)
             if (!uploadResult) {
                 lastError = "upload failed"
             }

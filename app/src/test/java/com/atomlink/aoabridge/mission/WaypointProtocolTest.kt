@@ -129,6 +129,21 @@ class WaypointProtocolTest {
         assertEquals("fffd040000128492", clear.toHex())
     }
 
+    @Test
+    fun buildFlightSettingsFrameMatchesPythonWireFormat() {
+        val frame = WaypointProtocol.buildFlightSettingsFrame(
+            limitHeight = 120,
+            limitDistance = 500,
+            returnHeight = 80,
+            beginnerMode = false,
+            rockerMode = 0,
+            lostAction = 0,
+            speedMode = 1,
+        )
+
+        assertEquals("fffd140001030100007800f40150000000000100000000cb", frame.toHex())
+    }
+
     private fun Byte.u8(): Int = toInt() and 0xFF
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.u8()) }

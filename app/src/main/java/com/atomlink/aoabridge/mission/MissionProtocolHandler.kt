@@ -80,6 +80,7 @@ class MissionProtocolHandler(
     private val localSystemId: UByte = 1u,
     private val onCustomModeOverride: (customMode: UInt?, durationMs: Long) -> Unit = { _, _ -> },
     private val onArmedOverride: (armed: Boolean?, durationMs: Long) -> Unit = { _, _ -> },
+    private val defaultCruiseSpeedMsProvider: () -> Double = { 0.0 },
 ) {
     private val lock = Any()
 
@@ -214,7 +215,8 @@ class MissionProtocolHandler(
             return
         }
 
-        val normalized = normalizer.normalizeMissionItems(completedItems)
+        val cruiseSpeedMs = resolveCruiseSpeedMs()
+        val normalized = normalizer.normalizeMissionItems(completedItems, cliSpeedMs = cruiseSpeedMs)
         if (!normalized.success || normalized.waypoints.isEmpty()) {
             synchronized(lock) {
                 clearPendingLocked()
@@ -242,7 +244,7 @@ class MissionProtocolHandler(
             MavMissionResult.MAV_MISSION_ACCEPTED,
             MavMissionType.MISSION,
         )
-        startUploadThread(completedItems, missionId, token)
+        startUploadThread(completedItems, missionId, token, cruiseSpeedMs)
     }
 
     private fun handleMissionClearAll(message: MissionClearAll, responder: MissionMavlinkResponder) {
@@ -468,7 +470,7 @@ class MissionProtocolHandler(
         )
     }
 
-    private fun startUploadThread(items: List<MissionItemIntLite>, missionId: Long, token: Long) {
+    private fun startUploadThread(items: List<MissionItemIntLite>, missionId: Long, token: Long, cruiseSpeedMs: Double) {
         Thread({
             val uploader = uploaderProvider()
             if (uploader == null) {
@@ -481,7 +483,7 @@ class MissionProtocolHandler(
                 return@Thread
             }
 
-            val ok = uploader.upload(items, missionId = missionId)
+            val ok = uploader.upload(items, missionId = missionId, cliSpeedMs = cruiseSpeedMs)
             synchronized(lock) {
                 if (token != uploadToken) {
                     return@synchronized
@@ -527,6 +529,11 @@ class MissionProtocolHandler(
                 onStatus("$statusPrefix failed: ${error ?: "unknown error"}")
             }
         }, "MissionStart").start()
+    }
+
+    private fun resolveCruiseSpeedMs(): Double {
+        val speedMs = defaultCruiseSpeedMsProvider()
+        return if (speedMs.isFinite() && speedMs > 0.0) speedMs else 0.0
     }
 
     private fun clearPendingLocked() {

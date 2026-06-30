@@ -12,12 +12,14 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.atomlink.aoabridge.UsbAccessorySession.UsbSessionListener
+import com.atomlink.aoabridge.mavlink.CompatibilityParameterStore
 import com.atomlink.aoabridge.mavlink.MavlinkJsonlLogger
 import com.atomlink.aoabridge.mavlink.MavlinkUdpServer
 import com.atomlink.aoabridge.mission.MissionDebugJsonlLogger
 import com.atomlink.aoabridge.mission.MissionFrameSender
 import com.atomlink.aoabridge.mission.MissionProtocolHandler
 import com.atomlink.aoabridge.mission.MissionTelemetryLatch
+import com.atomlink.aoabridge.mission.WaypointProtocol
 import com.atomlink.aoabridge.mission.WaypointUploader
 import com.atomlink.aoabridge.remoteid.RemoteIdManager
 import com.atomlink.aoabridge.telemetry.TelemetryObserver
@@ -87,6 +89,7 @@ class AoABridgeService : Service(), UsbSessionListener {
     private var missionProtocolHandler: MissionProtocolHandler? = null
     private var remoteIdManager: RemoteIdManager? = null
     private var waypointUploader: WaypointUploader? = null
+    private var compatibilityParameters: CompatibilityParameterStore? = null
     @Volatile private var latestTelemetrySnapshot: TelemetrySnapshotLite? = null
     @Volatile private var latestMavlinkText = "MAVLink UDP: not started"
 
@@ -192,6 +195,8 @@ class AoABridgeService : Service(), UsbSessionListener {
                 telemetryLatch = missionTelemetryLatch,
                 debugLogger = missionDebugLogger,
             )
+            val sharedCompatibilityParameters = CompatibilityParameterStore(1u)
+            compatibilityParameters = sharedCompatibilityParameters
             missionProtocolHandler = MissionProtocolHandler(
                 uploaderProvider = { waypointUploader },
                 onStatus = { text -> Log.i(TAG, text) },
@@ -200,6 +205,10 @@ class AoABridgeService : Service(), UsbSessionListener {
                 },
                 onArmedOverride = { armed, durationMs ->
                     mavlinkServer?.setArmedOverride(armed, durationMs)
+                },
+                defaultCruiseSpeedMsProvider = {
+                    val wpnavSpeedCmS = sharedCompatibilityParameters.currentValue("WPNAV_SPEED") ?: 0f
+                    if (wpnavSpeedCmS > 0f) wpnavSpeedCmS / 100.0 else 0.0
                 },
             )
             remoteIdManager = RemoteIdManager(
@@ -225,6 +234,7 @@ class AoABridgeService : Service(), UsbSessionListener {
                     remoteIdManager?.onFrame(frame)
                 },
                 logger = mavlinkJsonlLogger,
+                compatibilityParameters = sharedCompatibilityParameters,
             ).also { it.start() }
             telemetryObserver = TelemetryObserver(onSnapshot = { snapshot ->
                 missionTelemetryLatch?.onSnapshot(snapshot)
@@ -335,6 +345,7 @@ class AoABridgeService : Service(), UsbSessionListener {
                     for (frame in companionFrames) {
                         txQueue?.offer(frame, "companion")
                     }
+                    enqueuePendingFlightSettings()
                     // 2. Drain shared queue (companion + local + heartbeat).
                     val items = txQueue?.drain() ?: continue
                     for (item in items) {
@@ -416,6 +427,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         missionProtocolHandler = null
         remoteIdManager = null
         waypointUploader = null
+        compatibilityParameters = null
         usbTxQueue = null
         try { inputStream?.close() } catch (_: Exception) {}
         try { outputStream?.close() } catch (_: Exception) {}
@@ -431,6 +443,26 @@ class AoABridgeService : Service(), UsbSessionListener {
         publishTelemetryText(composeTelemetryText(null))
         if (reason != null) {
             Log.i(TAG, reason)
+        }
+    }
+
+    private fun enqueuePendingFlightSettings() {
+        val returnHeightM = compatibilityParameters?.takePendingReturnHeightM() ?: return
+        val settings = latestTelemetrySnapshot?.flightSettings
+        val frame = WaypointProtocol.buildFlightSettingsFrame(
+            limitHeight = settings?.limitHeightM ?: 120,
+            limitDistance = settings?.limitDistanceM ?: 500,
+            returnHeight = returnHeightM,
+            beginnerMode = settings?.beginnerMode ?: false,
+            rockerMode = settings?.rockerMode ?: 0,
+            lostAction = settings?.lostAction ?: 0,
+            speedMode = settings?.speedMode ?: 1,
+        )
+        missionDebugLogger?.logTx(frame)
+        if (usbTxQueue?.offer(frame, "flight_settings") == true) {
+            Log.i(TAG, "Queued flight settings WRITE: return_height=${returnHeightM}m")
+        } else {
+            Log.w(TAG, "Failed to queue flight settings WRITE: return_height=${returnHeightM}m")
         }
     }
 

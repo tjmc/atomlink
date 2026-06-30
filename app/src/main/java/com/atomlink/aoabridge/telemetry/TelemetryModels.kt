@@ -34,6 +34,9 @@ data class FlightSettingsLite(
     val limitDistanceM: Int,
     val returnHeightM: Int,
     val beginnerMode: Boolean,
+    val rockerMode: Int = 0,
+    val lostAction: Int = 0,
+    val speedMode: Int = 1,
 )
 
 data class WaypointHeadAckLite(

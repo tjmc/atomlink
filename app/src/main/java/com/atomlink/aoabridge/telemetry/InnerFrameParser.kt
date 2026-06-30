@@ -203,6 +203,9 @@ object InnerFrameParser {
             limitDistanceM = data.u16le(5),
             returnHeightM = data.u16le(7),
             beginnerMode = data[9].u8() != 0,
+            rockerMode = data[10].u8(),
+            lostAction = data[11].u8(),
+            speedMode = data[12].u8(),
         )
     }
 

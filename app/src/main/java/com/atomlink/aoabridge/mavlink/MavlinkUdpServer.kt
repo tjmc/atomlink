@@ -14,6 +14,8 @@ import com.divpundir.mavlink.connection.MavConnection
 import com.divpundir.mavlink.connection.udp.UdpServerMavConnection
 import com.divpundir.mavlink.definitions.ardupilotmega.ArdupilotmegaDialect
 import com.divpundir.mavlink.definitions.common.CommandAck
+import com.divpundir.mavlink.definitions.common.CommandLong
+import com.divpundir.mavlink.definitions.common.FileTransferProtocol
 import com.divpundir.mavlink.definitions.common.GpsFixType
 import com.divpundir.mavlink.definitions.common.GpsRawInt
 import com.divpundir.mavlink.definitions.common.MavCmd
@@ -32,13 +34,20 @@ import com.divpundir.mavlink.definitions.common.MissionRequest
 import com.divpundir.mavlink.definitions.common.MissionRequestInt
 import com.divpundir.mavlink.definitions.common.MissionState
 import com.divpundir.mavlink.definitions.common.OpenDroneIdArmStatus
+import com.divpundir.mavlink.definitions.common.ParamRequestList
+import com.divpundir.mavlink.definitions.common.ParamRequestRead
+import com.divpundir.mavlink.definitions.common.ParamSet
+import com.divpundir.mavlink.definitions.common.ParamValue
+import com.divpundir.mavlink.definitions.common.ProtocolVersion
 import com.divpundir.mavlink.definitions.common.SysStatus
 import com.divpundir.mavlink.definitions.minimal.Heartbeat
 import com.divpundir.mavlink.definitions.minimal.MavAutopilot
 import com.divpundir.mavlink.definitions.minimal.MavModeFlag
 import com.divpundir.mavlink.definitions.minimal.MavState
 import com.divpundir.mavlink.definitions.minimal.MavType
+import com.divpundir.mavlink.definitions.standard.AutopilotVersion
 import com.divpundir.mavlink.definitions.standard.GlobalPositionInt
+import com.divpundir.mavlink.definitions.standard.MavProtocolCapability
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.nio.channels.DatagramChannel
@@ -50,6 +59,7 @@ class MavlinkUdpServer(
     private val onStatus: (String) -> Unit = {},
     private val onFrame: ((MavFrame<out MavMessage<*>>, MissionMavlinkResponder) -> Unit)? = null,
     private val logger: MavlinkJsonlLogger? = null,
+    private val compatibilityParameters: CompatibilityParameterStore = CompatibilityParameterStore(SYSTEM_ID),
 ) {
     companion object {
         private const val TAG = "MavlinkUdp"
@@ -59,6 +69,11 @@ class MavlinkUdpServer(
         private val ODID_COMPONENT_ID: UByte = 236u
         private const val HEARTBEAT_MS = 1000L
         private const val CLIENT_TIMEOUT_MS = 10000L
+        private const val MAVFTP_OPCODE_OPEN_FILE_RO = 4
+        private const val MAVFTP_OPCODE_NAK = 129
+        private const val MAVFTP_ERROR_UNKNOWN_COMMAND = 7
+        private const val MAVFTP_ERROR_FILE_NOT_FOUND = 10
+        private const val BRIDGE_SW_VERSION = 0x01030420u
     }
 
     private val lock = Any()
@@ -193,11 +208,14 @@ class MavlinkUdpServer(
                         if (activeConnection === connection) {
                             lastClientRxAtMs = System.currentTimeMillis()
                             logger?.logInbound(frame)
-                            onFrame?.let { callback ->
-                                try {
-                                    callback(frame, buildMissionResponderLocked(connection))
-                                } catch (e: Exception) {
-                                    Log.w(TAG, "Inbound MAVLink handler failed", e)
+                            val consumed = handleBuiltinFrameLocked(connection, frame)
+                            if (!consumed) {
+                                onFrame?.let { callback ->
+                                    try {
+                                        callback(frame, buildMissionResponderLocked(connection))
+                                    } catch (e: Exception) {
+                                        Log.w(TAG, "Inbound MAVLink handler failed", e)
+                                    }
                                 }
                             }
                         }
@@ -532,6 +550,180 @@ class MavlinkUdpServer(
         }
     }
 
+    private fun handleBuiltinFrameLocked(connection: MavConnection, frame: MavFrame<out MavMessage<*>>): Boolean =
+        when (val message = frame.message) {
+            is CommandLong -> handleBuiltinCommandLongLocked(connection, frame, message)
+            is ParamRequestList -> handleParamRequestListLocked(connection, message)
+            is ParamRequestRead -> handleParamRequestReadLocked(connection, message)
+            is ParamSet -> handleParamSetLocked(connection, message)
+            is FileTransferProtocol -> handleFileTransferProtocolLocked(connection, frame, message)
+            else -> false
+        }
+
+    private fun handleBuiltinCommandLongLocked(
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+        message: CommandLong,
+    ): Boolean {
+        if (!isForLocalTarget(message.targetSystem, message.targetComponent)) {
+            return false
+        }
+        return when (message.command.entry) {
+            MavCmd.REQUEST_MESSAGE -> {
+                handleRequestMessageLocked(connection, frame, message.param1.toInt())
+                true
+            }
+            MavCmd.SET_MESSAGE_INTERVAL -> {
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_MESSAGE_INTERVAL, MavResult.ACCEPTED)
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun handleRequestMessageLocked(connection: MavConnection, frame: MavFrame<out MavMessage<*>>, requestedMsg: Int) {
+        when (requestedMsg) {
+            148 -> {
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.ACCEPTED)
+                sendUnsignedV2Locked(connection, AutopilotVersion {
+                    capabilities = listOf(
+                        MavProtocolCapability.MISSION_FLOAT,
+                        MavProtocolCapability.PARAM_FLOAT,
+                        MavProtocolCapability.MISSION_INT,
+                        MavProtocolCapability.COMMAND_INT,
+                        MavProtocolCapability.MAVLINK2,
+                    ).wrap()
+                    flightSwVersion = BRIDGE_SW_VERSION
+                    middlewareSwVersion = BRIDGE_SW_VERSION
+                    osSwVersion = BRIDGE_SW_VERSION
+                    boardVersion = BRIDGE_SW_VERSION
+                    flightCustomVersion = zeroBytes(8)
+                    middlewareCustomVersion = zeroBytes(8)
+                    osCustomVersion = zeroBytes(8)
+                    vendorId = 1u.toUShort()
+                    productId = 1u.toUShort()
+                    uid = 0uL
+                    uid2 = zeroBytes(18)
+                })
+            }
+            300 -> {
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.ACCEPTED)
+                sendUnsignedV2Locked(connection, ProtocolVersion {
+                    version = 200u.toUShort()
+                    minVersion = 100u.toUShort()
+                    maxVersion = 200u.toUShort()
+                    specVersionHash = zeroBytes(8)
+                    libraryVersionHash = zeroBytes(8)
+                })
+            }
+            else -> {
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_MESSAGE, MavResult.UNSUPPORTED)
+            }
+        }
+    }
+
+    private fun handleParamRequestListLocked(connection: MavConnection, message: ParamRequestList): Boolean {
+        if (!isForLocalTarget(message.targetSystem, message.targetComponent)) {
+            return false
+        }
+        compatibilityParameters.all().forEach { sendParamValueLocked(connection, it) }
+        return true
+    }
+
+    private fun handleParamRequestReadLocked(connection: MavConnection, message: ParamRequestRead): Boolean {
+        if (!isForLocalTarget(message.targetSystem, message.targetComponent)) {
+            return false
+        }
+        val param = compatibilityParameters.resolve(message.paramIndex.toInt(), message.paramId) ?: return true
+        sendParamValueLocked(connection, param)
+        return true
+    }
+
+    private fun handleParamSetLocked(connection: MavConnection, message: ParamSet): Boolean {
+        if (!isForLocalTarget(message.targetSystem, message.targetComponent)) {
+            return false
+        }
+        val param = compatibilityParameters.applySet(message.paramId, message.paramValue) ?: return true
+        val echoValue = if (param.name == "RTL_ALT") param.value else null
+        sendParamValueLocked(connection, param, echoValue)
+        return true
+    }
+
+    private fun handleFileTransferProtocolLocked(
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+        message: FileTransferProtocol,
+    ): Boolean {
+        if (!isForLocalTarget(message.targetSystem, message.targetComponent)) {
+            return false
+        }
+        val payload = message.payload.map { it.toByte() }.toByteArray()
+        if (payload.size < 12) {
+            return true
+        }
+        val opcode = payload[3].toInt() and 0xFF
+        val errorCode = if (opcode == MAVFTP_OPCODE_OPEN_FILE_RO) MAVFTP_ERROR_FILE_NOT_FOUND else MAVFTP_ERROR_UNKNOWN_COMMAND
+        val reply = ByteArray(251)
+        reply[0] = payload.getOrElse(0) { 0 }
+        reply[1] = payload.getOrElse(1) { 0 }
+        reply[2] = payload.getOrElse(2) { 0 }
+        reply[3] = MAVFTP_OPCODE_NAK.toByte()
+        reply[4] = 1
+        reply[5] = opcode.toByte()
+        reply[6] = 0
+        reply[7] = 0
+        if (payload.size >= 12) {
+            payload.copyInto(reply, destinationOffset = 8, startIndex = 8, endIndex = 12)
+        }
+        reply[12] = errorCode.toByte()
+        sendUnsignedV2Locked(connection, FileTransferProtocol {
+            targetNetwork = message.targetNetwork
+            targetSystem = frame.systemId
+            targetComponent = frame.componentId
+            this.payload = reply.map { it.toUByte() }
+        })
+        return true
+    }
+
+    private fun sendParamValueLocked(connection: MavConnection, param: CompatibilityParam, valueOverride: Float? = null) {
+        sendUnsignedV2Locked(connection, ParamValue {
+            paramId = param.name
+            paramValue = valueOverride ?: compatibilityParameters.effectiveValue(param, latestSnapshot)
+            paramType = param.type.wrap()
+            paramCount = compatibilityParameters.all().size.toUShort()
+            paramIndex = param.index.toUShort()
+        })
+    }
+
+    private fun sendCommandAckLocked(
+        connection: MavConnection,
+        targetSystem: UByte,
+        targetComponent: UByte,
+        command: MavCmd,
+        result: MavResult,
+    ) {
+        sendUnsignedV2Locked(connection, CommandAck {
+            this.command = command.wrap()
+            this.result = result.wrap()
+            progress = 0.toUByte()
+            resultParam2 = 0
+            this.targetSystem = targetSystem
+            this.targetComponent = targetComponent
+        })
+    }
+
+    private fun isForLocalTarget(targetSystem: UByte, targetComponent: UByte? = null): Boolean {
+        if (targetSystem != 0.toUByte() && targetSystem != SYSTEM_ID) {
+            return false
+        }
+        if (targetComponent != null && targetComponent != 0.toUByte() && targetComponent != COMPONENT_ID) {
+            return false
+        }
+        return true
+    }
+
+    private fun zeroBytes(count: Int): List<UByte> = List(count) { 0u }
+
     private fun buildMissionResponderLocked(connection: MavConnection): MissionMavlinkResponder =
         object : MissionMavlinkResponder {
             override fun requestMissionItem(
@@ -625,14 +817,7 @@ class MavlinkUdpServer(
             override fun sendCommandAck(targetSystem: UByte, targetComponent: UByte, command: MavCmd, result: MavResult) {
                 synchronized(lock) {
                     if (activeConnection !== connection) return
-                    sendUnsignedV2Locked(connection, CommandAck {
-                        this.command = command.wrap()
-                        this.result = result.wrap()
-                        progress = 0.toUByte()
-                        resultParam2 = 0
-                        this.targetSystem = targetSystem
-                        this.targetComponent = targetComponent
-                    })
+                    sendCommandAckLocked(connection, targetSystem, targetComponent, command, result)
                 }
             }
         }

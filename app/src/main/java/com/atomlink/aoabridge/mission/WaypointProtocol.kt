@@ -8,6 +8,7 @@ object WaypointProtocol {
     const val CMD_MEDIA = 0x1200
     const val CMD_FLIGHT_CTRL = 0x0301
 
+    const val SUB_FLIGHT_SETTINGS = 0x01
     const val SUB_WAYPOINT_HEAD = 0x80
     const val SUB_WAYPOINT_DATA = 0x81
     const val SUB_WAYPOINT_CLEAR = 0x84
@@ -160,6 +161,32 @@ object WaypointProtocol {
 
     fun buildMissionClearFrame(): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_WAYPOINT_CLEAR, byteArrayOf())
+
+    fun buildFlightSettingsFrame(
+        droneSn: Int = 0,
+        limitHeight: Int = 120,
+        limitDistance: Int = 500,
+        returnHeight: Int = 120,
+        beginnerMode: Boolean = false,
+        rockerMode: Int = 0,
+        lostAction: Int = 0,
+        speedMode: Int = 1,
+    ): ByteArray {
+        val payload = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+        payload.putShort((droneSn and 0xFFFF).toShort())
+        payload.putShort(clamp(limitHeight, 0, 0xFFFF).toShort())
+        payload.putShort(clamp(limitDistance, 0, 0xFFFF).toShort())
+        payload.putShort(clamp(returnHeight, 0, 0xFFFF).toShort())
+        payload.put(if (beginnerMode) 1.toByte() else 0.toByte())
+        payload.put((rockerMode and 0xFF).toByte())
+        payload.put((lostAction and 0xFF).toByte())
+        payload.put((speedMode and 0xFF).toByte())
+        payload.put(0.toByte())
+        payload.put(0.toByte())
+        payload.put(0.toByte())
+        payload.put(0.toByte())
+        return buildKFrameWithSub(CMD_FLIGHT_CTRL, SUB_FLIGHT_SETTINGS, payload.array())
+    }
 
     fun buildTakeoffFrame(): ByteArray =
         buildKFrame(CMD_FLIGHT_CTRL, byteArrayOf(0x04, 0x8D.toByte(), 0x00, 0x01, 0x01))
