@@ -4,8 +4,13 @@
     <string name="status_idle">Connect your RC via USB-C, then tap Start</string>
     <string name="btn_start">Start Bridge</string>
     <string name="btn_stop">Stop Bridge</string>
+    <string name="btn_share_logs">Share Logs</string>
     <string name="telemetry_header">Local Telemetry</string>
     <string name="telemetry_waiting">Waiting for local telemetry...</string>
     <string name="log_header">Event Log</string>
+    <string name="logs_none_found">No JSONL logs found yet</string>
+    <string name="logs_sharing">Sharing logs: %1$s</string>
+    <string name="logs_share_subject">AoA Bridge logs</string>
+    <string name="logs_share_chooser_title">Share logs</string>
     <string name="accessory_label">Accessory</string>
 </resources>
