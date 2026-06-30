@@ -736,6 +736,26 @@ class MavlinkUdpServer(
                 println("[MAVLink] COMMAND: video stop streaming (id=$streamId)")
                 true
             }
+            MavCmd.DO_GIMBAL_MANAGER_PITCHYAW -> {
+                // param1 = pitch deg (-90..0), param3 = pitch rate deg/s
+                // param2 = yaw deg (0..360), param4 = yaw rate deg/s
+                // param5 = gimbal device id (0=all)
+                // Python oracle maps pitch to ch5 PWM; Android defers actual control
+                // until RC stick TX path is available.
+                val pitch = message.param1
+                val pitchRate = message.param3
+                println("[MAVLink] COMMAND: gimbal pitch=$pitch pitch_rate=$pitchRate (ACK only, control deferred)")
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.DO_GIMBAL_MANAGER_PITCHYAW, MavResult.ACCEPTED, GIMBAL_COMPONENT_ID)
+                true
+            }
+            MavCmd.DO_GIMBAL_MANAGER_CONFIGURE -> {
+                // param1 = primary control sysid, param2 = primary control compid
+                // param3 = secondary control sysid, param4 = secondary control compid
+                // param5 = flags
+                println("[MAVLink] COMMAND: gimbal configure (ACK only)")
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.DO_GIMBAL_MANAGER_CONFIGURE, MavResult.ACCEPTED, GIMBAL_COMPONENT_ID)
+                true
+            }
             else -> false
         }
     }
