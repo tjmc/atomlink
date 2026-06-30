@@ -178,6 +178,12 @@ object InnerFrameParser {
         }
         return GeoTelemetryLite(
             tofHeightM = if (data.size > 32) data.f32le(29).toDouble() else 0.0,
+            compassX = if (data.size > 11) data.f32le(0) else 0f,
+            compassY = if (data.size > 14) data.f32le(4) else 0f,
+            compassZ = if (data.size > 17) data.f32le(8) else 0f,
+            gyroX = if (data.size > 20) data.i16le(19) else 0,
+            gyroY = if (data.size > 22) data.i16le(21) else 0,
+            gyroZ = if (data.size > 24) data.i16le(23) else 0,
         )
     }
 

@@ -20,6 +20,12 @@ data class GpsTelemetryLite(
 
 data class GeoTelemetryLite(
     val tofHeightM: Double,
+    val compassX: Float = 0f,
+    val compassY: Float = 0f,
+    val compassZ: Float = 0f,
+    val gyroX: Int = 0,
+    val gyroY: Int = 0,
+    val gyroZ: Int = 0,
 )
 
 data class BatteryDataLite(

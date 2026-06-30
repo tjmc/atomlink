@@ -24,6 +24,7 @@ import com.divpundir.mavlink.definitions.common.MavBatteryType
 import com.divpundir.mavlink.definitions.common.MavDistanceSensor
 import com.divpundir.mavlink.definitions.common.NavControllerOutput
 import com.divpundir.mavlink.definitions.common.MavSensorOrientation
+import com.divpundir.mavlink.definitions.common.ScaledImu
 import com.divpundir.mavlink.definitions.common.CommandLong
 import com.divpundir.mavlink.definitions.common.FileTransferProtocol
 import com.divpundir.mavlink.definitions.common.ExtendedSysState
@@ -699,6 +700,12 @@ class MavlinkUdpServer(
             guard = { it.battery != null }) { conn, snap ->
             snap.battery?.let { sendUnsignedV2Locked(conn, buildBatteryStatusCells(it, chid = 1)) }
         }
+
+        // SCALED_IMU (~10 Hz) — gyro + compass from geo frame, zero accelerometer
+        telemetryScheduler.register("scaled_imu", 100,
+            guard = { it.geo != null }) { conn, snap ->
+            snap.geo?.let { sendUnsignedV2Locked(conn, buildScaledImu(it)) }
+        }
     }
 
     // -- HOME_POSITION --
@@ -753,6 +760,24 @@ class MavlinkUdpServer(
     }
 
     // -- SYSTEM_TIME --
+    // -- SCALED_IMU --
+    // Mirrors tx.py:emit_scaled_imu (gyro + compass, zero accelerometer).
+    private fun buildScaledImu(geo: GeoTelemetryLite): ScaledImu {
+        return ScaledImu {
+            timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
+            xacc = 0.toShort()
+            yacc = 0.toShort()
+            zacc = 0.toShort()
+            xgyro = geo.gyroX.coerceIn(-32768, 32767).toShort()
+            ygyro = geo.gyroY.coerceIn(-32768, 32767).toShort()
+            zgyro = geo.gyroZ.coerceIn(-32768, 32767).toShort()
+            xmag = geo.compassX.toInt().coerceIn(-32768, 32767).toShort()
+            ymag = geo.compassY.toInt().coerceIn(-32768, 32767).toShort()
+            zmag = geo.compassZ.toInt().coerceIn(-32768, 32767).toShort()
+            temperature = 0.toShort()
+        }
+    }
+
     // -- BATTERY_STATUS (GPS-based, chid=0) --
     // Mirrors tx.py:emit_battery_status.
     private fun buildBatteryStatus(gps: GpsTelemetryLite, chid: Int): BatteryStatus {
