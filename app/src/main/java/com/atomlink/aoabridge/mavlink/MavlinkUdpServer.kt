@@ -683,7 +683,20 @@ class MavlinkUdpServer(
                 true
             }
             MavCmd.SET_MESSAGE_INTERVAL -> {
+                val requestedMsg = message.param1.toInt()
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_MESSAGE_INTERVAL, MavResult.ACCEPTED)
+                // Emit one-shot discovery messages QGC probes for (mirrors Python oracle)
+                when (requestedMsg) {
+                    259 -> sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraInformation())
+                    260 -> sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+                    261 -> sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildStorageInformation())
+                    262 -> sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                    269 -> sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildVideoStreamInformation())
+                    270 -> sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildVideoStreamStatus())
+                    280 -> sendUnsignedV2Locked(connection, SYSTEM_ID, GIMBAL_COMPONENT_ID, buildGimbalManagerInformation())
+                    281 -> sendUnsignedV2Locked(connection, SYSTEM_ID, GIMBAL_COMPONENT_ID, buildGimbalManagerStatus())
+                    283 -> sendUnsignedV2Locked(connection, SYSTEM_ID, GIMBAL_COMPONENT_ID, buildGimbalDeviceInformation())
+                }
                 true
             }
             MavCmd.SET_CAMERA_ZOOM -> {
