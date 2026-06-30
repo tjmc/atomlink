@@ -122,6 +122,9 @@ class MavlinkUdpServer(
     @Volatile private var armedOverride: Boolean? = null
     @Volatile private var armedOverrideExpiryMs = 0L
     @Volatile private var activeMissionInProgress = false
+    // Camera state (mutable, guarded by lock)
+    private var cameraZoomLevel = 0f
+    private var cameraMode: CameraMode = CameraMode.VIDEO
     private var receiverThread: Thread? = null
     private var heartbeatThread: Thread? = null
     private var openingConnection: MavConnection? = null
@@ -678,6 +681,32 @@ class MavlinkUdpServer(
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_MESSAGE_INTERVAL, MavResult.ACCEPTED)
                 true
             }
+            MavCmd.SET_CAMERA_ZOOM -> {
+                val zoomType = message.param1.toInt()
+                val zoomValue = message.param2
+                // param1: 0=focus, 1=relative, 2=position, 3=optical, 4=digital
+                // Python oracle accepts zoom and stores _camera_zoom_level
+                cameraZoomLevel = zoomValue
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_ZOOM, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+                println("[MAVLink] COMMAND: set camera zoom type=$zoomType value=$zoomValue")
+                true
+            }
+            MavCmd.SET_CAMERA_MODE -> {
+                val mode = message.param1.toInt()
+                val modeEntry = CameraMode.entries.firstOrNull { it.value == mode.toUInt() }
+                if (modeEntry == null) {
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.UNSUPPORTED, CAMERA_COMPONENT_ID)
+                    println("[MAVLink] COMMAND: set camera mode unsupported ($mode)")
+                    true
+                } else {
+                    cameraMode = modeEntry
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+                    println("[MAVLink] COMMAND: set camera mode to $mode")
+                    true
+                }
+            }
             else -> false
         }
     }
@@ -872,8 +901,8 @@ class MavlinkUdpServer(
     private fun buildCameraSettings(): CameraSettings {
         return CameraSettings {
             timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
-            modeId = CameraMode.VIDEO.wrap()
-            zoomlevel = 0f
+            modeId = cameraMode.wrap()
+            zoomlevel = cameraZoomLevel
             focuslevel = 0f
         }
     }
@@ -1265,8 +1294,9 @@ class MavlinkUdpServer(
         targetComponent: UByte,
         command: MavCmd,
         result: MavResult,
+        sourceComponentId: UByte = COMPONENT_ID,
     ) {
-        sendUnsignedV2Locked(connection, CommandAck {
+        sendUnsignedV2Locked(connection, SYSTEM_ID, sourceComponentId, CommandAck {
             this.command = command.wrap()
             this.result = result.wrap()
             progress = 0.toUByte()
