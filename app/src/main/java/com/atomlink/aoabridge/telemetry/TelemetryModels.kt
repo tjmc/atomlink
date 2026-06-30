@@ -42,6 +42,11 @@ data class BatteryDataLite(
     val remainPct: Int,
 )
 
+data class FlightRevLogLite(
+    val escRpm: List<Int> = emptyList(),
+    val escCurrentA: List<Float> = emptyList(),
+)
+
 data class RCStickValuesLite(
     val leftUd: Int = 0,
     val leftLr: Int = 0,
@@ -140,6 +145,7 @@ data class TelemetrySnapshotLite(
     val waypointProgress: WaypointProgressLite?,
     val remoteIdConfig: RemoteIdConfigLite? = null,
     val rcSticks: RCStickValuesLite? = null,
+    val flightRevLog: FlightRevLogLite? = null,
     val lastUpdatedAtMs: Long,
 ) {
     fun toDisplayText(): String {

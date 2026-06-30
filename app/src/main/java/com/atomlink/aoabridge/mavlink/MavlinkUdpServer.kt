@@ -7,6 +7,7 @@ import com.atomlink.aoabridge.telemetry.BatteryDataLite
 import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.GeoTelemetryLite
 import com.atomlink.aoabridge.telemetry.GpsTelemetryLite
+import com.atomlink.aoabridge.telemetry.FlightRevLogLite
 import com.atomlink.aoabridge.telemetry.RCStickValuesLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.divpundir.mavlink.api.MavFrame
@@ -25,6 +26,7 @@ import com.divpundir.mavlink.definitions.common.MavBatteryType
 import com.divpundir.mavlink.definitions.common.MavDistanceSensor
 import com.divpundir.mavlink.definitions.common.NavControllerOutput
 import com.divpundir.mavlink.definitions.common.MavSensorOrientation
+import com.divpundir.mavlink.definitions.ardupilotmega.EscTelemetry1To4
 import com.divpundir.mavlink.definitions.common.RcChannels
 import com.divpundir.mavlink.definitions.common.ScaledImu
 import com.divpundir.mavlink.definitions.common.CommandLong
@@ -714,6 +716,12 @@ class MavlinkUdpServer(
             guard = { it.rcSticks != null }) { conn, snap ->
             snap.rcSticks?.let { sendUnsignedV2Locked(conn, buildRcChannels(it)) }
         }
+
+        // ESC_TELEMETRY_1_TO_4 (~5 Hz) — per-motor RPM + current from FlightRevLog
+        telemetryScheduler.register("esc_telemetry_1_to_4", 200,
+            guard = { it.flightRevLog != null }) { conn, snap ->
+            snap.flightRevLog?.let { sendUnsignedV2Locked(conn, buildEscTelemetry(it)) }
+        }
     }
 
     // -- HOME_POSITION --
@@ -768,6 +776,22 @@ class MavlinkUdpServer(
     }
 
     // -- SYSTEM_TIME --
+    // -- ESC_TELEMETRY_1_TO_4 --
+    // Mirrors tx.py:emit_esc_telemetry (per-motor RPM + current, zero temp/voltage).
+    private fun buildEscTelemetry(log: FlightRevLogLite): EscTelemetry1To4 {
+        val rpm = log.escRpm.map { _clampU16(it).toUShort() }
+        val current = log.escCurrentA.map { _clampU16((it * 100.0).roundToInt()).toUShort() }
+        val zeros = List(4) { 0.toUShort() }
+        return EscTelemetry1To4 {
+            temperature = List(4) { 0.toUByte() }
+            voltage = zeros
+            this.current = current
+            totalcurrent = zeros
+            this.rpm = rpm
+            count = zeros
+        }
+    }
+
     // -- RC_CHANNELS --
     // Mirrors tx.py:emit_rc_channels_from_telemetry.
     // Potensic stick mapping: right_lr→chan1(roll), right_ud→chan2(pitch),

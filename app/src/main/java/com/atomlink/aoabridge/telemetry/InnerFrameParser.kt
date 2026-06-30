@@ -16,6 +16,7 @@ object InnerFrameParser {
         val waypointProgress: WaypointProgressLite? = null,
         val remoteIdConfig: RemoteIdConfigLite? = null,
         val rcSticks: RCStickValuesLite? = null,
+        val flightRevLog: FlightRevLogLite? = null,
     )
 
     fun parse(outerType: Int, data: ByteArray, onUpdate: (PartialTelemetryUpdate) -> Unit) {
@@ -89,6 +90,9 @@ object InnerFrameParser {
             }
             msgId == 0x1102 || msgId == 0x0211 -> parseRCStickValues(payload)?.let {
                 PartialTelemetryUpdate(rcSticks = it)
+            }
+            msgId == 0x0206 || msgId == 0x0207 -> parseFlightRevLog(payload)?.let {
+                PartialTelemetryUpdate(flightRevLog = it)
             }
             else -> null
         }
@@ -226,6 +230,29 @@ object InnerFrameParser {
             leftWheel = data.i16le(8),
             rightWheel = data.i16le(10),
         )
+    }
+
+    private fun parseFlightRevLog(data: ByteArray): FlightRevLogLite? {
+        // ESC RPM @0x1D5 (4×u16le), ESC current @0x1EB (4×u16le).
+        // Need at least 0x1EB + 8 = 503 bytes for both fields.
+        val escRpmOffset = 0x1D5
+        val escCurrentOffset = 0x1EB
+        if (data.size < escCurrentOffset + 8) {
+            return null
+        }
+        val escRpm = listOf(
+            data.u16le(escRpmOffset),
+            data.u16le(escRpmOffset + 2),
+            data.u16le(escRpmOffset + 4),
+            data.u16le(escRpmOffset + 6),
+        )
+        val escCurrentA = listOf(
+            data.u16le(escCurrentOffset) / 1000.0f,
+            data.u16le(escCurrentOffset + 2) / 1000.0f,
+            data.u16le(escCurrentOffset + 4) / 1000.0f,
+            data.u16le(escCurrentOffset + 6) / 1000.0f,
+        )
+        return FlightRevLogLite(escRpm = escRpm, escCurrentA = escCurrentA)
     }
 
     private fun parseFlightState(data: ByteArray): FlightStateLite? {

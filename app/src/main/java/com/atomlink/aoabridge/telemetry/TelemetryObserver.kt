@@ -17,6 +17,7 @@ class TelemetryObserver(
     private var waypointProgress: WaypointProgressLite? = null
     private var remoteIdConfig: RemoteIdConfigLite? = null
     private var rcSticks: RCStickValuesLite? = null
+    private var flightRevLog: FlightRevLogLite? = null
     private var lastBroadcastAtMs: Long = 0L
 
     fun reset() {
@@ -30,6 +31,7 @@ class TelemetryObserver(
         waypointProgress = null
         remoteIdConfig = null
         rcSticks = null
+        flightRevLog = null
         lastBroadcastAtMs = 0L
     }
 
@@ -80,6 +82,10 @@ class TelemetryObserver(
                 rcSticks = it
                 changed = true
             }
+            update.flightRevLog?.let {
+                flightRevLog = it
+                changed = true
+            }
         }
 
         if (!changed) {
@@ -102,6 +108,7 @@ class TelemetryObserver(
                     waypointProgress = waypointProgress,
                     remoteIdConfig = remoteIdConfig,
                     rcSticks = rcSticks,
+                    flightRevLog = flightRevLog,
                     lastUpdatedAtMs = now,
                 )
             )
