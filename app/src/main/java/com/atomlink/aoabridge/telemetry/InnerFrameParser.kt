@@ -222,13 +222,32 @@ object InnerFrameParser {
         if (data.size < 12) {
             return null
         }
+        val axes = intArrayOf(
+            data.i16le(0),   // left_ud
+            data.i16le(2),   // left_lr
+            data.i16le(4),   // right_ud
+            data.i16le(6),   // right_lr
+            data.i16le(8),   // left_wheel
+            data.i16le(10),  // right_wheel
+        )
+        // Mirror stream.py:95 storage gate. Only surface stick frames that carry
+        // real RC input: at least one non-zero axis (has_signal) AND not all axes
+        // pinned to the firmware-synthetic values 0/1000/-1000 (is_synthetic).
+        // Without this, RC_CHANNELS would over-emit and — once rc_override is wired
+        // into deriveVehicleState — Mode 1 (custom firmware) would be misreported as
+        // Mode 2 (stock RC). See android/AGENTS.md "RC Stick Modes".
+        val hasSignal = axes.any { it != 0 }
+        val isSynthetic = axes.all { it == 0 || it == 1000 || it == -1000 }
+        if (!hasSignal || isSynthetic) {
+            return null
+        }
         return RCStickValuesLite(
-            leftUd = data.i16le(0),
-            leftLr = data.i16le(2),
-            rightUd = data.i16le(4),
-            rightLr = data.i16le(6),
-            leftWheel = data.i16le(8),
-            rightWheel = data.i16le(10),
+            leftUd = axes[0],
+            leftLr = axes[1],
+            rightUd = axes[2],
+            rightLr = axes[3],
+            leftWheel = axes[4],
+            rightWheel = axes[5],
         )
     }
 

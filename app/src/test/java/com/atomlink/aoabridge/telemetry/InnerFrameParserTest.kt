@@ -201,6 +201,61 @@ class InnerFrameParserTest {
         assertTrue(text.contains("RID IDs: operator=OP456 self=SN789"))
     }
 
+    @Test
+    fun parseRcSticksRealInputMapsAxes() {
+        val payload = rcStickPayload(
+            leftUd = 200, leftLr = -300, rightUd = 1500,
+            rightLr = -1500, leftWheel = 50, rightWheel = 0,
+        )
+        val update = parseSingle(buildFeFrame(0x1102, payload), outerType = 0x14)
+        val sticks = update.rcSticks
+        assertNotNull(sticks)
+        assertEquals(200, sticks!!.leftUd)
+        assertEquals(-300, sticks.leftLr)
+        assertEquals(1500, sticks.rightUd)
+        assertEquals(-1500, sticks.rightLr)
+        assertEquals(50, sticks.leftWheel)
+        assertEquals(0, sticks.rightWheel)
+    }
+
+    @Test
+    fun parseRcSticksSuppressesNoSignalFrame() {
+        // All-zero axes carry no real RC signal -> mirror stream.py has_signal() gate.
+        val payload = rcStickPayload(0, 0, 0, 0, 0, 0)
+        val updates = parseUpdates(buildFeFrame(0x1102, payload), outerType = 0x14)
+        assertTrue("no-signal stick frame must not surface rcSticks",
+            updates.all { it.rcSticks == null })
+    }
+
+    @Test
+    fun parseRcSticksSuppressesSyntheticFrame() {
+        // Firmware-synthetic frames pin every axis to 0/1000/-1000 (Mode 1, sticks
+        // suppressed). These must not surface as real RC input. See stream.py:95.
+        val payload = rcStickPayload(1000, 1000, 1000, -1000, 0, 1000)
+        val updates = parseUpdates(buildFeFrame(0x1102, payload), outerType = 0x14)
+        assertTrue("synthetic stick frame must not surface rcSticks",
+            updates.all { it.rcSticks == null })
+    }
+
+    private fun rcStickPayload(
+        leftUd: Int, leftLr: Int, rightUd: Int,
+        rightLr: Int, leftWheel: Int, rightWheel: Int,
+    ): ByteArray =
+        ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(0, leftUd.toShort())
+            .putShort(2, leftLr.toShort())
+            .putShort(4, rightUd.toShort())
+            .putShort(6, rightLr.toShort())
+            .putShort(8, leftWheel.toShort())
+            .putShort(10, rightWheel.toShort())
+            .array()
+
+    private fun parseUpdates(frame: ByteArray, outerType: Int): List<InnerFrameParser.PartialTelemetryUpdate> {
+        val updates = mutableListOf<InnerFrameParser.PartialTelemetryUpdate>()
+        InnerFrameParser.parse(outerType, frame) { updates += it }
+        return updates
+    }
+
     private fun parseSingle(frame: ByteArray, outerType: Int): InnerFrameParser.PartialTelemetryUpdate {
         val updates = mutableListOf<InnerFrameParser.PartialTelemetryUpdate>()
         InnerFrameParser.parse(outerType, frame) { updates += it }
