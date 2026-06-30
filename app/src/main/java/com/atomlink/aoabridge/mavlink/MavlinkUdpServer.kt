@@ -90,6 +90,7 @@ class MavlinkUdpServer(
     private var openingConnection: MavConnection? = null
     private var activeConnection: MavConnection? = null
     private val missionProgressTracker = MissionProgressTracker()
+    private val stateTransitionTracker = StateTransitionTracker()
 
     fun start() {
         synchronized(lock) {
@@ -137,6 +138,7 @@ class MavlinkUdpServer(
         armedOverride = null
         armedOverrideExpiryMs = 0L
         missionProgressTracker.reset()
+        stateTransitionTracker.reset()
         activeMissionInProgress = false
         closeActiveConnectionLocked()
         openingConnection?.let {
@@ -275,6 +277,11 @@ class MavlinkUdpServer(
                         try {
                             sendHeartbeatLocked(connection, latestSnapshot)
                             tickEvent?.let { sendMissionProgressEventLocked(connection, it) }
+                            // Check for state transitions and emit STATUSTEXT
+                            val transitions = stateTransitionTracker.checkTransitions(latestSnapshot?.flightState)
+                            for ((severity, text) in transitions) {
+                                sendUnsignedV2Locked(connection, stateTransitionTracker.buildStatustext(severity, text))
+                            }
                         } catch (e: Exception) {
                             Log.w(TAG, "UDP MAVLink heartbeat failed", e)
                             closeActiveConnectionLocked()
@@ -340,35 +347,42 @@ class MavlinkUdpServer(
 
     private fun sendHeartbeatLocked(connection: MavConnection, snapshot: TelemetrySnapshotLite?) {
         val flightState = snapshot?.flightState
+        val armed = effectiveArmedLocked(flightState)
+        val vstate = deriveVehicleState(flightState, activeMissionInProgress)
+
+        val telemetryPresent = (flightState != null)
+
+        // Resolve the active custom-mode override once (applies expiry as a side effect)
+        // so both the CUSTOM_MODE_ENABLED flag and the customMode value stay consistent.
+        val activeCustomModeOverride = activeCustomModeOverrideLocked()
+
         val baseModeFlags = mutableListOf(
             MavModeFlag.GUIDED_ENABLED,
             MavModeFlag.MANUAL_INPUT_ENABLED,
-            MavModeFlag.CUSTOM_MODE_ENABLED,
         )
-        val armed = effectiveArmedLocked(flightState)
+        // Only advertise a valid flight mode when telemetry is present or an override is active.
+        if (telemetryPresent || activeCustomModeOverride != null) {
+            baseModeFlags += MavModeFlag.CUSTOM_MODE_ENABLED
+        }
         if (armed) {
             baseModeFlags += MavModeFlag.SAFETY_ARMED
             baseModeFlags += MavModeFlag.STABILIZE_ENABLED
         }
 
-        val systemStatus = when {
-            flightState == null && armed -> MavState.ACTIVE
-            flightState == null -> MavState.STANDBY
-            flightState.flying -> MavState.ACTIVE
-            armed -> MavState.ACTIVE
-            else -> MavState.STANDBY
-        }
+        val customMode = activeCustomModeOverride ?: vstate.customModeInt
+        val systemStatusMav = vstate.mavStateInt
 
         val heartbeat = Heartbeat {
             type = MavType.QUADROTOR.wrap()
             autopilot = MavAutopilot.ARDUPILOTMEGA.wrap()
             baseMode = baseModeFlags.wrap()
-            customMode = effectiveCustomModeLocked(flightState)
-            this.systemStatus = systemStatus.wrap()
+            this.customMode = customMode
+            this.systemStatus = MavState.entries.firstOrNull { it.value == systemStatusMav.toUInt() }
+                ?.wrap() ?: MavState.STANDBY.wrap()
             mavlinkVersion = 3u
         }
         sendUnsignedV2Locked(connection, heartbeat)
-        sendOpenDroneIdStatusLocked(connection, flightState != null)
+        sendOpenDroneIdStatusLocked(connection, telemetryPresent)
     }
 
     private fun effectiveArmedLocked(flightState: FlightStateLite?): Boolean {
@@ -384,17 +398,19 @@ class MavlinkUdpServer(
         return flightState?.unlocked == true
     }
 
-    private fun effectiveCustomModeLocked(flightState: FlightStateLite?): UInt {
+    /**
+     * Return the currently-active custom-mode override, or null if none is set or it
+     * has expired. Clears the stored override when it has expired (side effect).
+     */
+    private fun activeCustomModeOverrideLocked(): UInt? {
+        val override = customModeOverride ?: return null
         val now = System.currentTimeMillis()
-        val override = customModeOverride
-        if (override != null) {
-            if (customModeOverrideExpiryMs == 0L || now <= customModeOverrideExpiryMs) {
-                return override
-            }
-            customModeOverride = null
-            customModeOverrideExpiryMs = 0L
+        if (customModeOverrideExpiryMs == 0L || now <= customModeOverrideExpiryMs) {
+            return override
         }
-        return if (activeMissionInProgress || flightState?.waypointMode == true) 3u else 0u
+        customModeOverride = null
+        customModeOverrideExpiryMs = 0L
+        return null
     }
 
     private fun sendOpenDroneIdStatusLocked(connection: MavConnection, hasTelemetry: Boolean) {
@@ -592,6 +608,7 @@ class MavlinkUdpServer(
                         MavProtocolCapability.MISSION_INT,
                         MavProtocolCapability.COMMAND_INT,
                         MavProtocolCapability.MAVLINK2,
+                        MavProtocolCapability.COMPONENT_IMPLEMENTS_GIMBAL_MANAGER,
                     ).wrap()
                     flightSwVersion = BRIDGE_SW_VERSION
                     middlewareSwVersion = BRIDGE_SW_VERSION

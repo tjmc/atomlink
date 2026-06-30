@@ -31,6 +31,17 @@ data class FlightStateLite(
     val waypointMode: Boolean = false,
     val takingOff: Boolean = false,
     val cannotTakeoff: Boolean = false,
+    // Autonomous-state bits (byte[0] bit3-7)
+    val followMode: Boolean = false,
+    val orbitMode: Boolean = false,
+    val returningHome: Boolean = false,
+    val landing: Boolean = false,
+    // Emergency / error bits
+    val emergencyStop: Boolean = false,
+    val mpuError: Boolean = false,
+    val baroError: Boolean = false,
+    val gpsWeak: Boolean = false,
+    val imuPreparing: Boolean = false,
 )
 
 data class FlightSettingsLite(

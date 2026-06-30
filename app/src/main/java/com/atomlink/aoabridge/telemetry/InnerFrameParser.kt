@@ -196,13 +196,22 @@ object InnerFrameParser {
             unlocked = data.bit(0, 0),
             flying = data.bit(0, 1),
             gpsDataReceived = data.bit(0, 2),
+            followMode = data.bit(0, 3),
+            orbitMode = data.bit(0, 4),
+            returningHome = data.bit(0, 6),
+            landing = data.bit(0, 7),
             rcConnected = data.bit(1, 3),
+            takingOff = data.bit(1, 4),
+            emergencyStop = data.bit(1, 7),
             indoor = !data.bit(7, 6),
             attitudeMode = attitudeMode,
             speedMode = speedMode,
             waypointMode = data.bit(25, 6),
-            takingOff = data.bit(1, 4),
             cannotTakeoff = data.bit(11, 7),
+            mpuError = data.bit(3, 0),
+            baroError = data.bit(3, 1),
+            gpsWeak = data.bit(3, 4),
+            imuPreparing = data.bit(12, 0),
         )
     }
 
