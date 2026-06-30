@@ -37,7 +37,8 @@ class TcpBridgeServer(
         val outputStream: OutputStream,
         val inputStream: InputStream,
         val outQueue: LinkedBlockingQueue<ByteArray> = LinkedBlockingQueue(CLIENT_OUT_QUEUE_CAP),
-        val writerRunning: AtomicBoolean = AtomicBoolean(true)
+        val writerRunning: AtomicBoolean = AtomicBoolean(true),
+        var writerThread: Thread? = null
     )
 
     fun start() {
@@ -49,9 +50,10 @@ class TcpBridgeServer(
         running = false
         serverSocket?.close()
         synchronized(clients) {
-            clients.forEach {
-                it.writerRunning.set(false)
-                it.socket.close()
+            clients.forEach { handle ->
+                handle.writerRunning.set(false)
+                handle.writerThread?.interrupt()
+                try { handle.socket.close() } catch (_: Exception) {}
             }
             clients.clear()
         }
@@ -91,7 +93,7 @@ class TcpBridgeServer(
         }
         onClientCountChanged?.invoke(clients.size)
         Thread { readFromClient(handle) }.start()
-        Thread { writeLoop(handle) }.start()
+        handle.writerThread = Thread { writeLoop(handle) }.also { it.start() }
     }
 
     /**
@@ -113,6 +115,7 @@ class TcpBridgeServer(
                 } catch (e: Exception) {
                     Log.w(TAG, "Client write error: ${e.message}")
                     handle.writerRunning.set(false)
+                    // removeClient may interrupt this writer thread; break exits cleanly.
                     removeClient(handle)
                     break
                 }
@@ -195,10 +198,11 @@ class TcpBridgeServer(
 
     private fun removeClient(handle: ClientHandle) {
         handle.writerRunning.set(false)
+        handle.writerThread?.interrupt()
+        try { handle.socket.close() } catch (_: Exception) {}
         synchronized(clients) {
             clients.remove(handle)
         }
-        try { handle.socket.close() } catch (_: Exception) {}
         onClientCountChanged?.invoke(clients.size)
         Log.i(TAG, "Client removed")
     }
