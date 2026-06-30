@@ -12,6 +12,8 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.atomlink.aoabridge.UsbAccessorySession.UsbSessionListener
+import com.atomlink.aoabridge.telemetry.TelemetryObserver
+import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.video.PhoneVideoController
 import com.atomlink.aoabridge.video.UsbTxQueue
 import java.io.ByteArrayOutputStream
@@ -32,11 +34,14 @@ class AoABridgeService : Service(), UsbSessionListener {
         const val EXTRA_CLIENT_COUNT = "client_count"
         const val EXTRA_ACCESSORY_NAME = "accessory_name"
         const val EXTRA_RTSP_URI = "rtsp_uri"
+        const val ACTION_TELEMETRY_UPDATE = "com.atomlink.aoabridge.TELEMETRY_UPDATE"
+        const val EXTRA_TELEMETRY_TEXT = "telemetry_text"
         @Volatile var latestStatus = "Connect your RC via USB-C, then tap Start"
         @Volatile var latestRtspUri: String? = null
         @Volatile var latestState = "idle"
         @Volatile var latestClientCount = 0
         @Volatile var latestAccessoryName: String? = null
+        @Volatile var latestTelemetryText = "Waiting for local telemetry..."
         @Volatile var isRunning = false
         private const val TAG = "AoABridgeService"
         val INIT_FRAME = byteArrayOf(
@@ -65,6 +70,7 @@ class AoABridgeService : Service(), UsbSessionListener {
     private var lastTxTime = 0L
     private var usbTxQueue: UsbTxQueue? = null
     private var videoController: PhoneVideoController? = null
+    private var telemetryObserver: TelemetryObserver? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -145,6 +151,9 @@ class AoABridgeService : Service(), UsbSessionListener {
             this.inputStream = inputStream
             this.outputStream = outputStream
             usbTxQueue = UsbTxQueue()
+            telemetryObserver = TelemetryObserver(onSnapshot = { snapshot ->
+                publishTelemetry(snapshot)
+            })
             videoController = PhoneVideoController(
                 context = this,
                 txQueue = usbTxQueue!!,
@@ -224,6 +233,7 @@ class AoABridgeService : Service(), UsbSessionListener {
                             // Video payload — phone owns it, do NOT forward to companion.
                             videoCtrl?.onAoAVideoPayload(frame.payload)
                         } else {
+                            telemetryObserver?.onAoAFrame(frame.type, frame.payload)
                             // Control/telemetry — forward to companion as before.
                             server.broadcastAoAFrame(frame.rawFrame)
                         }
@@ -314,6 +324,8 @@ class AoABridgeService : Service(), UsbSessionListener {
         // Stop video pipeline before closing streams.
         videoController?.stop()
         videoController = null
+        telemetryObserver?.reset()
+        telemetryObserver = null
         usbTxQueue = null
         try { inputStream?.close() } catch (_: Exception) {}
         try { outputStream?.close() } catch (_: Exception) {}
@@ -324,6 +336,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         heartbeatThread = null
         tcpServer?.stop()
         tcpServer = null
+        publishTelemetryText("Waiting for local telemetry...")
         if (reason != null) {
             Log.i(TAG, reason)
         }
@@ -367,6 +380,19 @@ class AoABridgeService : Service(), UsbSessionListener {
         notification = buildNotification(text, rtspUri)
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIFICATION_ID, notification!!)
+    }
+
+    private fun publishTelemetry(snapshot: TelemetrySnapshotLite) {
+        publishTelemetryText(snapshot.toDisplayText())
+    }
+
+    private fun publishTelemetryText(text: String) {
+        latestTelemetryText = text
+        val intent = Intent(ACTION_TELEMETRY_UPDATE).apply {
+            putExtra(EXTRA_TELEMETRY_TEXT, text)
+            setPackage(packageName)
+        }
+        sendBroadcast(intent)
     }
 
     private fun buildNotification(text: String, rtspUri: String? = null): Notification {

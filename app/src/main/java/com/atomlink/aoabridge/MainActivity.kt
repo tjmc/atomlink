@@ -23,6 +23,7 @@ class MainActivity : Activity() {
     private val statusDot: View by lazy { findViewById<View>(R.id.statusDot) }
     private val statusText: TextView by lazy { findViewById<TextView>(R.id.statusText) }
     private val accessoryInfo: TextView by lazy { findViewById<TextView>(R.id.accessoryInfo) }
+    private val telemetryInfo: TextView by lazy { findViewById<TextView>(R.id.telemetryInfo) }
     private val eventLog: TextView by lazy { findViewById<TextView>(R.id.eventLog) }
     private val startStopButton: MaterialButton by lazy { findViewById<MaterialButton>(R.id.startStopButton) }
 
@@ -33,6 +34,13 @@ class MainActivity : Activity() {
             val accessory = intent.getStringExtra(AoABridgeService.EXTRA_ACCESSORY_NAME)
             updateUI(state, text, accessory)
             appendLog(text)
+        }
+    }
+
+    private val telemetryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val text = intent?.getStringExtra(AoABridgeService.EXTRA_TELEMETRY_TEXT) ?: return
+            updateTelemetry(text)
         }
     }
 
@@ -53,11 +61,14 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        val filter = IntentFilter(AoABridgeService.ACTION_STATUS_UPDATE)
+        val statusFilter = IntentFilter(AoABridgeService.ACTION_STATUS_UPDATE)
+        val telemetryFilter = IntentFilter(AoABridgeService.ACTION_TELEMETRY_UPDATE)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(statusReceiver, filter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(statusReceiver, statusFilter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(telemetryReceiver, telemetryFilter, RECEIVER_NOT_EXPORTED)
         } else {
-            registerReceiver(statusReceiver, filter)
+            registerReceiver(statusReceiver, statusFilter)
+            registerReceiver(telemetryReceiver, telemetryFilter)
         }
         refreshUI()
     }
@@ -65,6 +76,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
+        try { unregisterReceiver(telemetryReceiver) } catch (_: Exception) {}
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -78,6 +90,7 @@ class MainActivity : Activity() {
         val text = AoABridgeService.latestStatus
         val accessory = AoABridgeService.latestAccessoryName
         updateUI(state, text, accessory)
+        updateTelemetry(AoABridgeService.latestTelemetryText)
         if (eventLog.text.isBlank()) {
             appendLog(text)
         }
@@ -102,6 +115,10 @@ class MainActivity : Activity() {
 
         val running = isServiceRunning()
         startStopButton.text = if (running) getString(R.string.btn_stop) else getString(R.string.btn_start)
+    }
+
+    private fun updateTelemetry(text: String) {
+        telemetryInfo.text = text
     }
 
     private fun appendLog(text: String) {

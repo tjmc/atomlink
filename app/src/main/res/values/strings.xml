@@ -4,6 +4,8 @@
     <string name="status_idle">Connect your RC via USB-C, then tap Start</string>
     <string name="btn_start">Start Bridge</string>
     <string name="btn_stop">Stop Bridge</string>
+    <string name="telemetry_header">Local Telemetry</string>
+    <string name="telemetry_waiting">Waiting for local telemetry...</string>
     <string name="log_header">Event Log</string>
     <string name="accessory_label">Accessory</string>
 </resources>
