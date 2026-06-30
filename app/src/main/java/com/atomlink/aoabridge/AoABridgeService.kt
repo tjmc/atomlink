@@ -19,7 +19,6 @@ import com.atomlink.aoabridge.mission.MissionDebugJsonlLogger
 import com.atomlink.aoabridge.mission.MissionFrameSender
 import com.atomlink.aoabridge.mission.MissionProtocolHandler
 import com.atomlink.aoabridge.mission.MissionTelemetryLatch
-import com.atomlink.aoabridge.mission.WaypointProtocol
 import com.atomlink.aoabridge.mission.WaypointUploader
 import com.atomlink.aoabridge.remoteid.RemoteIdManager
 import com.atomlink.aoabridge.telemetry.TelemetryObserver
@@ -447,22 +446,17 @@ class AoABridgeService : Service(), UsbSessionListener {
     }
 
     private fun enqueuePendingFlightSettings() {
-        val returnHeightM = compatibilityParameters?.takePendingReturnHeightM() ?: return
-        val settings = latestTelemetrySnapshot?.flightSettings
-        val frame = WaypointProtocol.buildFlightSettingsFrame(
-            limitHeight = settings?.limitHeightM ?: 120,
-            limitDistance = settings?.limitDistanceM ?: 500,
-            returnHeight = returnHeightM,
-            beginnerMode = settings?.beginnerMode ?: false,
-            rockerMode = settings?.rockerMode ?: 0,
-            lostAction = settings?.lostAction ?: 0,
-            speedMode = settings?.speedMode ?: 1,
-        )
-        missionDebugLogger?.logTx(frame)
-        if (usbTxQueue?.offer(frame, "flight_settings") == true) {
-            Log.i(TAG, "Queued flight settings WRITE: return_height=${returnHeightM}m")
+        val store = compatibilityParameters ?: return
+        val result = tryEnqueuePendingFlightSettings(
+            compatibilityParameters = store,
+            snapshot = latestTelemetrySnapshot,
+            offer = { frame, source -> usbTxQueue?.offer(frame, source) == true },
+            logTx = { frame -> missionDebugLogger?.logTx(frame) },
+        ) ?: return
+        if (result.queued) {
+            Log.i(TAG, "Queued flight settings WRITE: return_height=${result.returnHeightM}m")
         } else {
-            Log.w(TAG, "Failed to queue flight settings WRITE: return_height=${returnHeightM}m")
+            Log.w(TAG, "Failed to queue flight settings WRITE: return_height=${result.returnHeightM}m")
         }
     }
 

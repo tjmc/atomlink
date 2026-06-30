@@ -113,6 +113,18 @@ class CompatibilityParameterStoreTest {
     }
 
     @Test
+    fun pendingReturnHeightCanBePeekedWithoutClearing() {
+        val store = CompatibilityParameterStore(1u)
+
+        store.applySet("RTL_ALT", 8000f)
+
+        assertEquals(80, store.peekPendingReturnHeightM())
+        assertEquals(80, store.peekPendingReturnHeightM())
+        assertTrue(store.clearPendingReturnHeightM(80))
+        assertNull(store.peekPendingReturnHeightM())
+    }
+
+    @Test
     fun ignoresUnknownParams() {
         val store = CompatibilityParameterStore(1u)
 

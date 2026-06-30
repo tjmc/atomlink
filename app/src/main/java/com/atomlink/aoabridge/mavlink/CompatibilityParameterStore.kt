@@ -160,6 +160,19 @@ class CompatibilityParameterStore(
     }
 
     @Synchronized
+    fun peekPendingReturnHeightM(): Int? = pendingReturnHeightM
+
+    @Synchronized
+    fun clearPendingReturnHeightM(expectedMeters: Int? = null): Boolean {
+        val pending = pendingReturnHeightM ?: return false
+        if (expectedMeters != null && pending != expectedMeters) {
+            return false
+        }
+        pendingReturnHeightM = null
+        return true
+    }
+
+    @Synchronized
     fun takePendingReturnHeightM(): Int? {
         val pending = pendingReturnHeightM
         pendingReturnHeightM = null
