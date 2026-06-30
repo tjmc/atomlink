@@ -9,6 +9,7 @@ data class GpsTelemetryLite(
     val headingDeg: Double,
     val altitudeM: Double,
     val heightFromHomeM: Double,
+    val distFromHomeM: Double = 0.0,
     val horizSpeedMs: Double,
     val vertSpeedMs: Double,
     val satelliteCount: Int,

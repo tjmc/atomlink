@@ -838,7 +838,7 @@ class MavlinkUdpServer(
     // Mirrors tx.py:emit_nav_controller_output.
     private fun buildNavControllerOutput(gps: GpsTelemetryLite, flightState: FlightStateLite?): NavControllerOutput {
         val heading = (gps.headingDeg.roundToInt() % 360).toShort()
-        val homeDistM = gps.heightFromHomeM
+        val homeDistM = gps.distFromHomeM
         val isReturning = flightState?.returningHome == true
         return NavControllerOutput {
             navRoll = 0f
@@ -863,7 +863,10 @@ class MavlinkUdpServer(
             this.currentDistance = currentDistanceMm.toUShort()
             this.type = MavDistanceSensor.INFRARED.wrap()
             id = 0.toUByte()
-            orientation = MavSensorOrientation.MAV_SENSOR_ROTATION_PITCH_90.wrap() // downward
+            // Mirror the Python oracle's literal wire value 4 (= YAW_180). NOTE: tx.py's
+            // comment claims "PITCH_90 (downward)" but it actually emits 4; PITCH_90 is 24.
+            // We match the QGC-validated oracle byte rather than the comment.
+            orientation = MavSensorOrientation.MAV_SENSOR_ROTATION_YAW_180.wrap()
             covariance = 0.toUByte()  // unknown
             horizontalFov = 0f      // unknown
             verticalFov = 0f        // unknown

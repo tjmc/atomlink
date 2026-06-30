@@ -143,6 +143,8 @@ object InnerFrameParser {
         val latitudeDeg = data.i32le(8) / 1e7
         val satelliteCount = data[12].u8()
         val headingDeg = if (data.size > 14) data.u16le(13) / 100.0 else 0.0
+        // horizontal distance from home (offset 15, int32le, /10). Used by NAV_CONTROLLER_OUTPUT.
+        val distFromHomeM = if (data.size >= 19) abs(data.i32le(15) / 10.0) else 0.0
         val heightFromHomeM = if (data.size > 20) abs(data.i16le(19) / 10.0) else 0.0
         val horizSpeedMs = if (data.size > 22) data.u16le(21) / 10.0 else 0.0
         val vertSpeedMs = if (data.size > 24) data.i16le(23) / 10.0 else 0.0
@@ -162,6 +164,7 @@ object InnerFrameParser {
             headingDeg = headingDeg,
             altitudeM = altitudeM,
             heightFromHomeM = heightFromHomeM,
+            distFromHomeM = distFromHomeM,
             horizSpeedMs = horizSpeedMs,
             vertSpeedMs = vertSpeedMs,
             satelliteCount = satelliteCount,
