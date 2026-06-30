@@ -239,6 +239,15 @@ class WaypointUploader(
     override fun disableCameraTrigger(): Boolean =
         frameSender.sendFrame(WaypointProtocol.buildCameraTriggerDisableFrame())
 
+    override fun takePhoto(): Boolean =
+        frameSender.sendFrame(WaypointProtocol.buildTakePhotoFrame())
+
+    override fun startRecordVideo(): Boolean =
+        frameSender.sendFrame(WaypointProtocol.buildRecordVideoFrame(start = true))
+
+    override fun stopRecordVideo(): Boolean =
+        frameSender.sendFrame(WaypointProtocol.buildRecordVideoFrame(start = false))
+
     private fun MissionTelemetryLatch.MissionStartConfirmation.Source.toLogSource(): String = when (this) {
         MissionTelemetryLatch.MissionStartConfirmation.Source.TASK_ACK -> "task_ack"
         MissionTelemetryLatch.MissionStartConfirmation.Source.TASK_ACK_REJECTED -> "task_ack_rejected"

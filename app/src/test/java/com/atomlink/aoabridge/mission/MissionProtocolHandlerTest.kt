@@ -484,6 +484,12 @@ class MissionProtocolHandlerTest {
         override fun enableCameraTrigger(intervalMs: Int): Boolean = true
 
         override fun disableCameraTrigger(): Boolean = true
+
+        override fun takePhoto(): Boolean = true
+
+        override fun startRecordVideo(): Boolean = true
+
+        override fun stopRecordVideo(): Boolean = true
     }
 
     private fun awaitCommandAcks(responder: FakeResponder, expected: Int) {

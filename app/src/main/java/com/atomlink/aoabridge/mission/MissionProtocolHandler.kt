@@ -71,6 +71,12 @@ interface MissionUploader {
     fun enableCameraTrigger(intervalMs: Int): Boolean
 
     fun disableCameraTrigger(): Boolean
+
+    fun takePhoto(): Boolean
+
+    fun startRecordVideo(): Boolean
+
+    fun stopRecordVideo(): Boolean
 }
 
 class MissionProtocolHandler(
@@ -329,6 +335,10 @@ class MissionProtocolHandler(
             MavCmd.NAV_TAKEOFF -> handleSimpleFlightCommand(frame, responder, MavCmd.NAV_TAKEOFF, "TAKEOFF") { it.takeoff() }
             MavCmd.NAV_LAND -> handleSimpleFlightCommand(frame, responder, MavCmd.NAV_LAND, "LAND") { it.land() }
             MavCmd.NAV_RETURN_TO_LAUNCH -> handleSimpleFlightCommand(frame, responder, MavCmd.NAV_RETURN_TO_LAUNCH, "RTL") { it.returnToHome() }
+            MavCmd.IMAGE_START_CAPTURE -> handleCameraCaptureCommand(frame, responder, message)
+            MavCmd.IMAGE_STOP_CAPTURE -> handleCameraStopCommand(frame, responder, MavCmd.IMAGE_STOP_CAPTURE)
+            MavCmd.VIDEO_START_CAPTURE -> handleCameraCaptureCommand(frame, responder, message)
+            MavCmd.VIDEO_STOP_CAPTURE -> handleCameraStopCommand(frame, responder, MavCmd.VIDEO_STOP_CAPTURE)
             else -> Unit
         }
     }
@@ -353,6 +363,82 @@ class MissionProtocolHandler(
         }
         onStatus("$label accepted")
         responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.ACCEPTED)
+    }
+
+    private fun handleCameraCaptureCommand(
+        frame: MavFrame<out MavMessage<*>>,
+        responder: MissionMavlinkResponder,
+        message: CommandLong,
+    ) {
+        val command = message.command.entry!!
+        val isImage = command == MavCmd.IMAGE_START_CAPTURE
+        val intervalS = if (isImage) message.param2 else 0f
+        val totalImages = if (isImage) message.param3 else 0f
+
+        // Python oracle: burst capture (total_images > 1) is unsupported
+        if (isImage && java.lang.Float.isFinite(totalImages) && totalImages > 1f) {
+            onStatus("Burst capture unsupported (count=${totalImages.toInt()})")
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.UNSUPPORTED)
+            return
+        }
+
+        val uploader = uploaderProvider()
+        if (uploader == null) {
+            onStatus("Camera capture rejected: uploader unavailable")
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.DENIED)
+            return
+        }
+
+        val label = if (isImage) "PHOTO" else "VIDEO"
+        var success: Boolean
+        if (isImage && java.lang.Float.isFinite(intervalS) && intervalS > 0f) {
+            // Interval lapse: enable trigger with interval, then take first photo
+            val intervalMs = (intervalS * 1000).toInt()
+            onStatus("Photo lapse interval=${intervalS}s")
+            if (!uploader.enableCameraTrigger(intervalMs)) {
+                onStatus("Photo lapse failed: ${uploader.lastError ?: "unknown error"}")
+                responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.FAILED)
+                return
+            }
+            success = uploader.takePhoto()
+        } else if (isImage) {
+            success = uploader.takePhoto()
+        } else {
+            success = uploader.startRecordVideo()
+        }
+
+        if (!success) {
+            onStatus("$label capture failed: ${uploader.lastError ?: "unknown error"}")
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.FAILED)
+        } else {
+            onStatus("$label capture accepted")
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.ACCEPTED)
+        }
+    }
+
+    private fun handleCameraStopCommand(
+        frame: MavFrame<out MavMessage<*>>,
+        responder: MissionMavlinkResponder,
+        command: MavCmd,
+    ) {
+        val uploader = uploaderProvider()
+        if (uploader == null) {
+            onStatus("Camera stop rejected: uploader unavailable")
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.DENIED)
+            return
+        }
+
+        val isVideo = command == MavCmd.VIDEO_STOP_CAPTURE
+        val stopVideoOk = if (isVideo) uploader.stopRecordVideo() else true
+        val disableOk = uploader.disableCameraTrigger()
+
+        if (!disableOk || !stopVideoOk) {
+            onStatus("Camera stop failed: ${uploader.lastError ?: "unknown error"}")
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.FAILED)
+        } else {
+            onStatus("Camera stop accepted")
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.ACCEPTED)
+        }
     }
 
     private fun handleArmDisarm(
