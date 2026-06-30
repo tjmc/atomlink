@@ -12,6 +12,7 @@ import android.view.View
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.core.content.ContextCompat.getColor
+import androidx.core.widget.NestedScrollView
 import com.google.android.material.button.MaterialButton
 
 class MainActivity : Activity() {
@@ -20,6 +21,7 @@ class MainActivity : Activity() {
         java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
     }
 
+    private val mainScrollView: NestedScrollView by lazy { findViewById<NestedScrollView>(R.id.mainScrollView) }
     private val statusDot: View by lazy { findViewById<View>(R.id.statusDot) }
     private val statusText: TextView by lazy { findViewById<TextView>(R.id.statusText) }
     private val accessoryInfo: TextView by lazy { findViewById<TextView>(R.id.accessoryInfo) }
@@ -128,6 +130,9 @@ class MainActivity : Activity() {
         if (logText.count { it == '\n' } > 50) {
             val lines = logText.trimEnd('\n').split("\n").drop(10)
             eventLog.text = lines.joinToString("\n", postfix = "\n")
+        }
+        mainScrollView.post {
+            mainScrollView.fullScroll(View.FOCUS_DOWN)
         }
     }
 
