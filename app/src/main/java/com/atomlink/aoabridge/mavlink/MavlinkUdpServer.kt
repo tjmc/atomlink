@@ -69,6 +69,7 @@ class MavlinkUdpServer(
     @Volatile private var customModeOverrideExpiryMs = 0L
     @Volatile private var armedOverride: Boolean? = null
     @Volatile private var armedOverrideExpiryMs = 0L
+    @Volatile private var activeMissionInProgress = false
     private var receiverThread: Thread? = null
     private var heartbeatThread: Thread? = null
     private var openingConnection: MavConnection? = null
@@ -94,10 +95,13 @@ class MavlinkUdpServer(
     fun onSnapshot(snapshot: TelemetrySnapshotLite) {
         latestSnapshot = snapshot
         synchronized(lock) {
+            val missionEvent = missionProgressTracker.onSnapshot(snapshot)
+            updateActiveMissionStateLocked(missionEvent)
+
             val connection = activeConnection ?: return
             try {
                 sendBasicTelemetryLocked(connection, snapshot)
-                sendMissionProgressLocked(connection, snapshot)
+                missionEvent?.let { sendMissionProgressEventLocked(connection, it) }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed sending MAVLink telemetry", e)
                 closeActiveConnectionLocked()
@@ -118,6 +122,7 @@ class MavlinkUdpServer(
         armedOverride = null
         armedOverrideExpiryMs = 0L
         missionProgressTracker.reset()
+        activeMissionInProgress = false
         closeActiveConnectionLocked()
         openingConnection?.let {
             try {
@@ -156,7 +161,6 @@ class MavlinkUdpServer(
                     }
                     activeConnection = connection
                     lastClientRxAtMs = System.currentTimeMillis()
-                    missionProgressTracker.reset()
                 }
                 publishStatus(
                     if (peer != null) {
@@ -168,9 +172,18 @@ class MavlinkUdpServer(
                 synchronized(lock) {
                     if (activeConnection === connection) {
                         sendHeartbeatLocked(connection, latestSnapshot)
-                        latestSnapshot?.let {
-                            sendBasicTelemetryLocked(connection, it)
-                            sendMissionProgressLocked(connection, it)
+                        latestSnapshot?.let { snapshot ->
+                            sendBasicTelemetryLocked(connection, snapshot)
+                            snapshot.waypointProgress?.let { progress ->
+                                sendMissionProgressEventLocked(
+                                    connection,
+                                    MissionProgressTracker.Event(
+                                        progress = progress,
+                                        missionState = MissionState.ACTIVE,
+                                        itemReachedSeq = null,
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
@@ -230,6 +243,9 @@ class MavlinkUdpServer(
 
             var statusToPublish: String? = null
             synchronized(lock) {
+                val tickEvent = missionProgressTracker.onTick(latestSnapshot)
+                updateActiveMissionStateLocked(tickEvent)
+
                 val connection = activeConnection
                 if (connection != null) {
                     val now = System.currentTimeMillis()
@@ -240,7 +256,7 @@ class MavlinkUdpServer(
                     } else {
                         try {
                             sendHeartbeatLocked(connection, latestSnapshot)
-                            sendMissionProgressTickLocked(connection, latestSnapshot)
+                            tickEvent?.let { sendMissionProgressEventLocked(connection, it) }
                         } catch (e: Exception) {
                             Log.w(TAG, "UDP MAVLink heartbeat failed", e)
                             closeActiveConnectionLocked()
@@ -257,7 +273,6 @@ class MavlinkUdpServer(
         val connection = activeConnection
         activeConnection = null
         lastClientRxAtMs = 0L
-        missionProgressTracker.reset()
         connection?.let {
             try {
                 it.close()
@@ -361,7 +376,7 @@ class MavlinkUdpServer(
             customModeOverride = null
             customModeOverrideExpiryMs = 0L
         }
-        return if (flightState?.waypointMode == true) 3u else 0u
+        return if (activeMissionInProgress || flightState?.waypointMode == true) 3u else 0u
     }
 
     private fun sendOpenDroneIdStatusLocked(connection: MavConnection, hasTelemetry: Boolean) {
@@ -490,14 +505,13 @@ class MavlinkUdpServer(
         }
     }
 
-    private fun sendMissionProgressLocked(connection: MavConnection, snapshot: TelemetrySnapshotLite) {
-        val event = missionProgressTracker.onSnapshot(snapshot) ?: return
-        sendMissionProgressEventLocked(connection, event)
-    }
-
-    private fun sendMissionProgressTickLocked(connection: MavConnection, snapshot: TelemetrySnapshotLite?) {
-        val event = missionProgressTracker.onTick(snapshot) ?: return
-        sendMissionProgressEventLocked(connection, event)
+    private fun updateActiveMissionStateLocked(event: MissionProgressTracker.Event?) {
+        when (event?.missionState) {
+            MissionState.ACTIVE -> activeMissionInProgress = true
+            MissionState.COMPLETE -> activeMissionInProgress = false
+            null -> Unit
+            else -> Unit
+        }
     }
 
     private fun sendMissionProgressEventLocked(connection: MavConnection, event: MissionProgressTracker.Event) {
