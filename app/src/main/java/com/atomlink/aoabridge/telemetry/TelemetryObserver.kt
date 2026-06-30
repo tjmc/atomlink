@@ -8,6 +8,7 @@ class TelemetryObserver(
 ) {
     private var gps: GpsTelemetryLite? = null
     private var geo: GeoTelemetryLite? = null
+    private var battery: BatteryDataLite? = null
     private var flightState: FlightStateLite? = null
     private var flightSettings: FlightSettingsLite? = null
     private var waypointHeadAck: WaypointHeadAckLite? = null
@@ -39,6 +40,10 @@ class TelemetryObserver(
             }
             update.geo?.let {
                 geo = it
+                changed = true
+            }
+            update.battery?.let {
+                battery = it
                 changed = true
             }
             update.flightState?.let {
@@ -82,6 +87,7 @@ class TelemetryObserver(
                 TelemetrySnapshotLite(
                     gps = gps,
                     geo = geo,
+                    battery = battery,
                     flightState = flightState,
                     flightSettings = flightSettings,
                     waypointHeadAck = waypointHeadAck,

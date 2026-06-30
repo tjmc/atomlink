@@ -3,6 +3,7 @@ package com.atomlink.aoabridge.mavlink
 import android.util.Log
 import com.atomlink.aoabridge.mission.MissionItemIntLite
 import com.atomlink.aoabridge.mission.MissionMavlinkResponder
+import com.atomlink.aoabridge.telemetry.BatteryDataLite
 import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.GeoTelemetryLite
 import com.atomlink.aoabridge.telemetry.GpsTelemetryLite
@@ -15,8 +16,11 @@ import com.divpundir.mavlink.connection.MavConnection
 import com.divpundir.mavlink.connection.udp.UdpServerMavConnection
 import com.divpundir.mavlink.definitions.ardupilotmega.ArdupilotmegaDialect
 import com.divpundir.mavlink.definitions.common.Attitude
+import com.divpundir.mavlink.definitions.common.BatteryStatus
 import com.divpundir.mavlink.definitions.common.CommandAck
 import com.divpundir.mavlink.definitions.common.DistanceSensor
+import com.divpundir.mavlink.definitions.common.MavBatteryFunction
+import com.divpundir.mavlink.definitions.common.MavBatteryType
 import com.divpundir.mavlink.definitions.common.MavDistanceSensor
 import com.divpundir.mavlink.definitions.common.NavControllerOutput
 import com.divpundir.mavlink.definitions.common.MavSensorOrientation
@@ -683,6 +687,18 @@ class MavlinkUdpServer(
             guard = { it.gps != null }) { conn, snap ->
             snap.gps?.let { sendUnsignedV2Locked(conn, buildNavControllerOutput(it, snap.flightState)) }
         }
+
+        // BATTERY_STATUS from GPS voltage (~1 Hz, chid=0)
+        telemetryScheduler.register("battery_status", 1000,
+            guard = { it.gps != null }) { conn, snap ->
+            snap.gps?.let { sendUnsignedV2Locked(conn, buildBatteryStatus(it, chid = 0)) }
+        }
+
+        // BATTERY_STATUS from BatteryData per-cell (~1 Hz, chid=1)
+        telemetryScheduler.register("battery_status_cells", 1000,
+            guard = { it.battery != null }) { conn, snap ->
+            snap.battery?.let { sendUnsignedV2Locked(conn, buildBatteryStatusCells(it, chid = 1)) }
+        }
     }
 
     // -- HOME_POSITION --
@@ -737,6 +753,48 @@ class MavlinkUdpServer(
     }
 
     // -- SYSTEM_TIME --
+    // -- BATTERY_STATUS (GPS-based, chid=0) --
+    // Mirrors tx.py:emit_battery_status.
+    private fun buildBatteryStatus(gps: GpsTelemetryLite, chid: Int): BatteryStatus {
+        val voltageMv = (gps.voltage * 1000).roundToInt()
+        val remaining = gps.batteryPct
+        return BatteryStatus {
+            id = chid.toUByte()
+            batteryFunction = MavBatteryFunction.UNKNOWN.wrap()
+            type = MavBatteryType.UNKNOWN.wrap()
+            temperature = 32767.toShort() // INT16_MAX = unknown
+            voltages = listOf(voltageMv.toUShort()) + List(9) { 0xFFFF.toUShort() }
+            currentBattery = (-1).toShort() // unknown
+            currentConsumed = -1
+            energyConsumed = -1
+            batteryRemaining = remaining.toByte()
+        }
+    }
+
+    // -- BATTERY_STATUS (per-cell, chid=1) --
+    // Mirrors tx.py:emit_battery_status_cells.
+    private fun buildBatteryStatusCells(battery: BatteryDataLite, chid: Int): BatteryStatus {
+        val cells = listOf(
+            if (battery.cell1V > 0) (battery.cell1V * 1000).roundToInt().toUShort() else 0xFFFF.toUShort(),
+            if (battery.cell2V > 0) (battery.cell2V * 1000).roundToInt().toUShort() else 0xFFFF.toUShort(),
+            if (battery.cell3V > 0) (battery.cell3V * 1000).roundToInt().toUShort() else 0xFFFF.toUShort(),
+            if (battery.cell4V > 0) (battery.cell4V * 1000).roundToInt().toUShort() else 0xFFFF.toUShort(),
+        )
+        val voltages = cells + List(6) { 0xFFFF.toUShort() }
+        val currentCa = if (battery.currentMa > 0) battery.currentMa / 10 else -1
+        return BatteryStatus {
+            id = chid.toUByte()
+            batteryFunction = MavBatteryFunction.UNKNOWN.wrap()
+            type = MavBatteryType.UNKNOWN.wrap()
+            temperature = 32767.toShort() // INT16_MAX = unknown
+            this.voltages = voltages
+            currentBattery = currentCa.toShort()
+            currentConsumed = -1
+            energyConsumed = -1
+            batteryRemaining = battery.remainPct.toByte()
+        }
+    }
+
     // -- ATTITUDE --
     // Mirrors tx.py:emit_attitude (roll/pitch/yaw in radians).
     private fun buildAttitude(gps: GpsTelemetryLite): Attitude {

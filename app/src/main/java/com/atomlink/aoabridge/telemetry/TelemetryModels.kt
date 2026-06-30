@@ -22,6 +22,19 @@ data class GeoTelemetryLite(
     val tofHeightM: Double,
 )
 
+data class BatteryDataLite(
+    val batteryType: Int,
+    val cell1V: Double,
+    val cell2V: Double,
+    val cell3V: Double,
+    val cell4V: Double,
+    val temperatureC: Double,
+    val cycleCount: Int,
+    val currentMa: Int,
+    val remainTimeMin: Int,
+    val remainPct: Int,
+)
+
 data class FlightStateLite(
     val unlocked: Boolean,
     val flying: Boolean,
@@ -102,6 +115,7 @@ data class RemoteIdConfigLite(
 data class TelemetrySnapshotLite(
     val gps: GpsTelemetryLite?,
     val geo: GeoTelemetryLite? = null,
+    val battery: BatteryDataLite? = null,
     val flightState: FlightStateLite?,
     val flightSettings: FlightSettingsLite?,
     val waypointHeadAck: WaypointHeadAckLite?,

@@ -7,6 +7,7 @@ object InnerFrameParser {
     data class PartialTelemetryUpdate(
         val gps: GpsTelemetryLite? = null,
         val geo: GeoTelemetryLite? = null,
+        val battery: BatteryDataLite? = null,
         val flightState: FlightStateLite? = null,
         val flightSettings: FlightSettingsLite? = null,
         val waypointHeadAck: WaypointHeadAckLite? = null,
@@ -81,6 +82,9 @@ object InnerFrameParser {
             }
             msgId == 0x1502 || msgId == 0x0215 -> parseWaypointProgress(payload)?.let {
                 PartialTelemetryUpdate(waypointProgress = it)
+            }
+            msgId == 0x0102 || msgId == 0x0201 -> parseBatteryData(payload)?.let {
+                PartialTelemetryUpdate(battery = it)
             }
             else -> null
         }
@@ -174,6 +178,26 @@ object InnerFrameParser {
         }
         return GeoTelemetryLite(
             tofHeightM = if (data.size > 32) data.f32le(29).toDouble() else 0.0,
+        )
+    }
+
+    // Battery data (msg_id 513, 0x0201 BE → key 0x0102, wire=16-20B).
+    // Mirrors parser.py:BatteryData.parse. Cell voltages in centivolts.
+    private fun parseBatteryData(data: ByteArray): BatteryDataLite? {
+        if (data.size < 8) {
+            return null
+        }
+        return BatteryDataLite(
+            batteryType = data[0].u8(),
+            cell1V = data.u16le(1) / 100.0,
+            cell2V = data.u16le(3) / 100.0,
+            cell3V = data.u16le(5) / 100.0,
+            cell4V = data.u16le(7) / 100.0,
+            temperatureC = if (data.size > 18) data.u16le(17) / 100.0 else 0.0,
+            cycleCount = if (data.size > 20) data.u16le(19) else 0,
+            currentMa = if (data.size > 22) abs(data.i16le(21)) else 0,
+            remainTimeMin = if (data.size > 24) data.u16le(23) else 0,
+            remainPct = if (data.size > 26) data.u16le(25) else 0,
         )
     }
 
