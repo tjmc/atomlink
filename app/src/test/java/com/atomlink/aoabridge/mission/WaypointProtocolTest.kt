@@ -90,18 +90,21 @@ class WaypointProtocolTest {
     }
 
     @Test
-    fun encodeWaypointTaskAndMissionStartFrameMatchCurrentPythonBehavior() {
-        val payload = WaypointProtocol.encodeWaypointTask(true, 12345L, 0)
+    fun encodeWaypointTaskAndMissionStartFrameUseIncrementingRequestIds() {
+        WaypointProtocol.resetWaypointTaskRequestIdForTests(0x007D)
+
+        val payload = WaypointProtocol.encodeWaypointTask(0x008A, true, 12345L, 0)
         assertEquals(12, payload.size)
-        assertEquals(0x0088, le16(payload, 0))
+        assertEquals(0x008A, le16(payload, 0))
         assertEquals(1, payload[2].u8())
         assertEquals(12345L, ByteBuffer.wrap(payload, 3, 8).order(ByteOrder.LITTLE_ENDIAN).long)
         assertEquals(1, payload[11].u8())
 
         val startFrame = WaypointProtocol.buildMissionStartFrame(12345L, 0)
-        assertEquals("fffd100001031a88000139300000000000000189", startFrame.toHex())
+        assertEquals("fffd100001031a7d00013930000000000000017c", startFrame.toHex())
 
         val stopFrame = WaypointProtocol.buildMissionStopFrame(999L)
+        assertEquals(0x007E, le16(stopFrame, 7))
         assertEquals(0, stopFrame[9].u8())
     }
 

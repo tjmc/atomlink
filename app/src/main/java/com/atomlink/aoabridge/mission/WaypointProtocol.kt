@@ -2,6 +2,7 @@ package com.atomlink.aoabridge.mission
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
 
 object WaypointProtocol {
     const val CMD_MEDIA = 0x1200
@@ -40,7 +41,11 @@ object WaypointProtocol {
 
     const val WAYPOINT_HEAD_LEN = 32
     const val WAYPOINT_BATCH_SIZE = 10
-    private const val WAYPOINT_PLATFORM = 0x0088
+
+    // Stock Potensic app uses a 16-bit callback/request id in bytes 0..1 of the
+    // waypoint-task payload, not a fixed platform constant.
+    private const val WAYPOINT_TASK_REQUEST_ID_INITIAL = 0x007D
+    private val waypointTaskRequestId = AtomicInteger(WAYPOINT_TASK_REQUEST_ID_INITIAL)
 
     fun buildKFrame(cmd: Int, payload: ByteArray): ByteArray {
         val length = payload.size + 3
@@ -138,9 +143,9 @@ object WaypointProtocol {
         return buf
     }
 
-    fun encodeWaypointTask(isStart: Boolean, taskId: Long, startIndex: Int = 0): ByteArray {
+    fun encodeWaypointTask(requestId: Int, isStart: Boolean, taskId: Long, startIndex: Int = 0): ByteArray {
         val buf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
-        buf.putShort(WAYPOINT_PLATFORM.toShort())
+        buf.putShort((requestId and 0xFFFF).toShort())
         buf.put(if (isStart) 1.toByte() else 0.toByte())
         buf.putLong(taskId)
         buf.put(clamp(startIndex + 1, 0, 255).toByte())
@@ -166,10 +171,10 @@ object WaypointProtocol {
         buildKFrame(CMD_FLIGHT_CTRL, byteArrayOf(0x04, 0x00, 0x00, 0x03, 0x01))
 
     fun buildMissionStartFrame(taskId: Long, startIndex: Int = 0): ByteArray =
-        buildKFrameWithSub(CMD_FLIGHT_CTRL, SUB_WAYPOINT_TASK, encodeWaypointTask(true, taskId, startIndex))
+        buildKFrameWithSub(CMD_FLIGHT_CTRL, SUB_WAYPOINT_TASK, encodeWaypointTask(nextWaypointTaskRequestId(), true, taskId, startIndex))
 
     fun buildMissionStopFrame(taskId: Long): ByteArray =
-        buildKFrameWithSub(CMD_FLIGHT_CTRL, SUB_WAYPOINT_TASK, encodeWaypointTask(false, taskId, 0))
+        buildKFrameWithSub(CMD_FLIGHT_CTRL, SUB_WAYPOINT_TASK, encodeWaypointTask(nextWaypointTaskRequestId(), false, taskId, 0))
 
     fun buildCameraProFrame(mode: Int, subMode: Int, intervalMs: Int = 0): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_PRO_PARAMS, buildCameraProParams(mode, subMode, intervalMs))
@@ -203,6 +208,20 @@ object WaypointProtocol {
         2004 -> ACTION_START_RECORD
         2005 -> ACTION_STOP_RECORD
         else -> ACTION_NONE
+    }
+
+    internal fun resetWaypointTaskRequestIdForTests(nextRequestId: Int = WAYPOINT_TASK_REQUEST_ID_INITIAL) {
+        waypointTaskRequestId.set(nextRequestId and 0xFFFF)
+    }
+
+    private fun nextWaypointTaskRequestId(): Int {
+        while (true) {
+            val current = waypointTaskRequestId.get()
+            val next = if (current >= Short.MAX_VALUE.toInt()) 0 else current + 1
+            if (waypointTaskRequestId.compareAndSet(current, next)) {
+                return current and 0xFFFF
+            }
+        }
     }
 
     private fun xorChecksum(data: ByteArray, start: Int): ByteArray {
