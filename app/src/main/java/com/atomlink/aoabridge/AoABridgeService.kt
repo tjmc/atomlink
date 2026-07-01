@@ -57,6 +57,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         @Volatile var isRunning = false
         private const val TAG = "AoABridgeService"
         private const val SAFETY_FLIGHT_SETTINGS_MIN_RETRY_MS = 2_000L
+        private const val FLIGHT_HEARTBEAT_INTERVAL_MS = 100L
         val INIT_FRAME = byteArrayOf(
             0xFE.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x12.toByte(),
             0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x01.toByte(),
@@ -80,7 +81,6 @@ class AoABridgeService : Service(), UsbSessionListener {
     @Volatile private var heartbeatRunning = false
     @Volatile private var sessionGeneration = 0
 
-    private var lastTxTime = 0L
     private var usbTxQueue: UsbTxQueue? = null
     private var videoController: PhoneVideoController? = null
     private var telemetryObserver: TelemetryObserver? = null
@@ -369,7 +369,6 @@ class AoABridgeService : Service(), UsbSessionListener {
                         val wrapped = server.framing.wrapAoA(item.inner)
                         outputStream?.write(wrapped)
                         outputStream?.flush()
-                        lastTxTime = System.currentTimeMillis()
                     }
                     Thread.sleep(20)
                 } catch (e: InterruptedException) {
@@ -384,20 +383,21 @@ class AoABridgeService : Service(), UsbSessionListener {
     }
 
     private fun heartbeatLoop(generation: Int) {
-        val txQueue = usbTxQueue
         while (heartbeatRunning && generation == sessionGeneration) {
             try {
-                Thread.sleep(2000)
-                val elapsed = System.currentTimeMillis() - lastTxTime
-                if (elapsed > 1500) {
-                    // Enqueue heartbeat through shared queue instead of direct USB write.
-                    txQueue?.offer(ByteArray(0), "heartbeat")
+                // Stock app and Python send cmd=0x0300 every ~100 ms while connected.
+                // This is a flight-controller heartbeat, not the MAVLink heartbeat;
+                // without it the FC can stall during waypoint execution.
+                val frame = WaypointProtocol.buildFlightHeartbeatFrame()
+                if (usbTxQueue?.offer(frame, "flight_heartbeat") == true) {
+                    missionDebugLogger?.logTx(frame, "flight_heartbeat")
                 }
+                Thread.sleep(FLIGHT_HEARTBEAT_INTERVAL_MS)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
                 break
             } catch (e: Exception) {
-                handleTransportFailure(generation, "Heartbeat write failed", e)
+                handleTransportFailure(generation, "Flight heartbeat failed", e)
                 break
             }
         }

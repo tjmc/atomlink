@@ -109,6 +109,19 @@ class WaypointProtocolTest {
     }
 
     @Test
+    fun flightHeartbeatFrameMatchesStockAppAndPython() {
+        assertEquals("fffd0600000300000005", WaypointProtocol.buildFlightHeartbeatFrame().toHex())
+    }
+
+    @Test
+    fun flightSettingsReadFrameMatchesStockAppGetConfig() {
+        // Official app capture (aoa_beginner_mode.log): cmd=0x0301 sub=0x02 GET current
+        // config with a 2-byte LE request token.  Token 0x81 => fffd0600010302810087.
+        val frame = WaypointProtocol.buildFlightSettingsReadFrame(0x81)
+        assertEquals("fffd0600010302810087", frame.toHex())
+    }
+
+    @Test
     fun cameraTriggerFramesClampAndResetLikePython() {
         val enable = WaypointProtocol.buildCameraTriggerEnableFrame(500)
         assertEquals("fffd0c0000121a0101d00700000000d3", enable.toHex())

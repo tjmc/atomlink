@@ -33,6 +33,14 @@ class CompatibilityParameterStoreTest {
     }
 
     @Test
+    fun rtlAltDefaultsToThirtyMetersWhenTelemetryIsUnavailable() {
+        val store = CompatibilityParameterStore(1u)
+        val param = store.resolve(-1, "RTL_ALT")!!
+
+        assertEquals(3000f, store.effectiveValue(param, snapshot(returnHeightM = null)), 0.001f)
+    }
+
+    @Test
     fun rtlAltReadsLiveTelemetryAndParamSetOnlyChangesStoredFallback() {
         val store = CompatibilityParameterStore(1u)
         val param = store.resolve(-1, "RTL_ALT")!!

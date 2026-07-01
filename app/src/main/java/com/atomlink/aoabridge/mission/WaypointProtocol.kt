@@ -5,10 +5,14 @@ import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicInteger
 
 object WaypointProtocol {
+    const val CMD_FLIGHT_HEARTBEAT = 0x0300
     const val CMD_MEDIA = 0x1200
     const val CMD_FLIGHT_CTRL = 0x0301
 
     const val SUB_FLIGHT_SETTINGS = 0x01
+    // Stock app reads current flight config with cmd=0x0301 sub=0x02 ("获取当前配置",
+    // GET current configuration) carrying a 2-byte LE request token (mv5 counter).
+    const val SUB_FLIGHT_SETTINGS_GET = 0x02
     const val SUB_WAYPOINT_HEAD = 0x80
     const val SUB_WAYPOINT_DATA = 0x81
     const val SUB_WAYPOINT_CLEAR = 0x84
@@ -47,6 +51,14 @@ object WaypointProtocol {
     // waypoint-task payload, not a fixed platform constant.
     private const val WAYPOINT_TASK_REQUEST_ID_INITIAL = 0x007D
     private val waypointTaskRequestId = AtomicInteger(WAYPOINT_TASK_REQUEST_ID_INITIAL)
+
+    // Request token for flight-settings GET (mirrors the stock app's mv5 counter,
+    // observed emitting values like 0x81/0x85).  Kept non-zero and rolling in 1..0xFFFF.
+    private val flightSettingsRequestId = AtomicInteger(0x80)
+
+    fun nextFlightSettingsRequestId(): Int {
+        return flightSettingsRequestId.updateAndGet { prev -> if (prev >= 0xFFFF) 1 else prev + 1 } and 0xFFFF
+    }
 
     fun buildKFrame(cmd: Int, payload: ByteArray): ByteArray {
         val length = payload.size + 3
@@ -162,8 +174,15 @@ object WaypointProtocol {
     fun buildMissionClearFrame(): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_WAYPOINT_CLEAR, byteArrayOf())
 
-    fun buildFlightSettingsReadFrame(): ByteArray =
-        buildKFrameWithSub(CMD_FLIGHT_CTRL, 0x0E, byteArrayOf())
+    /**
+     * Build the flight-settings GET frame exactly like the stock app: cmd=0x0301,
+     * sub=0x02, payload = 2-byte LE request token.
+     */
+    fun buildFlightSettingsReadFrame(requestId: Int = nextFlightSettingsRequestId()): ByteArray {
+        val payload = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN)
+        payload.putShort((requestId and 0xFFFF).toShort())
+        return buildKFrameWithSub(CMD_FLIGHT_CTRL, SUB_FLIGHT_SETTINGS_GET, payload.array())
+    }
 
     fun buildFlightSettingsFrame(
         droneSn: Int = 0,
@@ -190,6 +209,13 @@ object WaypointProtocol {
         payload.put(0.toByte())
         return buildKFrameWithSub(CMD_FLIGHT_CTRL, SUB_FLIGHT_SETTINGS, payload.array())
     }
+
+    /**
+     * Stock app / Python bridge flight-controller heartbeat, sent every ~100 ms
+     * while connected: fffd0600000300000005.
+     */
+    fun buildFlightHeartbeatFrame(): ByteArray =
+        buildKFrame(CMD_FLIGHT_HEARTBEAT, byteArrayOf(0x00, 0x00, 0x00))
 
     fun buildTakeoffFrame(): ByteArray =
         buildKFrame(CMD_FLIGHT_CTRL, byteArrayOf(0x04, 0x8D.toByte(), 0x00, 0x01, 0x01))

@@ -50,7 +50,7 @@ class CompatibilityParameterStore(
         Triple("FS_OPTIONS", 0f, MavParamType.INT32),
         Triple("FS_GCS_TIMEOUT", 5f, MavParamType.REAL32),
         Triple("FS_GCS_ENABLE", 1f, MavParamType.INT32),
-        Triple("RTL_ALT", 12000f, MavParamType.INT32),
+        Triple("RTL_ALT", 3000f, MavParamType.INT32),
         Triple("RTL_ALT_FINAL", 0f, MavParamType.INT32),
         Triple("AHRS_ORIENTATION", 0f, MavParamType.INT32),
         Triple("FENCE_ENABLE", 0f, MavParamType.INT32),
