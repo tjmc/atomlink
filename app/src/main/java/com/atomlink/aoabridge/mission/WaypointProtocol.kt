@@ -203,6 +203,32 @@ object WaypointProtocol {
     fun buildMissionStopFrame(taskId: Long): ByteArray =
         buildKFrameWithSub(CMD_FLIGHT_CTRL, SUB_WAYPOINT_TASK, encodeWaypointTask(nextWaypointTaskRequestId(), false, taskId, 0))
 
+    // Direct gimbal preset frame (cmd=0x0306), mirrored from
+    // transport/potensic_aoa_ffs.py:build_gimbal_settings_frame() with the
+    // Python fallback settings used by _queue_direct_gimbal_preset().
+    // pitchControl: 1=0°, 2=-90°, 3=-45°
+    fun buildGimbalPresetFrame(
+        pitchControl: Int,
+        pitchSpeed: Int = 25,
+        stableMode: Boolean = true,
+        fpvSmooth: Int = 0,
+        gimbalCalibration: Int = 0,
+        tuningRoll: Int = 0,
+        tuningYaw: Int = 0,
+        gimbalReset: Int = 0,
+    ): ByteArray {
+        val payload = ByteBuffer.allocate(11).order(ByteOrder.LITTLE_ENDIAN)
+        payload.put((pitchControl and 0xFF).toByte())
+        payload.putShort((pitchSpeed and 0xFFFF).toShort())
+        payload.put(if (stableMode) 0.toByte() else 1.toByte())
+        payload.put((fpvSmooth and 0xFF).toByte())
+        payload.put((gimbalCalibration and 0xFF).toByte())
+        payload.putShort(tuningRoll.toShort())
+        payload.putShort(tuningYaw.toShort())
+        payload.put((gimbalReset and 0xFF).toByte())
+        return buildKFrame(0x0306, payload.array())
+    }
+
     fun buildCameraProFrame(mode: Int, subMode: Int, intervalMs: Int = 0): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_PRO_PARAMS, buildCameraProParams(mode, subMode, intervalMs))
 

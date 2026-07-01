@@ -3,6 +3,7 @@ package com.atomlink.aoabridge.mavlink
 import android.util.Log
 import com.atomlink.aoabridge.mission.MissionItemIntLite
 import com.atomlink.aoabridge.mission.MissionMavlinkResponder
+import com.atomlink.aoabridge.mission.WaypointProtocol
 import com.atomlink.aoabridge.telemetry.BatteryDataLite
 import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.GeoTelemetryLite
@@ -105,6 +106,7 @@ class MavlinkUdpServer(
     private val onFrame: ((MavFrame<out MavMessage<*>>, MissionMavlinkResponder) -> Unit)? = null,
     private val logger: MavlinkJsonlLogger? = null,
     private val compatibilityParameters: CompatibilityParameterStore = CompatibilityParameterStore(SYSTEM_ID),
+    private val sendPotensicFrame: ((ByteArray, String) -> Boolean)? = null,
 ) {
     companion object {
         private const val TAG = "MavlinkUdp"
@@ -792,12 +794,26 @@ class MavlinkUdpServer(
                 // param1 = pitch deg (-90..0), param3 = pitch rate deg/s
                 // param2 = yaw deg (0..360), param4 = yaw rate deg/s
                 // param5 = gimbal device id (0=all)
-                // Python oracle maps pitch to ch5 PWM; Android defers actual control
-                // until RC stick TX path is available.
-                val pitch = param1
-                val pitchRate = param3
-                println("[MAVLink] COMMAND: gimbal pitch=$pitch pitch_rate=$pitchRate (ACK only, control deferred)")
-                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.DO_GIMBAL_MANAGER_PITCHYAW, MavResult.ACCEPTED, GIMBAL_COMPONENT_ID)
+                // Android currently implements the discrete preset path from the
+                // Python oracle: 0 / -45 / -90 degrees -> direct cmd=0x0306 frame.
+                // Arbitrary angle / rate control still needs the RC stick TX path.
+                val pitch = param1.takeIf { it.isFinite() }
+                val pitchRate = param3.takeIf { it.isFinite() }
+                val preset = GimbalPresetControl.pickPreset(pitch)
+                if (preset != null) {
+                    val frameBytes = WaypointProtocol.buildGimbalPresetFrame(preset)
+                    val sent = sendPotensicFrame?.invoke(frameBytes, "gimbal") == true
+                    if (sent) {
+                        println("[MAVLink] COMMAND: direct gimbal preset pitch=$pitch -> pitch_control=$preset")
+                        sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.DO_GIMBAL_MANAGER_PITCHYAW, MavResult.ACCEPTED, GIMBAL_COMPONENT_ID)
+                    } else {
+                        println("[MAVLink] COMMAND: gimbal preset pitch=$pitch -> send failed")
+                        sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.DO_GIMBAL_MANAGER_PITCHYAW, MavResult.FAILED, GIMBAL_COMPONENT_ID)
+                    }
+                } else {
+                    println("[MAVLink] COMMAND: gimbal pitch=$pitch pitch_rate=$pitchRate (preset unsupported on Android, ACK only)")
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.DO_GIMBAL_MANAGER_PITCHYAW, MavResult.ACCEPTED, GIMBAL_COMPONENT_ID)
+                }
                 true
             }
             MavCmd.DO_GIMBAL_MANAGER_CONFIGURE -> {

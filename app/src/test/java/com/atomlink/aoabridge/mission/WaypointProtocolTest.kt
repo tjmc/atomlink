@@ -124,6 +124,17 @@ class WaypointProtocolTest {
     }
 
     @Test
+    fun gimbalPresetFrameMatchesPythonFallbackWireFormat() {
+        val level = WaypointProtocol.buildGimbalPresetFrame(1)
+        val down90 = WaypointProtocol.buildGimbalPresetFrame(2)
+        val down45 = WaypointProtocol.buildGimbalPresetFrame(3)
+
+        assertEquals("fffd0e000603011900000000000000000013", level.toHex())
+        assertEquals("fffd0e000603021900000000000000000010", down90.toHex())
+        assertEquals("fffd0e000603031900000000000000000011", down45.toHex())
+    }
+
+    @Test
     fun missionClearFrameUsesMediaChannelSubcommand() {
         val clear = WaypointProtocol.buildMissionClearFrame()
         assertEquals("fffd040000128492", clear.toHex())

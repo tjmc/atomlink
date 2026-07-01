@@ -236,6 +236,10 @@ class AoABridgeService : Service(), UsbSessionListener {
                 },
                 logger = mavlinkJsonlLogger,
                 compatibilityParameters = sharedCompatibilityParameters,
+                sendPotensicFrame = { frame, source ->
+                    missionDebugLogger?.logTx(frame, source)
+                    usbTxQueue?.offer(frame, source) == true
+                },
             ).also { it.start() }
             telemetryObserver = TelemetryObserver(onSnapshot = { snapshot ->
                 missionTelemetryLatch?.onSnapshot(snapshot)
