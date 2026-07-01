@@ -136,6 +136,7 @@ class MissionProtocolHandler(
         private const val COPTER_MODE_GUIDED = 4
         private const val COPTER_MODE_LOITER = 5
         private const val COPTER_MODE_RTL = 6
+        private const val COPTER_MODE_SMART_RTL = 20  // Smart RTL — same Potensic RTH as RTL(6)
         private const val COPTER_MODE_LAND = 9
         private const val MODE_OVERRIDE_GUIDED_MS = 5_000L
         private const val MODE_OVERRIDE_AUTO_MS = 10_000L
@@ -650,7 +651,7 @@ class MissionProtocolHandler(
                 onStatus("DO_SET_MODE LOITER accepted")
                 responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.DO_SET_MODE, MavResult.ACCEPTED)
             }
-            COPTER_MODE_RTL -> {
+            COPTER_MODE_RTL, COPTER_MODE_SMART_RTL -> {
                 onCustomModeOverride(null, 0L)
                 handleSimpleFlightCommand(
                     frame = frame,
