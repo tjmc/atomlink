@@ -4,3 +4,4 @@
 *.iml
 .gradle/
 local.properties
+.kotlin/

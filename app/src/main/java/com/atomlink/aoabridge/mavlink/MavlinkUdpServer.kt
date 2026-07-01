@@ -766,25 +766,21 @@ class MavlinkUdpServer(
             MavCmd.REQUEST_CAMERA_INFORMATION -> {
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_CAMERA_INFORMATION, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                 sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraInformation())
-                println("[MAVLink] COMMAND: request camera information")
                 true
             }
             MavCmd.REQUEST_CAMERA_SETTINGS -> {
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_CAMERA_SETTINGS, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                 sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
-                println("[MAVLink] COMMAND: request camera settings")
                 true
             }
             MavCmd.REQUEST_STORAGE_INFORMATION -> {
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_STORAGE_INFORMATION, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                 sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildStorageInformation())
-                println("[MAVLink] COMMAND: request storage information")
                 true
             }
             MavCmd.REQUEST_CAMERA_CAPTURE_STATUS -> {
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_CAMERA_CAPTURE_STATUS, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                 sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
-                println("[MAVLink] COMMAND: request camera capture status")
                 true
             }
             MavCmd.SET_CAMERA_ZOOM -> {
@@ -795,7 +791,6 @@ class MavlinkUdpServer(
                 cameraZoomLevel = zoomValue
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_ZOOM, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                 sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
-                println("[MAVLink] COMMAND: set camera zoom type=$zoomType value=$zoomValue")
                 true
             }
             MavCmd.SET_CAMERA_MODE -> {
@@ -804,38 +799,32 @@ class MavlinkUdpServer(
                 val modeEntry = CameraMode.entries.firstOrNull { it.value == mode.toUInt() }
                 if (modeEntry == null) {
                     sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.UNSUPPORTED, CAMERA_COMPONENT_ID)
-                    println("[MAVLink] COMMAND: set camera mode unsupported ($mode)")
                     true
                 } else {
                     cameraMode = modeEntry
                     sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                     sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
-                    println("[MAVLink] COMMAND: set camera mode to $mode")
                     true
                 }
             }
             MavCmd.REQUEST_VIDEO_STREAM_INFORMATION -> {
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_VIDEO_STREAM_INFORMATION, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                 sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildVideoStreamInformation())
-                println("[MAVLink] COMMAND: request video stream info")
                 true
             }
             MavCmd.REQUEST_VIDEO_STREAM_STATUS -> {
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_VIDEO_STREAM_STATUS, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                 sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildVideoStreamStatus())
-                println("[MAVLink] COMMAND: request video stream status")
                 true
             }
             MavCmd.VIDEO_START_STREAMING -> {
                 val streamId = param1.toInt()
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_STREAMING, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
-                println("[MAVLink] COMMAND: video start streaming (id=$streamId)")
                 true
             }
             MavCmd.VIDEO_STOP_STREAMING -> {
                 val streamId = param1.toInt()
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_STOP_STREAMING, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
-                println("[MAVLink] COMMAND: video stop streaming (id=$streamId)")
                 true
             }
             MavCmd.DO_GIMBAL_MANAGER_PITCHYAW -> {
@@ -852,14 +841,11 @@ class MavlinkUdpServer(
                     val frameBytes = WaypointProtocol.buildGimbalPresetFrame(preset)
                     val sent = sendPotensicFrame?.invoke(frameBytes, "gimbal") == true
                     if (sent) {
-                        println("[MAVLink] COMMAND: direct gimbal preset pitch=$pitch -> pitch_control=$preset")
                         sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.DO_GIMBAL_MANAGER_PITCHYAW, MavResult.ACCEPTED, GIMBAL_COMPONENT_ID)
                     } else {
-                        println("[MAVLink] COMMAND: gimbal preset pitch=$pitch -> send failed")
                         sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.DO_GIMBAL_MANAGER_PITCHYAW, MavResult.FAILED, GIMBAL_COMPONENT_ID)
                     }
                 } else {
-                    println("[MAVLink] COMMAND: gimbal pitch=$pitch pitch_rate=$pitchRate (preset unsupported on Android, ACK only)")
                     sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.DO_GIMBAL_MANAGER_PITCHYAW, MavResult.ACCEPTED, GIMBAL_COMPONENT_ID)
                 }
                 true
@@ -868,7 +854,6 @@ class MavlinkUdpServer(
                 // param1 = primary control sysid, param2 = primary control compid
                 // param3 = secondary control sysid, param4 = secondary control compid
                 // param5 = flags
-                println("[MAVLink] COMMAND: gimbal configure (ACK only)")
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.DO_GIMBAL_MANAGER_CONFIGURE, MavResult.ACCEPTED, GIMBAL_COMPONENT_ID)
                 true
             }
