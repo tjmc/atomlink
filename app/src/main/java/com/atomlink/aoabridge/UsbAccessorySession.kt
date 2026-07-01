@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.InputStream
@@ -80,9 +81,13 @@ class UsbAccessorySession(
             return
         }
         val intent = Intent("com.atomlink.aoabridge.USB_PERMISSION")
+        val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
         val pendingIntent = PendingIntent.getBroadcast(
-            context, 0, intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            context, 0, intent, pendingFlags
         )
         usbManager.requestPermission(currentAccessory, pendingIntent)
     }
