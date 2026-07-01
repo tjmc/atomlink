@@ -17,6 +17,7 @@ object InnerFrameParser {
         val remoteIdConfig: RemoteIdConfigLite? = null,
         val rcSticks: RCStickValuesLite? = null,
         val flightRevLog: FlightRevLogLite? = null,
+        val gimbal: GimbalStateLite? = null,
     )
 
     fun parse(outerType: Int, data: ByteArray, onUpdate: (PartialTelemetryUpdate) -> Unit) {
@@ -94,6 +95,9 @@ object InnerFrameParser {
             msgId == 0x0206 || msgId == 0x0207 -> parseFlightRevLog(payload)?.let {
                 PartialTelemetryUpdate(flightRevLog = it)
             }
+            msgId == 0x020E || msgId == 0x0E02 -> parseGimbalState(payload)?.let {
+                PartialTelemetryUpdate(gimbal = it)
+            }
             else -> null
         }
     }
@@ -107,6 +111,7 @@ object InnerFrameParser {
             0x0215 -> parseWaypointProgress(payload)?.let { PartialTelemetryUpdate(waypointProgress = it) }
             0x1200 -> routeMediaAckPayload(payload)
             0x0301 -> parseWaypointTaskAck(payload)?.let { PartialTelemetryUpdate(waypointTaskAck = it) }
+            0x020E, 0x0E02 -> parseGimbalState(payload)?.let { PartialTelemetryUpdate(gimbal = it) }
             else -> null
         }
     }
@@ -180,6 +185,23 @@ object InnerFrameParser {
             longitudeDeg = longitudeDeg,
             pitchDeg = pitchDeg,
             rollDeg = rollDeg,
+        )
+    }
+
+    // Gimbal state (msg_id 526, 0x020E BE, 23B payload). Mirrors parser.py:GimbalState.
+    // 3x int16 angles (deg*100), 3x float32 angular speeds (deg/s), uint16 error/status.
+    private fun parseGimbalState(data: ByteArray): GimbalStateLite? {
+        if (data.size < 20) {
+            return null
+        }
+        return GimbalStateLite(
+            roll = data.i16le(0) / 100.0,
+            pitch = data.i16le(2) / 100.0,
+            yaw = data.i16le(4) / 100.0,
+            rollSpeed = data.f32le(6),
+            pitchSpeed = data.f32le(10),
+            yawSpeed = data.f32le(14),
+            errorStatus = data.u16le(18),
         )
     }
 

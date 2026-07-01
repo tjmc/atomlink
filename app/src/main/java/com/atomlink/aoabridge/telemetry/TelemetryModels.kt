@@ -47,6 +47,18 @@ data class FlightRevLogLite(
     val escCurrentA: List<Float> = emptyList(),
 )
 
+// Gimbal state (msg_id 526, 0x020E BE, 23B payload). Mirrors parser.py:GimbalState.
+// Angles in degrees; angular speeds in deg/s.
+data class GimbalStateLite(
+    val roll: Double = 0.0,
+    val pitch: Double = 0.0,
+    val yaw: Double = 0.0,
+    val rollSpeed: Float = 0f,
+    val pitchSpeed: Float = 0f,
+    val yawSpeed: Float = 0f,
+    val errorStatus: Int = 0,
+)
+
 data class RCStickValuesLite(
     val leftUd: Int = 0,
     val leftLr: Int = 0,
@@ -146,6 +158,7 @@ data class TelemetrySnapshotLite(
     val remoteIdConfig: RemoteIdConfigLite? = null,
     val rcSticks: RCStickValuesLite? = null,
     val flightRevLog: FlightRevLogLite? = null,
+    val gimbal: GimbalStateLite? = null,
     val lastUpdatedAtMs: Long,
 ) {
     fun toDisplayText(): String {

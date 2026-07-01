@@ -237,6 +237,51 @@ class InnerFrameParserTest {
             updates.all { it.rcSticks == null })
     }
 
+    @Test
+    fun parseGimbalStateFromSlinkFrame() {
+        val payload = gimbalPayload(
+            rollDeg = 12.34, pitchDeg = -5.0, yawDeg = 90.0,
+            rollSpeed = 1.5f, pitchSpeed = -2.0f, yawSpeed = 3.0f, errorStatus = 0,
+        )
+        val update = parseSingle(buildSlinkFrame(0x020E, payload), outerType = 0x14)
+        val gimbal = update.gimbal
+        assertNotNull(gimbal)
+        assertEquals(12.34, gimbal!!.roll, 0.01)
+        assertEquals(-5.0, gimbal.pitch, 0.01)
+        assertEquals(90.0, gimbal.yaw, 0.01)
+        assertEquals(1.5f, gimbal.rollSpeed, 0.001f)
+        assertEquals(-2.0f, gimbal.pitchSpeed, 0.001f)
+        assertEquals(3.0f, gimbal.yawSpeed, 0.001f)
+        assertEquals(0, gimbal.errorStatus)
+    }
+
+    @Test
+    fun parseGimbalStateFromFeFrame() {
+        val payload = gimbalPayload(
+            rollDeg = 0.0, pitchDeg = -30.0, yawDeg = 0.0,
+            rollSpeed = 0f, pitchSpeed = 0f, yawSpeed = 0f, errorStatus = 1,
+        )
+        val update = parseSingle(buildFeFrame(0x020E, payload), outerType = 0x14)
+        val gimbal = update.gimbal
+        assertNotNull(gimbal)
+        assertEquals(-30.0, gimbal!!.pitch, 0.01)
+        assertEquals(1, gimbal.errorStatus)
+    }
+
+    private fun gimbalPayload(
+        rollDeg: Double, pitchDeg: Double, yawDeg: Double,
+        rollSpeed: Float, pitchSpeed: Float, yawSpeed: Float, errorStatus: Int,
+    ): ByteArray =
+        ByteBuffer.allocate(23).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(0, Math.round(rollDeg * 100).toShort())
+            .putShort(2, Math.round(pitchDeg * 100).toShort())
+            .putShort(4, Math.round(yawDeg * 100).toShort())
+            .putFloat(6, rollSpeed)
+            .putFloat(10, pitchSpeed)
+            .putFloat(14, yawSpeed)
+            .putShort(18, errorStatus.toShort())
+            .array()
+
     private fun rcStickPayload(
         leftUd: Int, leftLr: Int, rightUd: Int,
         rightLr: Int, leftWheel: Int, rightWheel: Int,

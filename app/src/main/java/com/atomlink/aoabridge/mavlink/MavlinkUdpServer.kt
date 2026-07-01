@@ -6,6 +6,7 @@ import com.atomlink.aoabridge.mission.MissionMavlinkResponder
 import com.atomlink.aoabridge.telemetry.BatteryDataLite
 import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.GeoTelemetryLite
+import com.atomlink.aoabridge.telemetry.GimbalStateLite
 import com.atomlink.aoabridge.telemetry.GpsTelemetryLite
 import com.atomlink.aoabridge.telemetry.FlightRevLogLite
 import com.atomlink.aoabridge.telemetry.RCStickValuesLite
@@ -25,7 +26,10 @@ import com.divpundir.mavlink.definitions.common.CameraInformation
 import com.divpundir.mavlink.definitions.common.CameraMode
 import com.divpundir.mavlink.definitions.common.CameraSettings
 import com.divpundir.mavlink.definitions.common.CommandAck
+import com.divpundir.mavlink.definitions.common.GimbalDeviceAttitudeStatus
 import com.divpundir.mavlink.definitions.common.GimbalDeviceCapFlags
+import com.divpundir.mavlink.definitions.common.GimbalDeviceErrorFlags
+import com.divpundir.mavlink.definitions.common.GimbalDeviceFlags
 import com.divpundir.mavlink.definitions.common.GimbalDeviceInformation
 import com.divpundir.mavlink.definitions.common.GimbalManagerCapFlags
 import com.divpundir.mavlink.definitions.common.GimbalManagerFlags
@@ -447,7 +451,7 @@ class MavlinkUdpServer(
         }
         sendUnsignedV2Locked(connection, heartbeat)
         sendOpenDroneIdStatusLocked(connection, telemetryPresent)
-        sendGimbalAndCameraHeartbeatsLocked(connection)
+        sendGimbalAndCameraHeartbeatsLocked(connection, snapshot?.gimbal)
     }
 
     private fun effectiveArmedLocked(flightState: FlightStateLite?): Boolean {
@@ -478,7 +482,7 @@ class MavlinkUdpServer(
         return null
     }
 
-    private fun sendGimbalAndCameraHeartbeatsLocked(connection: MavConnection) {
+    private fun sendGimbalAndCameraHeartbeatsLocked(connection: MavConnection, gimbal: GimbalStateLite? = null) {
         sendUnsignedV2Locked(
             connection,
             systemId = SYSTEM_ID,
@@ -492,6 +496,17 @@ class MavlinkUdpServer(
                 mavlinkVersion = 3u
             },
         )
+        // GIMBAL_DEVICE_ATTITUDE_STATUS (285) is what makes QGC actually instantiate
+        // the gimbal (and show its controls). Mirrors Python emit_gimbal_device_attitude_status,
+        // which is skipped when no gimbal telemetry is present.
+        gimbal?.let {
+            sendUnsignedV2Locked(
+                connection,
+                systemId = SYSTEM_ID,
+                componentId = GIMBAL_COMPONENT_ID,
+                message = buildGimbalDeviceAttitudeStatus(it),
+            )
+        }
         sendUnsignedV2Locked(
             connection,
             systemId = SYSTEM_ID,
@@ -943,6 +958,49 @@ class MavlinkUdpServer(
             yawMax = 0f
             gimbalDeviceId = 1.toUByte()
         }
+    }
+
+    // -- GIMBAL_DEVICE_ATTITUDE_STATUS --
+    private fun buildGimbalDeviceAttitudeStatus(gimbal: GimbalStateLite): GimbalDeviceAttitudeStatus {
+        val failure = if (gimbal.errorStatus != 0) {
+            listOf(GimbalDeviceErrorFlags.AT_PITCH_LIMIT).wrap()
+        } else {
+            emptyList<GimbalDeviceErrorFlags>().wrap()
+        }
+        return GimbalDeviceAttitudeStatus {
+            targetSystem = 0.toUByte()
+            targetComponent = 0.toUByte()
+            timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
+            flags = listOf(GimbalDeviceFlags.YAW_IN_VEHICLE_FRAME).wrap()
+            q = eulerToQuaternion(gimbal.roll, gimbal.pitch, gimbal.yaw)
+            angularVelocityX = Math.toRadians(gimbal.rollSpeed.toDouble()).toFloat()
+            angularVelocityY = Math.toRadians(gimbal.pitchSpeed.toDouble()).toFloat()
+            angularVelocityZ = Math.toRadians(gimbal.yawSpeed.toDouble()).toFloat()
+            failureFlags = failure
+            deltaYaw = 0f
+            deltaYawVelocity = 0f
+            gimbalDeviceId = 1.toUByte()
+        }
+    }
+
+    // Euler angles (degrees) -> MAVLink quaternion order [w, x, y, z].
+    // Mirrors Python tx.py:_euler_to_quaternion.
+    private fun eulerToQuaternion(rollDeg: Double, pitchDeg: Double, yawDeg: Double): List<Float> {
+        val roll = Math.toRadians(rollDeg) * 0.5
+        val pitch = Math.toRadians(pitchDeg) * 0.5
+        val yaw = Math.toRadians(yawDeg) * 0.5
+        val cr = Math.cos(roll)
+        val sr = Math.sin(roll)
+        val cp = Math.cos(pitch)
+        val sp = Math.sin(pitch)
+        val cy = Math.cos(yaw)
+        val sy = Math.sin(yaw)
+        return listOf(
+            (cr * cp * cy + sr * sp * sy).toFloat(),
+            (sr * cp * cy - cr * sp * sy).toFloat(),
+            (cr * sp * cy + sr * cp * sy).toFloat(),
+            (cr * cp * sy - sr * sp * cy).toFloat(),
+        )
     }
 
     // -- GIMBAL_MANAGER_STATUS --

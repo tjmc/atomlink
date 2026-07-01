@@ -18,6 +18,7 @@ class TelemetryObserver(
     private var remoteIdConfig: RemoteIdConfigLite? = null
     private var rcSticks: RCStickValuesLite? = null
     private var flightRevLog: FlightRevLogLite? = null
+    private var gimbal: GimbalStateLite? = null
     private var lastBroadcastAtMs: Long = 0L
 
     fun reset() {
@@ -32,6 +33,7 @@ class TelemetryObserver(
         remoteIdConfig = null
         rcSticks = null
         flightRevLog = null
+        gimbal = null
         lastBroadcastAtMs = 0L
     }
 
@@ -86,6 +88,10 @@ class TelemetryObserver(
                 flightRevLog = it
                 changed = true
             }
+            update.gimbal?.let {
+                gimbal = it
+                changed = true
+            }
         }
 
         if (!changed) {
@@ -109,6 +115,7 @@ class TelemetryObserver(
                     remoteIdConfig = remoteIdConfig,
                     rcSticks = rcSticks,
                     flightRevLog = flightRevLog,
+                    gimbal = gimbal,
                     lastUpdatedAtMs = now,
                 )
             )
