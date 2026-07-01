@@ -210,6 +210,9 @@ class AoABridgeService : Service(), UsbSessionListener {
                     val wpnavSpeedCmS = sharedCompatibilityParameters.currentValue("WPNAV_SPEED") ?: 0f
                     if (wpnavSpeedCmS > 0f) wpnavSpeedCmS / 100.0 else 0.0
                 },
+                onMissionPaused = {
+                    mavlinkServer?.resetMissionProgress()
+                },
             )
             remoteIdManager = RemoteIdManager(
                 sendFrame = { frame -> usbTxQueue?.offer(frame, "remote_id") == true },

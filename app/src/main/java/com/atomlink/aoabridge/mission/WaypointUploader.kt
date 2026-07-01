@@ -248,6 +248,9 @@ class WaypointUploader(
     override fun stopRecordVideo(): Boolean =
         frameSender.sendFrame(WaypointProtocol.buildRecordVideoFrame(start = false))
 
+    override fun lastWaypointIndex(): Int? =
+        telemetryLatch?.latestProgress?.wpIndex
+
     private fun MissionTelemetryLatch.MissionStartConfirmation.Source.toLogSource(): String = when (this) {
         MissionTelemetryLatch.MissionStartConfirmation.Source.TASK_ACK -> "task_ack"
         MissionTelemetryLatch.MissionStartConfirmation.Source.TASK_ACK_REJECTED -> "task_ack_rejected"

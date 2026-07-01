@@ -119,6 +119,8 @@ class MissionTelemetryLatch {
 
     fun flightStateVersion(): Long = lock.withLock { flightStateVersion }
 
+    fun latestProgress(): WaypointProgressLite? = lock.withLock { latestProgress }
+
     fun missionStartBaseline(): MissionStartBaseline = lock.withLock {
         MissionStartBaseline(
             taskAckVersion = taskAckVersion,

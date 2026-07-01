@@ -91,6 +91,12 @@ interface MissionUploader {
     fun startRecordVideo(): Boolean
 
     fun stopRecordVideo(): Boolean
+
+    /**
+     * Return the last observed waypoint index from telemetry, or null if
+     * no progress has been seen. Used by pause to save the resume index.
+     */
+    fun lastWaypointIndex(): Int?
 }
 
 class MissionProtocolHandler(
@@ -101,6 +107,12 @@ class MissionProtocolHandler(
     private val onCustomModeOverride: (customMode: UInt?, durationMs: Long) -> Unit = { _, _ -> },
     private val onArmedOverride: (armed: Boolean?, durationMs: Long) -> Unit = { _, _ -> },
     private val defaultCruiseSpeedMsProvider: () -> Double = { 0.0 },
+    /**
+     * Called when a mission is paused (via DO_PAUSE_CONTINUE or
+     * DO_SET_MISSION_CURRENT with reset=1). Resets the MissionProgressTracker
+     * in MavlinkUdpServer so a paused mission does not emit spurious completion.
+     */
+    private val onMissionPaused: () -> Unit = {},
 ) {
     private val lock = Any()
 
@@ -114,6 +126,10 @@ class MissionProtocolHandler(
 
     private var storedMissionItems: List<MissionItemIntLite> = emptyList()
     private var storedMissionId = 0L
+
+    // Pause/resume state — guarded by lock
+    private var pausedMission = false
+    private var resumeStartIndex = 0
 
     companion object {
         private const val COPTER_MODE_AUTO = 3
@@ -382,6 +398,28 @@ class MissionProtocolHandler(
                 onStatus("PREFLIGHT_CALIBRATION acknowledged (no-op)")
                 responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.PREFLIGHT_CALIBRATION, MavResult.ACCEPTED)
             }
+            MavCmd.DO_SET_MISSION_CURRENT -> {
+                // param1 = requested wp index, param2 = reset flag
+                // Mirrors Python oracle: param1 is ignored; reset=1 → pause, else no-op ACK.
+                val reset = param2
+                if (reset >= 0.5f) {
+                    handleMissionPause(frame, responder, MavCmd.DO_SET_MISSION_CURRENT)
+                } else {
+                    onStatus("DO_SET_MISSION_CURRENT acknowledged (no-op on this drone)")
+                    responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.DO_SET_MISSION_CURRENT, MavResult.ACCEPTED)
+                }
+            }
+            MavCmd.DO_PAUSE_CONTINUE -> {
+                // param1 = 0 → pause, 1 → resume
+                // Mirrors Python oracle: pause stops mission and saves resume index;
+                // resume restarts mission from saved index.
+                val pause = param1
+                if (pause < 0.5f) {
+                    handleMissionPause(frame, responder, MavCmd.DO_PAUSE_CONTINUE)
+                } else {
+                    handleMissionResume(frame, responder, MavCmd.DO_PAUSE_CONTINUE)
+                }
+            }
             else -> Unit
         }
     }
@@ -483,6 +521,91 @@ class MissionProtocolHandler(
             onStatus("Camera stop accepted")
             responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
         }
+    }
+
+    // ── Mission pause / resume ──────────────────────────────────────────
+
+    /**
+     * Handle mission pause. Mirrors Python _do_mission_pause:
+     * - stop mission (send Potensic stop frame)
+     * - disable camera trigger
+     * - save resume index from telemetry
+     * - always ACK accepted (even if no active mission)
+     */
+    private fun handleMissionPause(
+        frame: MavFrame<out MavMessage<*>>,
+        responder: MissionMavlinkResponder,
+        ackCommand: MavCmd,
+    ) {
+        val uploader = uploaderProvider()
+        if (uploader == null) {
+            onStatus("Mission pause rejected: uploader unavailable")
+            responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.DENIED)
+            return
+        }
+
+        synchronized(lock) {
+            // Invalidate any in-flight start thread
+            startInProgress = false
+            startToken += 1L
+
+            val missionId = storedMissionId
+            val resumeIndex = uploader.lastWaypointIndex()?.coerceAtLeast(0) ?: 0
+            pausedMission = true
+            resumeStartIndex = resumeIndex
+
+            // Stop mission only if one exists
+            if (missionId != 0L) {
+                uploader.stopMission(missionId)
+            }
+            // Always try to disable camera trigger
+            uploader.disableCameraTrigger()
+
+            onStatus("Mission paused (resume_index=$resumeIndex)")
+            onMissionPaused()
+            responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.ACCEPTED)
+        }
+    }
+
+    /**
+     * Handle mission resume. Mirrors Python _do_mission_resume:
+     * - restart mission from saved resume index (or 0 if not paused)
+     * - reject if upload/start in progress
+     * - armed gating deferred (see plan notes)
+     */
+    private fun handleMissionResume(
+        frame: MavFrame<out MavMessage<*>>,
+        responder: MissionMavlinkResponder,
+        ackCommand: MavCmd,
+    ) {
+        val startIndex: Int
+        synchronized(lock) {
+            if (uploadInProgress) {
+                onStatus("Mission resume rejected: upload in progress")
+                responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.TEMPORARILY_REJECTED)
+                return
+            }
+            if (startInProgress) {
+                onStatus("Mission resume rejected: start already in progress")
+                responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.TEMPORARILY_REJECTED)
+                return
+            }
+            if (storedMissionId == 0L) {
+                onStatus("Mission resume rejected: no stored mission")
+                responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.DENIED)
+                return
+            }
+            startIndex = if (pausedMission) resumeStartIndex else 0
+            pausedMission = false
+        }
+
+        beginMissionStart(
+            frame = frame,
+            responder = responder,
+            ackCommand = ackCommand,
+            startIndex = startIndex,
+            statusPrefix = "DO_PAUSE_CONTINUE RESUME",
+        )
     }
 
     private fun handleArmDisarm(

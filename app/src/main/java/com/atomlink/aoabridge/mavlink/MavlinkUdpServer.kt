@@ -192,6 +192,16 @@ class MavlinkUdpServer(
         }
     }
 
+    /**
+     * Reset the MissionProgressTracker so a paused mission does not emit
+     * a spurious completion on timeout.
+     */
+    fun resetMissionProgress() {
+        synchronized(lock) {
+            missionProgressTracker.reset()
+        }
+    }
+
     private fun stopLocked() {
         running = false
         receiverThread?.interrupt()
@@ -892,6 +902,12 @@ class MavlinkUdpServer(
             snap.battery?.let { sendUnsignedV2Locked(conn, buildBatteryStatusCells(it, gps = snap.gps, chid = 0)) }
         }
 
+        // BATTERY_STATUS for RC (remote controller) battery (~1 Hz, chid=1)
+        telemetryScheduler.register("rc_battery_status", 1000,
+            guard = { it.gps != null && it.gps!!.remoteVoltage > 0 }) { conn, snap ->
+            snap.gps?.let { sendUnsignedV2Locked(conn, buildRcBatteryStatus(it, chid = 1)) }
+        }
+
         // SCALED_IMU (~10 Hz) — gyro + compass from geo frame, zero accelerometer
         telemetryScheduler.register("scaled_imu", 100,
             guard = { it.geo != null }) { conn, snap ->
@@ -1258,6 +1274,24 @@ class MavlinkUdpServer(
             currentConsumed = -1
             energyConsumed = -1
             batteryRemaining = remaining.toByte()
+        }
+    }
+
+    // -- BATTERY_STATUS for RC (remote controller) --
+    // Mirrors tx.py:emit_rc_battery_status.
+    // Only voltage is available (1S LiPo, ~4.0-4.2V); no current, no percentage.
+    private fun buildRcBatteryStatus(gps: GpsTelemetryLite, chid: Int): BatteryStatus {
+        val voltageMv = (gps.remoteVoltage * 1000).roundToInt()
+        return BatteryStatus {
+            id = chid.toUByte()
+            batteryFunction = MavBatteryFunction.UNKNOWN.wrap()
+            type = MavBatteryType.UNKNOWN.wrap()
+            temperature = 32767.toShort() // INT16_MAX = unknown
+            voltages = listOf(voltageMv.toUShort()) + List(9) { 0xFFFF.toUShort() }
+            currentBattery = (-1).toShort() // unknown
+            currentConsumed = -1
+            energyConsumed = -1
+            batteryRemaining = (-1).toByte() // unknown
         }
     }
 
