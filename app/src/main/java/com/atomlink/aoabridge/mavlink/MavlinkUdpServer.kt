@@ -48,6 +48,7 @@ import com.divpundir.mavlink.definitions.common.MavSensorOrientation
 import com.divpundir.mavlink.definitions.ardupilotmega.EscTelemetry1To4
 import com.divpundir.mavlink.definitions.common.RcChannels
 import com.divpundir.mavlink.definitions.common.ScaledImu
+import com.divpundir.mavlink.definitions.common.CommandInt
 import com.divpundir.mavlink.definitions.common.CommandLong
 import com.divpundir.mavlink.definitions.common.FileTransferProtocol
 import com.divpundir.mavlink.definitions.common.ExtendedSysState
@@ -661,7 +662,18 @@ class MavlinkUdpServer(
 
     private fun handleBuiltinFrameLocked(connection: MavConnection, frame: MavFrame<out MavMessage<*>>): Boolean =
         when (val message = frame.message) {
-            is CommandLong -> handleBuiltinCommandLongLocked(connection, frame, message)
+            is CommandLong -> handleBuiltinCommandLocked(
+                connection, frame,
+                message.targetSystem, message.targetComponent,
+                message.command.entry,
+                message.param1, message.param2, message.param3,
+            )
+            is CommandInt -> handleBuiltinCommandLocked(
+                connection, frame,
+                message.targetSystem, message.targetComponent,
+                message.command.entry,
+                message.param1, message.param2, message.param3,
+            )
             is ParamRequestList -> handleParamRequestListLocked(connection, message)
             is ParamRequestRead -> handleParamRequestReadLocked(connection, message)
             is ParamSet -> handleParamSetLocked(connection, message)
@@ -669,26 +681,33 @@ class MavlinkUdpServer(
             else -> false
         }
 
-    private fun handleBuiltinCommandLongLocked(
+    // Shared dispatch for COMMAND_LONG and COMMAND_INT.
+    // Mirrors Python oracle: _handle_command_int delegates to _handle_command_long.
+    private fun handleBuiltinCommandLocked(
         connection: MavConnection,
         frame: MavFrame<out MavMessage<*>>,
-        message: CommandLong,
+        targetSystem: UByte,
+        targetComponent: UByte,
+        command: MavCmd?,
+        param1: Float,
+        param2: Float,
+        param3: Float,
     ): Boolean {
         // Gate on owned components (autopilot/camera/gimbal), not just COMPONENT_ID.
         // QGC addresses camera commands to comp 180 and gimbal commands to comp 187
         // once it discovers those components from their heartbeats. Python's
         // _handle_command_long only checks target_system; we additionally accept the
         // specific component IDs this server emits heartbeats for.
-        if (!isForOwnedComponent(message.targetSystem, message.targetComponent)) {
+        if (!isForOwnedComponent(targetSystem, targetComponent)) {
             return false
         }
-        return when (message.command.entry) {
+        return when (command) {
             MavCmd.REQUEST_MESSAGE -> {
-                handleRequestMessageLocked(connection, frame, message.param1.toInt())
+                handleRequestMessageLocked(connection, frame, param1.toInt())
                 true
             }
             MavCmd.SET_MESSAGE_INTERVAL -> {
-                val requestedMsg = message.param1.toInt()
+                val requestedMsg = param1.toInt()
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_MESSAGE_INTERVAL, MavResult.ACCEPTED)
                 // Emit one-shot discovery messages QGC probes for (mirrors Python oracle)
                 when (requestedMsg) {
@@ -705,8 +724,8 @@ class MavlinkUdpServer(
                 true
             }
             MavCmd.SET_CAMERA_ZOOM -> {
-                val zoomType = message.param1.toInt()
-                val zoomValue = message.param2
+                val zoomType = param1.toInt()
+                val zoomValue = param2
                 // param1: 0=focus, 1=relative, 2=position, 3=optical, 4=digital
                 // Python oracle accepts zoom and stores _camera_zoom_level
                 cameraZoomLevel = zoomValue
@@ -716,7 +735,7 @@ class MavlinkUdpServer(
                 true
             }
             MavCmd.SET_CAMERA_MODE -> {
-                val mode = message.param1.toInt()
+                val mode = param1.toInt()
                 val modeEntry = CameraMode.entries.firstOrNull { it.value == mode.toUInt() }
                 if (modeEntry == null) {
                     sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.UNSUPPORTED, CAMERA_COMPONENT_ID)
@@ -743,13 +762,13 @@ class MavlinkUdpServer(
                 true
             }
             MavCmd.VIDEO_START_STREAMING -> {
-                val streamId = message.param1.toInt()
+                val streamId = param1.toInt()
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_STREAMING, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                 println("[MAVLink] COMMAND: video start streaming (id=$streamId)")
                 true
             }
             MavCmd.VIDEO_STOP_STREAMING -> {
-                val streamId = message.param1.toInt()
+                val streamId = param1.toInt()
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_STOP_STREAMING, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                 println("[MAVLink] COMMAND: video stop streaming (id=$streamId)")
                 true
@@ -760,8 +779,8 @@ class MavlinkUdpServer(
                 // param5 = gimbal device id (0=all)
                 // Python oracle maps pitch to ch5 PWM; Android defers actual control
                 // until RC stick TX path is available.
-                val pitch = message.param1
-                val pitchRate = message.param3
+                val pitch = param1
+                val pitchRate = param3
                 println("[MAVLink] COMMAND: gimbal pitch=$pitch pitch_rate=$pitchRate (ACK only, control deferred)")
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.DO_GIMBAL_MANAGER_PITCHYAW, MavResult.ACCEPTED, GIMBAL_COMPONENT_ID)
                 true

@@ -2,6 +2,7 @@ package com.atomlink.aoabridge.mission
 
 import com.divpundir.mavlink.api.MavFrame
 import com.divpundir.mavlink.api.MavMessage
+import com.divpundir.mavlink.definitions.common.CommandInt
 import com.divpundir.mavlink.definitions.common.CommandLong
 import com.divpundir.mavlink.definitions.common.MavCmd
 import com.divpundir.mavlink.definitions.common.MavMissionResult
@@ -135,7 +136,8 @@ class MissionProtocolHandler(
             is MissionRequestList -> handleMissionRequestList(frame, message, responder)
             is MissionRequestInt -> handleMissionRequest(frame, message.seq.toInt(), responder)
             is MissionRequest -> handleMissionRequest(frame, message.seq.toInt(), responder)
-            is CommandLong -> handleCommandLong(frame, message, responder)
+            is CommandLong -> handleCommand(frame, responder, message.targetSystem, message.command.entry, message.param1, message.param2, message.param3)
+            is CommandInt -> handleCommand(frame, responder, message.targetSystem, message.command.entry, message.param1, message.param2, message.param3)
         }
     }
 
@@ -327,30 +329,36 @@ class MissionProtocolHandler(
         responder.sendMissionItemInt(frame.systemId, frame.componentId, item, MavMissionType.MISSION)
     }
 
-    private fun handleCommandLong(
+    // Shared dispatch for COMMAND_LONG and COMMAND_INT.
+    // Mirrors Python oracle: _handle_command_int delegates to _handle_command_long.
+    private fun handleCommand(
         frame: MavFrame<out MavMessage<*>>,
-        message: CommandLong,
         responder: MissionMavlinkResponder,
+        targetSystem: UByte,
+        command: MavCmd?,
+        param1: Float,
+        param2: Float,
+        param3: Float,
     ) {
-        if (!isForLocalTarget(message.targetSystem)) {
+        if (!isForLocalTarget(targetSystem)) {
             return
         }
-        when (message.command.entry) {
+        when (command) {
             MavCmd.MISSION_START -> beginMissionStart(
                 frame = frame,
                 responder = responder,
                 ackCommand = MavCmd.MISSION_START,
-                startIndex = message.param1.toInt().coerceAtLeast(0),
+                startIndex = param1.toInt().coerceAtLeast(0),
                 statusPrefix = "MISSION_START",
             )
-            MavCmd.DO_SET_MODE -> handleDoSetMode(frame, message, responder)
-            MavCmd.COMPONENT_ARM_DISARM -> handleArmDisarm(frame, message, responder)
+            MavCmd.DO_SET_MODE -> handleDoSetMode(frame, responder, param2)
+            MavCmd.COMPONENT_ARM_DISARM -> handleArmDisarm(frame, responder, param1)
             MavCmd.NAV_TAKEOFF -> handleSimpleFlightCommand(frame, responder, MavCmd.NAV_TAKEOFF, "TAKEOFF") { it.takeoff() }
             MavCmd.NAV_LAND -> handleSimpleFlightCommand(frame, responder, MavCmd.NAV_LAND, "LAND") { it.land() }
             MavCmd.NAV_RETURN_TO_LAUNCH -> handleSimpleFlightCommand(frame, responder, MavCmd.NAV_RETURN_TO_LAUNCH, "RTL") { it.returnToHome() }
-            MavCmd.IMAGE_START_CAPTURE -> handleCameraCaptureCommand(frame, responder, message)
+            MavCmd.IMAGE_START_CAPTURE -> handleCameraCaptureCommand(frame, responder, command, param2, param3)
             MavCmd.IMAGE_STOP_CAPTURE -> handleCameraStopCommand(frame, responder, MavCmd.IMAGE_STOP_CAPTURE)
-            MavCmd.VIDEO_START_CAPTURE -> handleCameraCaptureCommand(frame, responder, message)
+            MavCmd.VIDEO_START_CAPTURE -> handleCameraCaptureCommand(frame, responder, command, param2, param3)
             MavCmd.VIDEO_STOP_CAPTURE -> handleCameraStopCommand(frame, responder, MavCmd.VIDEO_STOP_CAPTURE)
             else -> Unit
         }
@@ -381,12 +389,13 @@ class MissionProtocolHandler(
     private fun handleCameraCaptureCommand(
         frame: MavFrame<out MavMessage<*>>,
         responder: MissionMavlinkResponder,
-        message: CommandLong,
+        command: MavCmd,
+        param2: Float,
+        param3: Float,
     ) {
-        val command = message.command.entry!!
         val isImage = command == MavCmd.IMAGE_START_CAPTURE
-        val intervalS = if (isImage) message.param2 else 0f
-        val totalImages = if (isImage) message.param3 else 0f
+        val intervalS = if (isImage) param2 else 0f
+        val totalImages = if (isImage) param3 else 0f
 
         // Python oracle: burst capture (total_images > 1) is unsupported
         if (isImage && java.lang.Float.isFinite(totalImages) && totalImages > 1f) {
@@ -456,10 +465,10 @@ class MissionProtocolHandler(
 
     private fun handleArmDisarm(
         frame: MavFrame<out MavMessage<*>>,
-        message: CommandLong,
         responder: MissionMavlinkResponder,
+        param1: Float,
     ) {
-        val arm = message.param1 >= 0.5f
+        val arm = param1 >= 0.5f
         if (arm) {
             onArmedOverride(true, ARMED_OVERRIDE_ARM_MS)
             onStatus("ARM acknowledged (RC-controlled, faking armed state)")
@@ -472,10 +481,10 @@ class MissionProtocolHandler(
 
     private fun handleDoSetMode(
         frame: MavFrame<out MavMessage<*>>,
-        message: CommandLong,
         responder: MissionMavlinkResponder,
+        param2: Float,
     ) {
-        val customMode = message.param2.toInt()
+        val customMode = param2.toInt()
         when (customMode) {
             COPTER_MODE_GUIDED -> {
                 onCustomModeOverride(COPTER_MODE_GUIDED.toUInt(), MODE_OVERRIDE_GUIDED_MS)
