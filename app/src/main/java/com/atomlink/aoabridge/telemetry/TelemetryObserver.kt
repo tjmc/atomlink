@@ -10,11 +10,14 @@ class TelemetryObserver(
     private var geo: GeoTelemetryLite? = null
     private var battery: BatteryDataLite? = null
     private var flightState: FlightStateLite? = null
+    private var flightStateUpdatedAtMs: Long = 0L
     private var flightSettings: FlightSettingsLite? = null
     private var waypointHeadAck: WaypointHeadAckLite? = null
     private var waypointDataAck: WaypointDataAckLite? = null
     private var waypointTaskAck: WaypointTaskAckLite? = null
+    private var waypointTaskAckUpdatedAtMs: Long = 0L
     private var waypointProgress: WaypointProgressLite? = null
+    private var waypointProgressUpdatedAtMs: Long = 0L
     private var remoteIdConfig: RemoteIdConfigLite? = null
     private var rcSticks: RCStickValuesLite? = null
     private var flightRevLog: FlightRevLogLite? = null
@@ -24,12 +27,16 @@ class TelemetryObserver(
     fun reset() {
         gps = null
         geo = null
+        battery = null
         flightState = null
+        flightStateUpdatedAtMs = 0L
         flightSettings = null
         waypointHeadAck = null
         waypointDataAck = null
         waypointTaskAck = null
+        waypointTaskAckUpdatedAtMs = 0L
         waypointProgress = null
+        waypointProgressUpdatedAtMs = 0L
         remoteIdConfig = null
         rcSticks = null
         flightRevLog = null
@@ -39,6 +46,7 @@ class TelemetryObserver(
 
     fun onAoAFrame(outerType: Int, payload: ByteArray) {
         var changed = false
+        val frameUpdatedAtMs = SystemClock.elapsedRealtime()
         InnerFrameParser.parse(outerType, payload) { update ->
             update.gps?.let {
                 gps = it
@@ -54,6 +62,7 @@ class TelemetryObserver(
             }
             update.flightState?.let {
                 flightState = it
+                flightStateUpdatedAtMs = frameUpdatedAtMs
                 changed = true
             }
             update.flightSettings?.let {
@@ -70,10 +79,12 @@ class TelemetryObserver(
             }
             update.waypointTaskAck?.let {
                 waypointTaskAck = it
+                waypointTaskAckUpdatedAtMs = frameUpdatedAtMs
                 changed = true
             }
             update.waypointProgress?.let {
                 waypointProgress = it
+                waypointProgressUpdatedAtMs = frameUpdatedAtMs
                 changed = true
             }
             update.remoteIdConfig?.let {
@@ -116,6 +127,9 @@ class TelemetryObserver(
                     rcSticks = rcSticks,
                     flightRevLog = flightRevLog,
                     gimbal = gimbal,
+                    flightStateUpdatedAtMs = flightStateUpdatedAtMs,
+                    waypointTaskAckUpdatedAtMs = waypointTaskAckUpdatedAtMs,
+                    waypointProgressUpdatedAtMs = waypointProgressUpdatedAtMs,
                     lastUpdatedAtMs = now,
                 )
             )

@@ -32,11 +32,13 @@ class MissionProgressTracker {
     private var phase: Phase = Phase.IDLE
     private var lastProgress: WaypointProgressLite? = null
     private var pendingCompletionAtMs: Long = 0L
+    private var pendingStopAckBaselineAtMs: Long = 0L
+    private var pendingFlightStateBaselineAtMs: Long = 0L
 
     fun reset() {
         phase = Phase.IDLE
         lastProgress = null
-        pendingCompletionAtMs = 0L
+        clearPendingCompletion()
     }
 
     fun onSnapshot(snapshot: TelemetrySnapshotLite): Event? {
@@ -71,22 +73,17 @@ class MissionProgressTracker {
                 val itemReachedSeq = if (previous == null || progress.wpIndex != previous.wpIndex) progress.wpIndex else null
                 lastProgress = progress
                 if (isFinalWaypointCandidate(progress)) {
-                    val completionSource = completionSource(snapshot)
-                    if (completionSource != null) {
-                        phase = Phase.COMPLETE
-                        pendingCompletionAtMs = 0L
-                        return Event(
-                            progress = progress,
-                            missionState = MissionState.COMPLETE,
-                            itemReachedSeq = itemReachedSeq,
-                            completionSource = completionSource,
-                        )
-                    }
+                    // Mirror Python oracle semantics: reaching the final-waypoint
+                    // candidate only latches completion-pending. Corroboration from
+                    // waypoint_mode exit / stop ACK must come from *newer* telemetry,
+                    // not the same snapshot, or stale state can mark completion early.
                     phase = Phase.COMPLETION_PENDING
                     pendingCompletionAtMs = snapshot.lastUpdatedAtMs
+                    pendingStopAckBaselineAtMs = snapshot.waypointTaskAckUpdatedAtMs
+                    pendingFlightStateBaselineAtMs = snapshot.flightStateUpdatedAtMs
                 } else {
                     phase = Phase.ACTIVE
-                    pendingCompletionAtMs = 0L
+                    clearPendingCompletion()
                 }
                 return Event(progress = progress, missionState = MissionState.ACTIVE, itemReachedSeq = itemReachedSeq)
             }
@@ -97,7 +94,7 @@ class MissionProgressTracker {
             if (completionSource != null) {
                 val current = lastProgress ?: return null
                 phase = Phase.COMPLETE
-                pendingCompletionAtMs = 0L
+                clearPendingCompletion()
                 return Event(
                     progress = current,
                     missionState = MissionState.COMPLETE,
@@ -110,17 +107,16 @@ class MissionProgressTracker {
         return null
     }
 
-    fun onTick(snapshot: TelemetrySnapshotLite?): Event? {
+    fun onTick(nowElapsedMs: Long): Event? {
         if (phase != Phase.COMPLETION_PENDING) {
             return null
         }
         val current = lastProgress ?: return null
-        val nowMs = snapshot?.lastUpdatedAtMs ?: System.currentTimeMillis()
-        if (pendingCompletionAtMs <= 0L || nowMs < pendingCompletionAtMs + COMPLETION_TIMEOUT_MS) {
+        if (pendingCompletionAtMs <= 0L || nowElapsedMs < pendingCompletionAtMs + COMPLETION_TIMEOUT_MS) {
             return null
         }
         phase = Phase.COMPLETE
-        pendingCompletionAtMs = 0L
+        clearPendingCompletion()
         return Event(
             progress = current,
             missionState = MissionState.COMPLETE,
@@ -139,13 +135,28 @@ class MissionProgressTracker {
 
     private fun completionSource(snapshot: TelemetrySnapshotLite): CompletionSource? {
         val taskAck = snapshot.waypointTaskAck
-        if (taskAck != null && !taskAck.isStart && taskAck.ackStatus == 0) {
+        if (
+            taskAck != null &&
+                snapshot.waypointTaskAckUpdatedAtMs > pendingStopAckBaselineAtMs &&
+                !taskAck.isStart &&
+                taskAck.ackStatus == 0
+        ) {
             return CompletionSource.STOP_ACK
         }
         val flightState = snapshot.flightState
-        if (flightState != null && !flightState.waypointMode) {
+        if (
+            flightState != null &&
+                snapshot.flightStateUpdatedAtMs > pendingFlightStateBaselineAtMs &&
+                !flightState.waypointMode
+        ) {
             return CompletionSource.WAYPOINT_MODE_EXIT
         }
         return null
+    }
+
+    private fun clearPendingCompletion() {
+        pendingCompletionAtMs = 0L
+        pendingStopAckBaselineAtMs = 0L
+        pendingFlightStateBaselineAtMs = 0L
     }
 }

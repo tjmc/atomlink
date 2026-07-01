@@ -52,9 +52,29 @@ class MissionProgressTrackerTest {
     }
 
     @Test
+    fun doesNotConfirmCompletionFromSameSnapshotStateAsFinalCandidate() {
+        val tracker = MissionProgressTracker()
+        val active = tracker.onSnapshot(
+            snapshot(
+                progress(routeId = 10L, wpIndex = 4, wpProgress = 100, wpSum = 5),
+                flightState = flightState(waypointMode = false),
+                lastUpdatedAtMs = 1000L,
+            )
+        )
+        assertNotNull(active)
+        assertEquals(MissionState.ACTIVE, active!!.missionState)
+    }
+
+    @Test
     fun confirmsCompletionFromWaypointModeExit() {
         val tracker = MissionProgressTracker()
-        val active = tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 2, wpProgress = 100, wpSum = 3), lastUpdatedAtMs = 1000L))
+        val active = tracker.onSnapshot(
+            snapshot(
+                progress(routeId = 10L, wpIndex = 2, wpProgress = 100, wpSum = 3),
+                flightState = flightState(waypointMode = true),
+                lastUpdatedAtMs = 1000L,
+            )
+        )
         assertNotNull(active)
         assertEquals(MissionState.ACTIVE, active!!.missionState)
 
@@ -63,6 +83,7 @@ class MissionProgressTrackerTest {
                 progress(routeId = 10L, wpIndex = 2, wpProgress = 100, wpSum = 3),
                 flightState = flightState(waypointMode = false),
                 lastUpdatedAtMs = 1500L,
+                flightStateUpdatedAtMs = 1500L,
             )
         )
         assertNotNull(complete)
@@ -73,7 +94,12 @@ class MissionProgressTrackerTest {
     @Test
     fun confirmsCompletionFromStopAck() {
         val tracker = MissionProgressTracker()
-        tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 2, wpProgress = 100, wpSum = 3), lastUpdatedAtMs = 1000L))
+        tracker.onSnapshot(
+            snapshot(
+                progress(routeId = 10L, wpIndex = 2, wpProgress = 100, wpSum = 3),
+                lastUpdatedAtMs = 1000L,
+            )
+        )
 
         val complete = tracker.onSnapshot(
             snapshot(
@@ -86,6 +112,7 @@ class MissionProgressTrackerTest {
                     seqId = 5,
                 ),
                 lastUpdatedAtMs = 1500L,
+                waypointTaskAckUpdatedAtMs = 1500L,
             )
         )
         assertNotNull(complete)
@@ -97,24 +124,67 @@ class MissionProgressTrackerTest {
         val tracker = MissionProgressTracker()
         tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 2, wpProgress = 100, wpSum = 3), lastUpdatedAtMs = 1000L))
 
-        val tooEarly = tracker.onTick(snapshot(lastUpdatedAtMs = 1000L + MissionProgressTracker.COMPLETION_TIMEOUT_MS - 1))
+        val tooEarly = tracker.onTick(1000L + MissionProgressTracker.COMPLETION_TIMEOUT_MS - 1)
         assertNull(tooEarly)
 
-        val timedOut = tracker.onTick(snapshot(lastUpdatedAtMs = 1000L + MissionProgressTracker.COMPLETION_TIMEOUT_MS))
+        val timedOut = tracker.onTick(1000L + MissionProgressTracker.COMPLETION_TIMEOUT_MS)
         assertNotNull(timedOut)
         assertEquals(MissionState.COMPLETE, timedOut!!.missionState)
+    }
+
+    @Test
+    fun staleWaypointModeExitDoesNotFinishPenultimateWaypoint() {
+        val tracker = MissionProgressTracker()
+
+        val candidate = tracker.onSnapshot(
+            snapshot(
+                progress(routeId = 10L, wpIndex = 4, wpProgress = 100, wpSum = 5),
+                flightState = flightState(waypointMode = false),
+                lastUpdatedAtMs = 1000L,
+            )
+        )
+        assertNotNull(candidate)
+        assertEquals(MissionState.ACTIVE, candidate!!.missionState)
+
+        val next = tracker.onSnapshot(
+            snapshot(
+                progress(routeId = 10L, wpIndex = 5, wpProgress = 35, wpSum = 5),
+                flightState = flightState(waypointMode = false),
+                lastUpdatedAtMs = 1500L,
+                flightStateUpdatedAtMs = 1000L,
+            )
+        )
+        assertNotNull(next)
+        assertEquals(MissionState.ACTIVE, next!!.missionState)
+        assertEquals(5, next.itemReachedSeq)
     }
 
     @Test
     fun completionDoesNotDemoteToActiveForNoisySameRouteFinalProgress() {
         val tracker = MissionProgressTracker()
 
-        tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 3, wpProgress = 71, wpSum = 4), lastUpdatedAtMs = 1000L))
+        tracker.onSnapshot(
+            snapshot(
+                progress(routeId = 10L, wpIndex = 3, wpProgress = 71, wpSum = 4),
+                lastUpdatedAtMs = 1000L,
+            )
+        )
+        val candidateAtThree = tracker.onSnapshot(
+            snapshot(
+                progress(routeId = 10L, wpIndex = 3, wpProgress = 100, wpSum = 4),
+                flightState = flightState(waypointMode = true),
+                lastUpdatedAtMs = 1500L,
+            )
+        )
+        assertNotNull(candidateAtThree)
+        assertEquals(MissionState.ACTIVE, candidateAtThree!!.missionState)
+
         val completeAtThree = tracker.onSnapshot(
             snapshot(
                 progress(routeId = 10L, wpIndex = 3, wpProgress = 100, wpSum = 4),
                 flightState = flightState(waypointMode = false),
-                lastUpdatedAtMs = 1500L,
+                lastUpdatedAtMs = 1600L,
+                flightStateUpdatedAtMs = 1600L,
             )
         )
         assertNotNull(completeAtThree)
@@ -137,6 +207,9 @@ class MissionProgressTrackerTest {
         flightState: FlightStateLite? = null,
         taskAck: WaypointTaskAckLite? = null,
         lastUpdatedAtMs: Long = 1L,
+        flightStateUpdatedAtMs: Long = if (flightState != null) lastUpdatedAtMs else 0L,
+        waypointTaskAckUpdatedAtMs: Long = if (taskAck != null) lastUpdatedAtMs else 0L,
+        waypointProgressUpdatedAtMs: Long = if (progress != null) lastUpdatedAtMs else 0L,
     ): TelemetrySnapshotLite = TelemetrySnapshotLite(
         gps = null,
         flightState = flightState,
@@ -145,6 +218,9 @@ class MissionProgressTrackerTest {
         waypointDataAck = null,
         waypointTaskAck = taskAck,
         waypointProgress = progress,
+        flightStateUpdatedAtMs = flightStateUpdatedAtMs,
+        waypointTaskAckUpdatedAtMs = waypointTaskAckUpdatedAtMs,
+        waypointProgressUpdatedAtMs = waypointProgressUpdatedAtMs,
         lastUpdatedAtMs = lastUpdatedAtMs,
     )
 

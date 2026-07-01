@@ -1,5 +1,6 @@
 package com.atomlink.aoabridge.mavlink
 
+import android.os.SystemClock
 import android.util.Log
 import com.atomlink.aoabridge.mission.MissionItemIntLite
 import com.atomlink.aoabridge.mission.MissionMavlinkResponder
@@ -349,7 +350,7 @@ class MavlinkUdpServer(
 
             var statusToPublish: String? = null
             synchronized(lock) {
-                val tickEvent = missionProgressTracker.onTick(latestSnapshot)
+                val tickEvent = missionProgressTracker.onTick(SystemClock.elapsedRealtime())
                 updateActiveMissionStateLocked(tickEvent)
 
                 val connection = activeConnection

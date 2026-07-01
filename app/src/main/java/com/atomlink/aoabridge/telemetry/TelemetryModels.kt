@@ -164,6 +164,9 @@ data class TelemetrySnapshotLite(
     val rcSticks: RCStickValuesLite? = null,
     val flightRevLog: FlightRevLogLite? = null,
     val gimbal: GimbalStateLite? = null,
+    val flightStateUpdatedAtMs: Long = 0L,
+    val waypointTaskAckUpdatedAtMs: Long = 0L,
+    val waypointProgressUpdatedAtMs: Long = 0L,
     val lastUpdatedAtMs: Long,
 ) {
     fun toDisplayText(): String {
