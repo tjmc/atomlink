@@ -15,6 +15,7 @@ import com.divpundir.mavlink.definitions.common.MissionItemInt
 import com.divpundir.mavlink.definitions.common.MissionRequest
 import com.divpundir.mavlink.definitions.common.MissionRequestInt
 import com.divpundir.mavlink.definitions.common.MissionRequestList
+import com.divpundir.mavlink.definitions.common.SetMode
 import kotlin.math.roundToInt
 
 interface MissionMavlinkResponder {
@@ -138,7 +139,23 @@ class MissionProtocolHandler(
             is MissionRequest -> handleMissionRequest(frame, message.seq.toInt(), responder)
             is CommandLong -> handleCommand(frame, responder, message.targetSystem, message.command.entry, message.param1, message.param2, message.param3)
             is CommandInt -> handleCommand(frame, responder, message.targetSystem, message.command.entry, message.param1, message.param2, message.param3)
+            is SetMode -> handleSetModeMsg(frame, responder, message.targetSystem, message.customMode)
         }
+    }
+
+    // Legacy SET_MODE (msg_id 11). QGC may send this instead of MAV_CMD_DO_SET_MODE
+    // on older protocol paths. custom_mode carries the ArduPilot COPTER_MODE.
+    // Mirrors Python _handle_set_mode_msg, which delegates to the DO_SET_MODE path.
+    private fun handleSetModeMsg(
+        frame: MavFrame<out MavMessage<*>>,
+        responder: MissionMavlinkResponder,
+        targetSystem: UByte,
+        customMode: UInt,
+    ) {
+        if (!isForLocalTarget(targetSystem)) {
+            return
+        }
+        handleDoSetMode(frame, responder, customMode.toFloat())
     }
 
     private fun handleMissionCount(message: MissionCount, responder: MissionMavlinkResponder) {
@@ -360,6 +377,11 @@ class MissionProtocolHandler(
             MavCmd.IMAGE_STOP_CAPTURE -> handleCameraStopCommand(frame, responder, MavCmd.IMAGE_STOP_CAPTURE)
             MavCmd.VIDEO_START_CAPTURE -> handleCameraCaptureCommand(frame, responder, command, param2, param3)
             MavCmd.VIDEO_STOP_CAPTURE -> handleCameraStopCommand(frame, responder, MavCmd.VIDEO_STOP_CAPTURE)
+            MavCmd.PREFLIGHT_CALIBRATION -> {
+                // Mirrors Python oracle: no-op ACK for QGC compatibility.
+                onStatus("PREFLIGHT_CALIBRATION acknowledged (no-op)")
+                responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.PREFLIGHT_CALIBRATION, MavResult.ACCEPTED)
+            }
             else -> Unit
         }
     }

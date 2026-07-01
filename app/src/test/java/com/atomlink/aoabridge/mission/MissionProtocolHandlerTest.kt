@@ -5,6 +5,8 @@ import com.divpundir.mavlink.api.MavMessage
 import com.divpundir.mavlink.api.wrap
 import com.divpundir.mavlink.definitions.common.CommandInt
 import com.divpundir.mavlink.definitions.common.CommandLong
+import com.divpundir.mavlink.definitions.common.MavMode
+import com.divpundir.mavlink.definitions.common.SetMode
 import com.divpundir.mavlink.definitions.common.MavCmd
 import com.divpundir.mavlink.definitions.common.MavFrame as MissionFrameEnum
 import com.divpundir.mavlink.definitions.common.MavMissionResult
@@ -246,6 +248,37 @@ class MissionProtocolHandlerTest {
     }
 
     @Test
+    fun preflightCalibrationIsAcknowledgedAsNoOp() {
+        val handler = MissionProtocolHandler(uploaderProvider = { FakeMissionUploader(uploadResult = true) })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(preflightCalibrationCommand(), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavCmd.PREFLIGHT_CALIBRATION, responder.commandAcks[0].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
+    }
+
+    @Test
+    fun legacySetModeMsgRoutesThroughDoSetModePath() {
+        // Legacy SET_MODE (msg 11) custom_mode must reach the same mode handler as
+        // DO_SET_MODE. GUIDED (4) triggers the temporary custom-mode override.
+        val modeOverrides = mutableListOf<Pair<UInt?, Long>>()
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { FakeMissionUploader(uploadResult = true) },
+            onCustomModeOverride = { customMode, durationMs -> modeOverrides += customMode to durationMs },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(setModeMsg(customMode = 4), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavCmd.DO_SET_MODE, responder.commandAcks[0].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
+        assertEquals(listOf(4u to 5_000L), modeOverrides)
+    }
+
+    @Test
     fun commandIntRoutesThroughSameDispatchAsCommandLong() {
         // Python oracle: _handle_command_int delegates to _handle_command_long.
         // COMMAND_INT must reach the same flight/mission handlers as COMMAND_LONG.
@@ -414,6 +447,26 @@ class MissionProtocolHandlerTest {
         param5 = 0f
         param6 = 0f
         param7 = 0f
+    }
+
+    private fun preflightCalibrationCommand(): CommandLong = CommandLong {
+        targetSystem = 1u
+        targetComponent = 1u
+        command = MavCmd.PREFLIGHT_CALIBRATION.wrap()
+        confirmation = 0u
+        param1 = 0f
+        param2 = 0f
+        param3 = 0f
+        param4 = 0f
+        param5 = 0f
+        param6 = 0f
+        param7 = 0f
+    }
+
+    private fun setModeMsg(customMode: Int): SetMode = SetMode {
+        targetSystem = 1u
+        baseMode = MavMode.AUTO_ARMED.wrap()
+        this.customMode = customMode.toUInt()
     }
 
     private fun navTakeoffCommandInt(): CommandInt = CommandInt {
