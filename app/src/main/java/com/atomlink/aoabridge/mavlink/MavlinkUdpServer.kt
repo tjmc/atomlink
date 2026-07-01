@@ -885,16 +885,11 @@ class MavlinkUdpServer(
             snap.gps?.let { sendUnsignedV2Locked(conn, buildNavControllerOutput(it, snap.flightState)) }
         }
 
-        // BATTERY_STATUS from GPS voltage (~1 Hz, chid=0)
-        telemetryScheduler.register("battery_status", 1000,
-            guard = { it.gps != null }) { conn, snap ->
-            snap.gps?.let { sendUnsignedV2Locked(conn, buildBatteryStatus(it, chid = 0)) }
-        }
-
-        // BATTERY_STATUS from BatteryData per-cell (~1 Hz, chid=1)
+        // BATTERY_STATUS from BatteryData per-cell (~1 Hz, chid=0)
+        // GPS batteryPct used as fallback when BatteryData.remainPct is 0 (truncated frame).
         telemetryScheduler.register("battery_status_cells", 1000,
             guard = { it.battery != null }) { conn, snap ->
-            snap.battery?.let { sendUnsignedV2Locked(conn, buildBatteryStatusCells(it, chid = 1)) }
+            snap.battery?.let { sendUnsignedV2Locked(conn, buildBatteryStatusCells(it, gps = snap.gps, chid = 0)) }
         }
 
         // SCALED_IMU (~10 Hz) — gyro + compass from geo frame, zero accelerometer
@@ -1238,27 +1233,10 @@ class MavlinkUdpServer(
         }
     }
 
-    // -- BATTERY_STATUS (GPS-based, chid=0) --
-    // Mirrors tx.py:emit_battery_status.
-    private fun buildBatteryStatus(gps: GpsTelemetryLite, chid: Int): BatteryStatus {
-        val voltageMv = (gps.voltage * 1000).roundToInt()
-        val remaining = gps.batteryPct
-        return BatteryStatus {
-            id = chid.toUByte()
-            batteryFunction = MavBatteryFunction.UNKNOWN.wrap()
-            type = MavBatteryType.UNKNOWN.wrap()
-            temperature = 32767.toShort() // INT16_MAX = unknown
-            voltages = listOf(voltageMv.toUShort()) + List(9) { 0xFFFF.toUShort() }
-            currentBattery = (-1).toShort() // unknown
-            currentConsumed = -1
-            energyConsumed = -1
-            batteryRemaining = remaining.toByte()
-        }
-    }
-
-    // -- BATTERY_STATUS (per-cell, chid=1) --
+    // -- BATTERY_STATUS (per-cell, chid=0) --
     // Mirrors tx.py:emit_battery_status_cells.
-    private fun buildBatteryStatusCells(battery: BatteryDataLite, chid: Int): BatteryStatus {
+    // GPS batteryPct used as fallback when BatteryData.remainPct is 0 (truncated frame when grounded).
+    private fun buildBatteryStatusCells(battery: BatteryDataLite, gps: GpsTelemetryLite?, chid: Int): BatteryStatus {
         val cells = listOf(
             if (battery.cell1V > 0) (battery.cell1V * 1000).roundToInt().toUShort() else 0xFFFF.toUShort(),
             if (battery.cell2V > 0) (battery.cell2V * 1000).roundToInt().toUShort() else 0xFFFF.toUShort(),
@@ -1267,6 +1245,9 @@ class MavlinkUdpServer(
         )
         val voltages = cells + List(6) { 0xFFFF.toUShort() }
         val currentCa = if (battery.currentMa > 0) battery.currentMa / 10 else -1
+        // BatteryData.remainPct is only in full 27B frames; fall back to GPS batteryPct.
+        val remaining = if (battery.remainPct > 0) battery.remainPct
+                        else gps?.batteryPct ?: -1
         return BatteryStatus {
             id = chid.toUByte()
             batteryFunction = MavBatteryFunction.UNKNOWN.wrap()
@@ -1276,7 +1257,7 @@ class MavlinkUdpServer(
             currentBattery = currentCa.toShort()
             currentConsumed = -1
             energyConsumed = -1
-            batteryRemaining = battery.remainPct.toByte()
+            batteryRemaining = remaining.toByte()
         }
     }
 
