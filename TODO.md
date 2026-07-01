@@ -15,13 +15,7 @@ These were implemented or recently fixed and should be re-verified on-device.
 
 - [x] `MAV_CMD_NAV_TAKEOFF` works from QGC
 - [x] QGC land via `DO_SET_MODE LAND (custom_mode=9)` works
-- [ ] QGC return-to-home works (RTL works, smart RTL didn't do anything)
-  - verify whether QGC sends:
-    - `MAV_CMD_NAV_RETURN_TO_LAUNCH`, or 
-    - `MAV_CMD_DO_SET_MODE` with `custom_mode=6`, or
-    - `MAV_CMD_DO_SET_MODE` with `custom_mode=20` (Smart RTL)
-  - confirm Android sends the Potensic RTH frame
-  - collect `mavlink-*.jsonl` if behavior differs from expectations
+- [x] QGC return-to-home works (RTL + Smart RTL)
 - [ ] Re-test arm/disarm after the newer control changes
   - confirm fake armed-state heartbeat behavior still satisfies QGC
 
@@ -30,12 +24,15 @@ These were implemented or recently fixed and should be re-verified on-device.
 Mission upload is working, but end-to-end runtime validation of the start and
 mission-control paths is still the main open item.
 
-- [ ] Validate full mission-start path on-device after the command-compat fixes
+- [x] Validate full mission-start path on-device after the command-compat fixes
   - `DO_SET_MODE GUIDED` ACKed
   - temporary heartbeat `custom_mode=4`
   - `DO_SET_MODE AUTO` or `MISSION_START` accepted
   - Potensic waypoint start K-frame sent
   - mission actually begins on the drone
+- [x] Validate proactive QGC video discovery on-device
+  - QGC auto-discovers the RTSP stream without needing an explicit request
+  - `VIDEO_STREAM_INFORMATION` / `VIDEO_STREAM_STATUS` show up in `mavlink-*.jsonl`
 - [ ] Validate `DO_PAUSE_CONTINUE` on-device
   - pause stops the mission and disables camera trigger
   - resume sends mission start with the expected `start_index`
@@ -43,11 +40,6 @@ mission-control paths is still the main open item.
 - [ ] Validate `DO_SET_MISSION_CURRENT` on-device
   - `reset=0` is ACKed as a no-op
   - `reset>=1` routes through the pause path the same way as Python
-- [ ] Validate proactive QGC video discovery on-device
-  - QGC auto-discovers the RTSP stream without needing an explicit request
-  - `VIDEO_STREAM_INFORMATION` / `VIDEO_STREAM_STATUS` show up in `mavlink-*.jsonl`
-- [ ] If mission start still does not begin, compare Android behavior against
-      Python around pre-start camera preparation
 
 ### 3. Fix waypoint-photo-action mission parity
 
@@ -56,7 +48,7 @@ The current focus is only **waypoint photo actions**.
 
 Likely next parity item:
 
-- [ ] Mirror Python’s pre-start photo-mode priming for missions with waypoint
+- [ ] Mirror Python's pre-start photo-mode priming for missions with waypoint
       photo actions
   - Python calls `_ensure_camera_photo_mode()` before mission start
   - Android likely needs the same `camera single-shot / photo mode` prep frame
@@ -94,10 +86,10 @@ The no-UI RID path is implemented, but still needs real runtime verification.
 Android now emits mission progress and completion states, but this still needs
 runtime confirmation against QGC behavior.
 
-- [ ] Confirm `MISSION_CURRENT` emits during execution
-- [ ] Confirm `MISSION_ITEM_REACHED` emits on waypoint transitions
-- [ ] Confirm completion reaches QGC cleanly
-- [ ] Confirm completion corroboration works from:
+- [x] Confirm `MISSION_CURRENT` emits during execution
+- [x] Confirm `MISSION_ITEM_REACHED` emits on waypoint transitions
+- [x] Confirm completion reaches QGC cleanly
+- [x] Confirm completion corroboration works from:
   - waypoint stop ACK
   - waypoint-mode exit
   - timeout fallback
@@ -108,21 +100,17 @@ runtime confirmation against QGC behavior.
 
 ### 6. Improve mission observability
 
-Current logging is much better than before, but there is still a small polish gap.
-
 - [ ] Optionally wire `MissionProgressTracker.Event.completionSource` through to
-      explicit mission-completion JSONL records everywhere
-- [ ] Continue keeping mission replies on the synchronized MAVLink send path
+      explicit mission-completion JSONL records (`logMissionCompletion` exists but
+      is not called; completion reaches QGC correctly via MAVLink)
+- [x] Continue keeping mission replies on the synchronized MAVLink send path
       to avoid socket races/regressions
 
 ### 7. Broaden MAVLink status coverage for QGC
 
-Current telemetry is much better than before, but there is still room for more
-QGC-friendly status detail.
-
-- [ ] Add other low-cost QGC-friendly status fields as needed
-- [ ] Re-check whether any QGC warnings disappear once more status is present
-- [ ] Consider any small parity/status emitters that runtime logs show QGC still wants
+- [x] Add other low-cost QGC-friendly status fields as needed
+- [x] Re-check whether any QGC warnings disappear once more status is present
+- [x] Consider any small parity/status emitters that runtime logs show QGC still wants
 
 ### 8. Add another parity fixture / telemetry sample
 
@@ -132,27 +120,26 @@ QGC-friendly status detail.
 
 ## Lower priority polish
 
-### 9. Improve in-app status display
+### 9. Cleanup / maintenance
 
-Keep networking/UI minimal unless it helps debugging.
-
-- [ ] Optionally show phone IP
-- [ ] Optionally show `UDP :14550`
-- [ ] Optionally show `RTSP :8554`
-- [ ] Optionally show active QGC endpoint
-
-### 10. Cleanup / maintenance
-
-- [ ] Decide whether `MavlinkKotlinCompileProbe.kt` should be removed or repurposed
+- [x] ~~Decide whether `MavlinkKotlinCompileProbe.kt` should be removed or repurposed~~
+      — file already removed
 - [ ] Replace reflection-based peer detection in `MavlinkUdpServer.kt` if the
       library later exposes a cleaner API
 - [ ] Keep Android docs in sync with actual validated behavior
 
 ---
 
+## Video streaming
+
+- [x] Video tearing improved (startup-only IDR strategy)
+- [ ] Investigate remaining tearing during movement (if still noticeable)
+
+---
+
 ## Quick runtime debugging checklist
 
-When something “does not work,” check in this order:
+When something "does not work," check in this order:
 
 1. `mavlink-*.jsonl`
    - what did QGC actually send?
@@ -170,10 +157,5 @@ Common lesson already learned:
 If resuming immediately, do this first:
 
 - [ ] Validate **pause/resume + set-current** from QGC on-device
-- [ ] Then test **RTH** from QGC on-device
-- [ ] Then retry a **mission with waypoint photo actions** and compare Android
-      behavior with Python’s pre-start photo-mode priming
-
-
-
---- figure out why video "tears" during movement at times
+- [ ] Retry a **mission with waypoint photo actions** and compare Android
+      behavior with Python's pre-start photo-mode priming
