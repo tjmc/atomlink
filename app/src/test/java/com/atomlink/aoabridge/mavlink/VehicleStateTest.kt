@@ -48,11 +48,27 @@ class VehicleStateTest {
     }
 
     @Test
-    fun `custom_mode waypoint_mode without active mission falls through`() {
+    fun `custom_mode waypoint_mode without active mission still returns AUTO 3`() {
         val fs = flightState { waypointMode = true; unlocked = true; attitudeMode = "gps" }
         val state = deriveVehicleState(fs, missionActive = false)
-        // waypoint_mode without mission_active falls through to attitude mode
-        assertEquals(5u, state.customModeInt) // LOITER (gps)
+        // waypointMode alone returns AUTO (RC-launched mission, etc.)
+        assertEquals(3u, state.customModeInt)
+    }
+
+    @Test
+    fun `custom_mode mission_active without waypoint_mode returns AUTO 3`() {
+        val fs = flightState { waypointMode = false; unlocked = true; attitudeMode = "optical" }
+        val state = deriveVehicleState(fs, missionActive = true)
+        // missionActive alone returns AUTO (bridge-launched mission,
+        // Potensic may not set waypointMode bit in telemetry)
+        assertEquals(3u, state.customModeInt)
+    }
+
+    @Test
+    fun `custom_mode disarmed waypoint_mode does not return AUTO`() {
+        val fs = flightState { waypointMode = true; unlocked = false; attitudeMode = "gps" }
+        val state = deriveVehicleState(fs, missionActive = false)
+        assertEquals(0u, state.customModeInt)
     }
 
     @Test

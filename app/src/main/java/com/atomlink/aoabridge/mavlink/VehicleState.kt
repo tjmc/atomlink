@@ -156,7 +156,8 @@ internal fun toCustomMode(
         phase == Phase.LANDING -> 9u           // LAND
         phase == Phase.RTL -> 6u               // RTL
         phase == Phase.TAKING_OFF -> 4u        // GUIDED
-        waypointMode && missionActive -> 3u    // AUTO
+        missionActive -> 3u                     // AUTO
+        unlocked && waypointMode -> 3u          // AUTO (telemetry-confirmed waypoint mode)
         followMode -> 4u                       // GUIDED
         orbitMode -> 7u                        // CIRCLE
         !unlocked -> 0u                        // STABILIZE
