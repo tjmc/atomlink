@@ -3,6 +3,7 @@ package com.atomlink.aoabridge.mission
 import com.divpundir.mavlink.api.MavFrame
 import com.divpundir.mavlink.api.MavMessage
 import com.divpundir.mavlink.api.wrap
+import com.divpundir.mavlink.definitions.common.CommandInt
 import com.divpundir.mavlink.definitions.common.CommandLong
 import com.divpundir.mavlink.definitions.common.MavCmd
 import com.divpundir.mavlink.definitions.common.MavFrame as MissionFrameEnum
@@ -245,6 +246,25 @@ class MissionProtocolHandlerTest {
     }
 
     @Test
+    fun commandIntRoutesThroughSameDispatchAsCommandLong() {
+        // Python oracle: _handle_command_int delegates to _handle_command_long.
+        // COMMAND_INT must reach the same flight/mission handlers as COMMAND_LONG.
+        val uploader = FakeMissionUploader(uploadResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(navTakeoffCommandInt(), systemId = 255u, componentId = 190u), responder)
+        handler.onFrame(frame(armDisarmCommandInt(arm = true), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(2, responder.commandAcks.size)
+        assertEquals(MavCmd.NAV_TAKEOFF, responder.commandAcks[0].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
+        assertEquals(MavCmd.COMPONENT_ARM_DISARM, responder.commandAcks[1].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[1].result)
+        assertEquals(1, uploader.takeoffCalls)
+    }
+
+    @Test
     fun uploadUsesResolvedWpnavSpeedForUploader() {
         val uploader = FakeMissionUploader(uploadResult = true)
         val handler = MissionProtocolHandler(
@@ -394,6 +414,37 @@ class MissionProtocolHandlerTest {
         param5 = 0f
         param6 = 0f
         param7 = 0f
+    }
+
+    private fun navTakeoffCommandInt(): CommandInt = CommandInt {
+        targetSystem = 1u
+        targetComponent = 1u
+        command = MavCmd.NAV_TAKEOFF.wrap()
+        current = 0u
+        autocontinue = 0u
+        param1 = 0f
+        param2 = 0f
+        param3 = 0f
+        param4 = 0f
+        // COMMAND_INT replaces param5/6/7 with x/y/z; handlers must not read them.
+        x = 399_000_000
+        y = 1_163_000_000
+        z = 3.048f
+    }
+
+    private fun armDisarmCommandInt(arm: Boolean): CommandInt = CommandInt {
+        targetSystem = 1u
+        targetComponent = 1u
+        command = MavCmd.COMPONENT_ARM_DISARM.wrap()
+        current = 0u
+        autocontinue = 0u
+        param1 = if (arm) 1f else 0f
+        param2 = 0f
+        param3 = 0f
+        param4 = 0f
+        x = 0
+        y = 0
+        z = 0f
     }
 
     private fun frame(
