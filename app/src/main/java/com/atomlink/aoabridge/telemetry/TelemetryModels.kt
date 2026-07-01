@@ -47,6 +47,47 @@ data class FlightRevLogLite(
     val escCurrentA: List<Float> = emptyList(),
 )
 
+data class FpvLinkDebugLite(
+    val isSuccess: Boolean,
+    val remoterSnr: Int? = null,
+    val remoterLdpcErr: Int? = null,
+    val remoterLdpcNum: Int? = null,
+    val remoterGainA: Int? = null,
+    val remoterGainB: Int? = null,
+    val flightSnr: Int? = null,
+    val flightLdpcErr: Int? = null,
+    val flightLdpcNum: Int? = null,
+    val flightGainA: Int? = null,
+    val flightGainB: Int? = null,
+    val channelCount: Int? = null,
+    val mcs: Int? = null,
+    val mcsThroughput: Int? = null,
+    val devRfState: Boolean? = null,
+    val videoRate: Int? = null,
+)
+
+data class FpvFreqParamsLite(
+    val result: Int,
+    val currentFreq: Int,
+    val currentMcs: Int,
+    val currentApSnrDb: Double,
+    val currentBandwidth: Int,
+    val availableBandCode: Int,
+    val availableBandLabel: String,
+    val tx2gChanSnrDb: Double,
+    val tx2gGainA: Int,
+    val tx2gGainB: Int,
+    val tx5gChanSnrDb: Double,
+    val tx5gGainA: Int,
+    val tx5gGainB: Int,
+    val rx2gChanSnrDb: Double,
+    val rx2gGainA: Int,
+    val rx2gGainB: Int,
+    val rx5gChanSnrDb: Double,
+    val rx5gGainA: Int,
+    val rx5gGainB: Int,
+)
+
 // Gimbal state (msg_id 526, 0x020E BE, 23B payload). Mirrors parser.py:GimbalState.
 // Angles in degrees; angular speeds in deg/s.
 data class GimbalStateLite(
@@ -163,6 +204,8 @@ data class TelemetrySnapshotLite(
     val remoteIdConfig: RemoteIdConfigLite? = null,
     val rcSticks: RCStickValuesLite? = null,
     val flightRevLog: FlightRevLogLite? = null,
+    val fpvLinkDebug: FpvLinkDebugLite? = null,
+    val fpvFreqParams: FpvFreqParamsLite? = null,
     val gimbal: GimbalStateLite? = null,
     val flightStateUpdatedAtMs: Long = 0L,
     val waypointTaskAckUpdatedAtMs: Long = 0L,
@@ -179,7 +222,9 @@ data class TelemetrySnapshotLite(
             waypointDataAck == null &&
             waypointTaskAck == null &&
             waypointProgress == null &&
-            remoteIdConfig == null
+            remoteIdConfig == null &&
+            fpvLinkDebug == null &&
+            fpvFreqParams == null
         ) {
             return "Waiting for local telemetry..."
         }
@@ -225,6 +270,22 @@ data class TelemetrySnapshotLite(
         remoteIdConfig?.entries?.firstOrNull()?.let {
             lines += "Remote ID: ${it.regionCode.ifBlank { "--" }} reg=${it.registryId.ifBlank { "--" }}"
             lines += "RID IDs: operator=${it.operatorId.ifBlank { "--" }} self=${it.selfId.ifBlank { "--" }}"
+        }
+        fpvFreqParams?.let {
+            lines += String.format(
+                Locale.US,
+                "FPV RF: ap=%.1fdB tx2g=%.1f tx5g=%.1f rx2g=%.1f rx5g=%.1f",
+                it.currentApSnrDb,
+                it.tx2gChanSnrDb,
+                it.tx5gChanSnrDb,
+                it.rx2gChanSnrDb,
+                it.rx5gChanSnrDb,
+            )
+            lines += "FPV band: ${it.availableBandLabel} freq=${it.currentFreq} bw=${it.currentBandwidth} mcs=${it.currentMcs}"
+        }
+        fpvLinkDebug?.let {
+            lines += "FPV video: rate=${it.videoRate ?: 0} mcs=${it.mcs ?: -1} rf=${when (it.devRfState) { true -> "on"; false -> "off"; null -> "?" }}"
+            lines += "FPV link dbg: rc_snr=${it.remoterSnr ?: -1} flight_snr=${it.flightSnr ?: -1}"
         }
         return lines.joinToString("\n")
     }

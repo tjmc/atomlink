@@ -2,6 +2,8 @@ package com.atomlink.aoabridge.mission
 
 import android.util.Log
 import com.atomlink.aoabridge.telemetry.FlightSettingsLite
+import com.atomlink.aoabridge.telemetry.FpvFreqParamsLite
+import com.atomlink.aoabridge.telemetry.FpvLinkDebugLite
 import com.atomlink.aoabridge.telemetry.RemoteIdConfigLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.telemetry.WaypointDataAckLite
@@ -29,6 +31,8 @@ class MissionDebugJsonlLogger(baseDir: File) {
     private var lastProgress: WaypointProgressLite? = null
     private var lastFlightSettings: FlightSettingsLite? = null
     private var lastRemoteIdConfig: RemoteIdConfigLite? = null
+    private var lastFpvLinkDebug: FpvLinkDebugLite? = null
+    private var lastFpvFreqParams: FpvFreqParamsLite? = null
 
     init {
         val logDir = File(baseDir, "logs")
@@ -130,6 +134,61 @@ class MissionDebugJsonlLogger(baseDir: File) {
                 writeInboundRecord(
                     event = "remote_id_read_rx",
                     fields = remoteIdFields(it),
+                )
+            }
+        }
+        snapshot.fpvLinkDebug?.let {
+            if (it != lastFpvLinkDebug) {
+                lastFpvLinkDebug = it
+                writeInboundRecord(
+                    event = "fpv_link_debug",
+                    fields = linkedMapOf(
+                        "is_success" to it.isSuccess,
+                        "remoter_snr" to it.remoterSnr,
+                        "remoter_ldpc_err" to it.remoterLdpcErr,
+                        "remoter_ldpc_num" to it.remoterLdpcNum,
+                        "remoter_gain_a" to it.remoterGainA,
+                        "remoter_gain_b" to it.remoterGainB,
+                        "flight_snr" to it.flightSnr,
+                        "flight_ldpc_err" to it.flightLdpcErr,
+                        "flight_ldpc_num" to it.flightLdpcNum,
+                        "flight_gain_a" to it.flightGainA,
+                        "flight_gain_b" to it.flightGainB,
+                        "channel_count" to it.channelCount,
+                        "mcs" to it.mcs,
+                        "mcs_throughput" to it.mcsThroughput,
+                        "dev_rf_state" to it.devRfState,
+                        "video_rate" to it.videoRate,
+                    ),
+                )
+            }
+        }
+        snapshot.fpvFreqParams?.let {
+            if (it != lastFpvFreqParams) {
+                lastFpvFreqParams = it
+                writeInboundRecord(
+                    event = "fpv_freq_params",
+                    fields = linkedMapOf(
+                        "result" to it.result,
+                        "current_freq" to it.currentFreq,
+                        "current_mcs" to it.currentMcs,
+                        "current_ap_snr_db" to it.currentApSnrDb,
+                        "current_bandwidth" to it.currentBandwidth,
+                        "available_band_code" to it.availableBandCode,
+                        "available_band_label" to it.availableBandLabel,
+                        "tx_2g_chan_snr_db" to it.tx2gChanSnrDb,
+                        "tx_2g_gain_a" to it.tx2gGainA,
+                        "tx_2g_gain_b" to it.tx2gGainB,
+                        "tx_5g_chan_snr_db" to it.tx5gChanSnrDb,
+                        "tx_5g_gain_a" to it.tx5gGainA,
+                        "tx_5g_gain_b" to it.tx5gGainB,
+                        "rx_2g_chan_snr_db" to it.rx2gChanSnrDb,
+                        "rx_2g_gain_a" to it.rx2gGainA,
+                        "rx_2g_gain_b" to it.rx2gGainB,
+                        "rx_5g_chan_snr_db" to it.rx5gChanSnrDb,
+                        "rx_5g_gain_a" to it.rx5gGainA,
+                        "rx_5g_gain_b" to it.rx5gGainB,
+                    ),
                 )
             }
         }

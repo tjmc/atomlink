@@ -1,8 +1,28 @@
 package com.atomlink.aoabridge.telemetry
 
+import android.util.Log
 import kotlin.math.abs
+import kotlin.math.log10
 
 object InnerFrameParser {
+
+    private const val TAG = "InnerFrameParser"
+    private const val FPV_DEBUG_LOG_INTERVAL_MS = 5_000L
+    private val fpvFrameCounts = linkedMapOf<String, Long>()
+    private val fpvSeenKeys = linkedSetOf<String>()
+    private var outer31FrameCount = 0L
+    private var outer31Bytes = 0L
+    private var outer31Seen = false
+    private var lastFpvSummaryLogAtMs = 0L
+
+    fun resetDebugState() {
+        fpvFrameCounts.clear()
+        fpvSeenKeys.clear()
+        outer31FrameCount = 0L
+        outer31Bytes = 0L
+        outer31Seen = false
+        lastFpvSummaryLogAtMs = 0L
+    }
 
     data class PartialTelemetryUpdate(
         val gps: GpsTelemetryLite? = null,
@@ -17,10 +37,13 @@ object InnerFrameParser {
         val remoteIdConfig: RemoteIdConfigLite? = null,
         val rcSticks: RCStickValuesLite? = null,
         val flightRevLog: FlightRevLogLite? = null,
+        val fpvLinkDebug: FpvLinkDebugLite? = null,
+        val fpvFreqParams: FpvFreqParamsLite? = null,
         val gimbal: GimbalStateLite? = null,
     )
 
     fun parse(outerType: Int, data: ByteArray, onUpdate: (PartialTelemetryUpdate) -> Unit) {
+        noteOuterType(outerType, data.size)
         var pos = 0
         while (pos <= data.size - 6) {
             if (data[pos].u8() == 0xFF && data[pos + 1].u8() == 0xFE) {
@@ -74,7 +97,7 @@ object InnerFrameParser {
     }
 
     private fun routeFe(outerType: Int, msgId: Int, payload: ByteArray): PartialTelemetryUpdate? {
-        return when {
+        val parsed = when {
             msgId == 0x0002 -> parseGps(payload)?.let { PartialTelemetryUpdate(gps = it) }
             msgId == 0x0008 || msgId == 0x0800 -> parseGeo(payload)?.let { PartialTelemetryUpdate(geo = it) }
             msgId == 0x0202 -> parseFlightState(payload)?.let { PartialTelemetryUpdate(flightState = it) }
@@ -95,15 +118,25 @@ object InnerFrameParser {
             msgId == 0x0206 || msgId == 0x0207 -> parseFlightRevLog(payload)?.let {
                 PartialTelemetryUpdate(flightRevLog = it)
             }
+            msgId == 0x1717 -> parseFpvLinkDebug(payload)?.let {
+                PartialTelemetryUpdate(fpvLinkDebug = it)
+            }
+            msgId == 0x1719 || msgId == 0x1917 -> parseFpvFreqParams(payload)?.let {
+                PartialTelemetryUpdate(fpvFreqParams = it)
+            }
             msgId == 0x020E || msgId == 0x0E02 -> parseGimbalState(payload)?.let {
                 PartialTelemetryUpdate(gimbal = it)
             }
             else -> null
         }
+        if (isFpvDebugId(msgId)) {
+            noteFpvFamily(proto = "FE", outerType = outerType, id = msgId, payloadSize = payload.size, parsed = parsed != null)
+        }
+        return parsed
     }
 
     private fun routeSlink(outerType: Int, cmd: Int, payload: ByteArray): PartialTelemetryUpdate? {
-        return when (cmd) {
+        val parsed = when (cmd) {
             0x0008 -> parseGeo(payload)?.let { PartialTelemetryUpdate(geo = it) }
             0x0200 -> parseGps(payload)?.let { PartialTelemetryUpdate(gps = it) }
             0x0202 -> parseFlightState(payload)?.let { PartialTelemetryUpdate(flightState = it) }
@@ -111,10 +144,80 @@ object InnerFrameParser {
             0x0215 -> parseWaypointProgress(payload)?.let { PartialTelemetryUpdate(waypointProgress = it) }
             0x1200 -> routeMediaAckPayload(payload)
             0x0301 -> parseWaypointTaskAck(payload)?.let { PartialTelemetryUpdate(waypointTaskAck = it) }
+            0x1717 -> parseFpvLinkDebug(payload)?.let { PartialTelemetryUpdate(fpvLinkDebug = it) }
+            0x1719, 0x1917 -> parseFpvFreqParams(payload)?.let { PartialTelemetryUpdate(fpvFreqParams = it) }
             0x020E, 0x0E02 -> parseGimbalState(payload)?.let { PartialTelemetryUpdate(gimbal = it) }
             else -> null
         }
+        if (isFpvDebugId(cmd)) {
+            noteFpvFamily(proto = "K", outerType = outerType, id = cmd, payloadSize = payload.size, parsed = parsed != null)
+        }
+        return parsed
     }
+
+    private fun noteOuterType(outerType: Int, payloadSize: Int) {
+        if (outerType != 0x31) {
+            return
+        }
+        outer31FrameCount++
+        outer31Bytes += payloadSize.toLong()
+        if (!outer31Seen) {
+            outer31Seen = true
+            safeLogInfo("Observed AoA outerType=0x31 payload_size=$payloadSize")
+        }
+        maybeLogFpvSummary()
+    }
+
+    private fun isFpvDebugId(id: Int): Boolean = id in 0x1700..0x17FF || id == 0x1917
+
+    private fun noteFpvFamily(proto: String, outerType: Int, id: Int, payloadSize: Int, parsed: Boolean) {
+        val key = "$proto:${hex4(id)}@${hex2(outerType)}${if (parsed) "" else "!"}"
+        fpvFrameCounts[key] = (fpvFrameCounts[key] ?: 0L) + 1L
+        if (fpvSeenKeys.add(key)) {
+            val line = "Observed FPV debug frame proto=$proto outer=${hex2(outerType)} id=${hex4(id)} payload_size=$payloadSize parsed=$parsed"
+            if (parsed) {
+                safeLogInfo(line)
+            } else {
+                safeLogWarn(line)
+            }
+        }
+        maybeLogFpvSummary()
+    }
+
+    private fun maybeLogFpvSummary() {
+        val now = System.currentTimeMillis()
+        if (lastFpvSummaryLogAtMs != 0L && now - lastFpvSummaryLogAtMs < FPV_DEBUG_LOG_INTERVAL_MS) {
+            return
+        }
+        if (outer31FrameCount == 0L && fpvFrameCounts.isEmpty()) {
+            return
+        }
+        lastFpvSummaryLogAtMs = now
+        val idsSummary = if (fpvFrameCounts.isEmpty()) {
+            "none"
+        } else {
+            fpvFrameCounts.entries.joinToString(", ") { "${it.key}=${it.value}" }
+        }
+        safeLogInfo("FPV debug traffic: outer31_frames=$outer31FrameCount outer31_bytes=$outer31Bytes ids=[$idsSummary]")
+    }
+
+    private fun safeLogInfo(message: String) {
+        try {
+            Log.i(TAG, message)
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun safeLogWarn(message: String) {
+        try {
+            Log.w(TAG, message)
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun hex2(value: Int): String = "0x" + value.toString(16).padStart(2, '0')
+
+    private fun hex4(value: Int): String = "0x" + value.toString(16).padStart(4, '0')
 
     private fun routeMediaAckPayload(payload: ByteArray): PartialTelemetryUpdate? {
         if (payload.isEmpty()) {
@@ -300,6 +403,95 @@ object InnerFrameParser {
         return FlightRevLogLite(escRpm = escRpm, escCurrentA = escCurrentA)
     }
 
+    // FPV debug/status family from the official app's w12 parser group:
+    // - 0x1717 (5911): FpvRevDebug (includes videoRate and RC/flight link debug)
+    // - 0x1719 (5913): FpvRevFreqParams (includes AP / 2G / 5G SNR metrics)
+    private fun parseFpvLinkDebug(data: ByteArray): FpvLinkDebugLite? {
+        if (data.isEmpty()) {
+            return null
+        }
+        val status = data[0].u8()
+        val isSuccess = status == 0
+        val channelCount = data.getOrNull(25)?.u8()
+        val tailOffset = channelCount?.let { 29 + (it * 8) }
+        val mcs = if (tailOffset != null && data.size > tailOffset) data[tailOffset].u8() - 2 else null
+        val mcsThroughput = if (tailOffset != null && data.size >= tailOffset + 5) data.u32be(tailOffset + 1) else null
+        val devRfState = if (tailOffset != null && data.size > tailOffset + 5) data[tailOffset + 5].u8() == 1 else null
+        val videoRate = if (tailOffset != null && data.size >= tailOffset + 8) data.u16be(tailOffset + 6) else null
+        if (!isSuccess) {
+            return FpvLinkDebugLite(
+                isSuccess = false,
+                channelCount = channelCount,
+                mcs = mcs,
+                mcsThroughput = mcsThroughput,
+                devRfState = devRfState,
+                videoRate = videoRate,
+            )
+        }
+        if (data.size < 25) {
+            return null
+        }
+        return FpvLinkDebugLite(
+            isSuccess = true,
+            remoterSnr = data.u16le(1),
+            remoterLdpcErr = data.u16le(3),
+            remoterLdpcNum = data.u16le(5),
+            remoterGainA = data[7].u8(),
+            remoterGainB = data[8].u8(),
+            flightSnr = data.u16le(13),
+            flightLdpcErr = data.u16le(15),
+            flightLdpcNum = data.u16le(17),
+            flightGainA = data[19].u8(),
+            flightGainB = data[20].u8(),
+            channelCount = channelCount,
+            mcs = mcs,
+            mcsThroughput = mcsThroughput,
+            devRfState = devRfState,
+            videoRate = videoRate,
+        )
+    }
+
+    private fun parseFpvFreqParams(data: ByteArray): FpvFreqParamsLite? {
+        if (data.size < 24) {
+            return null
+        }
+        return FpvFreqParamsLite(
+            result = data[0].u8(),
+            currentFreq = data.u16le(1),
+            currentMcs = data[3].u8() - 2,
+            currentApSnrDb = snrDb(data.u16le(4), 36.0),
+            currentBandwidth = data[6].u8(),
+            availableBandCode = data[7].u8(),
+            availableBandLabel = freqBandLabel(data[7].u8()),
+            tx2gChanSnrDb = snrDb(data.u16le(8), 512.0),
+            tx2gGainA = data[10].u8(),
+            tx2gGainB = data[11].u8(),
+            tx5gChanSnrDb = snrDb(data.u16le(12), 512.0),
+            tx5gGainA = data[14].u8(),
+            tx5gGainB = data[15].u8(),
+            rx2gChanSnrDb = snrDb(data.u16le(16), 512.0),
+            rx2gGainA = data[18].u8(),
+            rx2gGainB = data[19].u8(),
+            rx5gChanSnrDb = snrDb(data.u16le(20), 512.0),
+            rx5gGainA = data[22].u8(),
+            rx5gGainB = data[23].u8(),
+        )
+    }
+
+    private fun freqBandLabel(code: Int): String = when (code) {
+        1 -> "single"
+        2 -> "dual"
+        3 -> "tri"
+        else -> "unknown($code)"
+    }
+
+    private fun snrDb(raw: Int, divisor: Double): Double {
+        if (raw <= 0 || divisor <= 0.0) {
+            return 0.0
+        }
+        return 10.0 * log10(raw / divisor)
+    }
+
     private fun parseFlightState(data: ByteArray): FlightStateLite? {
         if (data.size < 26) {
             return null
@@ -472,6 +664,14 @@ object InnerFrameParser {
     private fun ByteArray.u16be(offset: Int): Int {
         if (offset + 1 >= size) return 0
         return (this[offset].u8() shl 8) or this[offset + 1].u8()
+    }
+
+    private fun ByteArray.u32be(offset: Int): Int {
+        if (offset + 3 >= size) return 0
+        return (this[offset].u8() shl 24) or
+            (this[offset + 1].u8() shl 16) or
+            (this[offset + 2].u8() shl 8) or
+            this[offset + 3].u8()
     }
 
     private fun ByteArray.u16le(offset: Int): Int {

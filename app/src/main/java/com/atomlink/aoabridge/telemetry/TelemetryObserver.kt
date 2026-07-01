@@ -21,10 +21,13 @@ class TelemetryObserver(
     private var remoteIdConfig: RemoteIdConfigLite? = null
     private var rcSticks: RCStickValuesLite? = null
     private var flightRevLog: FlightRevLogLite? = null
+    private var fpvLinkDebug: FpvLinkDebugLite? = null
+    private var fpvFreqParams: FpvFreqParamsLite? = null
     private var gimbal: GimbalStateLite? = null
     private var lastBroadcastAtMs: Long = 0L
 
     fun reset() {
+        InnerFrameParser.resetDebugState()
         gps = null
         geo = null
         battery = null
@@ -40,6 +43,8 @@ class TelemetryObserver(
         remoteIdConfig = null
         rcSticks = null
         flightRevLog = null
+        fpvLinkDebug = null
+        fpvFreqParams = null
         gimbal = null
         lastBroadcastAtMs = 0L
     }
@@ -99,6 +104,14 @@ class TelemetryObserver(
                 flightRevLog = it
                 changed = true
             }
+            update.fpvLinkDebug?.let {
+                fpvLinkDebug = it
+                changed = true
+            }
+            update.fpvFreqParams?.let {
+                fpvFreqParams = it
+                changed = true
+            }
             update.gimbal?.let {
                 gimbal = it
                 changed = true
@@ -126,6 +139,8 @@ class TelemetryObserver(
                     remoteIdConfig = remoteIdConfig,
                     rcSticks = rcSticks,
                     flightRevLog = flightRevLog,
+                    fpvLinkDebug = fpvLinkDebug,
+                    fpvFreqParams = fpvFreqParams,
                     gimbal = gimbal,
                     flightStateUpdatedAtMs = flightStateUpdatedAtMs,
                     waypointTaskAckUpdatedAtMs = waypointTaskAckUpdatedAtMs,

@@ -268,6 +268,90 @@ class InnerFrameParserTest {
         assertEquals(1, gimbal.errorStatus)
     }
 
+    @Test
+    fun parseFpvFreqParamsFromFeFrame() {
+        val payload = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+            .put(0, 0x00)
+            .putShort(1, 2455.toShort())
+            .put(3, 0x04) // current_mcs raw => 2
+            .putShort(4, 36.toShort()) // ap_snr => 0.0 dB
+            .put(6, 20.toByte())
+            .put(7, 0x02) // dual band
+            .putShort(8, 512.toShort()) // tx2g => 0.0 dB
+            .put(10, 11.toByte())
+            .put(11, 12.toByte())
+            .putShort(12, 1024.toShort()) // tx5g => ~3.01 dB
+            .put(14, 13.toByte())
+            .put(15, 14.toByte())
+            .putShort(16, 2048.toShort()) // rx2g => ~6.02 dB
+            .put(18, 15.toByte())
+            .put(19, 16.toByte())
+            .putShort(20, 512.toShort()) // rx5g => 0.0 dB
+            .put(22, 17.toByte())
+            .put(23, 18.toByte())
+            .array()
+
+        val update = parseSingle(buildFeFrame(0x1719, payload), outerType = 0x31)
+        val fpv = requireNotNull(update.fpvFreqParams)
+        assertEquals(0, fpv.result)
+        assertEquals(2455, fpv.currentFreq)
+        assertEquals(2, fpv.currentMcs)
+        assertEquals(0.0, fpv.currentApSnrDb, 0.01)
+        assertEquals("dual", fpv.availableBandLabel)
+        assertEquals(0.0, fpv.tx2gChanSnrDb, 0.01)
+        assertEquals(3.01, fpv.tx5gChanSnrDb, 0.02)
+        assertEquals(6.02, fpv.rx2gChanSnrDb, 0.02)
+        assertEquals(0.0, fpv.rx5gChanSnrDb, 0.01)
+    }
+
+    @Test
+    fun parseFpvLinkDebugFromFeFrame() {
+        val payload = ByteBuffer.allocate(45).order(ByteOrder.LITTLE_ENDIAN)
+            .put(0, 0x00)
+            .putShort(1, 111.toShort())
+            .putShort(3, 222.toShort())
+            .putShort(5, 333.toShort())
+            .put(7, 4.toByte())
+            .put(8, 5.toByte())
+            .putShort(13, 444.toShort())
+            .putShort(15, 555.toShort())
+            .putShort(17, 666.toShort())
+            .put(19, 6.toByte())
+            .put(20, 7.toByte())
+            .put(25, 0x01) // channel_count
+            .put(37, 0x05) // mcs raw => 3
+            .put(42, 0x01) // dev_rf_state
+            .array().also {
+                // mcsThroughput stored big-endian in the official parser tail.
+                it[38] = 0x00
+                it[39] = 0x01
+                it[40] = 0xE2.toByte()
+                it[41] = 0x40
+                // videoRate stored big-endian.
+                it[43] = 0x10
+                it[44] = 0xE1.toByte()
+            }
+
+        val update = parseSingle(buildFeFrame(0x1717, payload), outerType = 0x31)
+        val fpv = requireNotNull(update.fpvLinkDebug)
+        assertTrue(fpv.isSuccess)
+        assertEquals(111, fpv.remoterSnr)
+        assertEquals(222, fpv.remoterLdpcErr)
+        assertEquals(333, fpv.remoterLdpcNum)
+        assertEquals(4, fpv.remoterGainA)
+        assertEquals(5, fpv.remoterGainB)
+        assertEquals(444, fpv.flightSnr)
+        assertEquals(555, fpv.flightLdpcErr)
+        assertEquals(666, fpv.flightLdpcNum)
+        assertEquals(6, fpv.flightGainA)
+        assertEquals(7, fpv.flightGainB)
+        assertEquals(1, fpv.channelCount)
+        assertEquals(3, fpv.mcs)
+        assertEquals(123456, fpv.mcsThroughput)
+        assertTrue(fpv.devRfState!!)
+        assertEquals(4321, fpv.videoRate)
+    }
+
     private fun gimbalPayload(
         rollDeg: Double, pitchDeg: Double, yawDeg: Double,
         rollSpeed: Float, pitchSpeed: Float, yawSpeed: Float, errorStatus: Int,
