@@ -1,0 +1,425 @@
+# AGENTS.md — `android/`
+
+Android AoA bridge notes for continuing development.
+
+This file is intentionally practical: it records the current behavior, the
+important compatibility quirks, and the quickest ways to validate changes.
+
+Also see [`TODO.md`](TODO.md) for the current outstanding Android tasks.
+
+---
+
+## Scope
+
+This `android/` tree is the recommended production transport path for the repo.
+It hosts the phone-side AoA bridge and now also a growing subset of MAVLink,
+mission, and Remote ID behavior.
+
+Keep the existing USB/TCP/AoA forwarding path intact while extending Android.
+When reasoning about bridge semantics, use the Python bridge as the oracle.
+Do **not** invent new semantics when Python already defines them.
+
+---
+
+## Current Android status
+
+As of the latest validated work, Android now supports:
+
+- phone-hosted MAVLink UDP listener on `:14550`
+- local telemetry display in-app
+- broad MAVLink telemetry + discovery emission to QGC
+- mission upload from QGC
+- mission start / pause / resume handling
+- mission progress emission
+- mission completion corroboration
+- mission/MAVLink JSONL logging
+- Remote ID read/write transport and logging
+- key QGC mission/control compatibility behaviors
+
+### Important QGC-compatible command behavior already implemented
+
+Android currently handles these MAVLink control paths:
+
+- `MAV_CMD_DO_SET_MODE`
+  - `GUIDED (4)` → ACK accepted + temporary heartbeat `custom_mode=4`
+  - `AUTO (3)` → mission-start compatibility path
+  - `RTL (6)` and `SMART_RTL (20)` → dispatch Potensic RTH command
+  - `LAND (9)` → dispatch Potensic land command
+  - `LOITER (5)` → ACK accepted no-op
+- `MAV_CMD_COMPONENT_ARM_DISARM`
+  - ACK accepted
+  - fake armed/disarmed heartbeat state for QGC compatibility
+- `MAV_CMD_MISSION_START`
+  - ACK accepted immediately (terminal ACK, not `IN_PROGRESS`)
+  - real mission success/failure is confirmed from telemetry/logging, not by a later ACK
+- `MAV_CMD_DO_PAUSE_CONTINUE`
+  - pause stops the mission, disables camera trigger, and stores telemetry-sourced resume index
+  - resume restarts from the stored index with Python-oracle-compatible reject ordering
+- `MAV_CMD_DO_SET_MISSION_CURRENT`
+  - `reset=0` → ACK accepted no-op
+  - `reset>=1` → routes through the pause path for Python parity
+- `MAV_CMD_NAV_TAKEOFF`
+  - dispatch Potensic takeoff command frame
+  - ACK accepted
+- `MAV_CMD_NAV_LAND`
+  - dispatch Potensic land command frame
+  - ACK accepted
+- `MAV_CMD_NAV_RETURN_TO_LAUNCH`
+  - dispatch Potensic RTH command frame
+  - ACK accepted
+
+### Important QGC quirk discovered during runtime validation
+
+QGC does **not** always use direct NAV commands.
+For example:
+
+- landing from QGC was observed as `DO_SET_MODE custom_mode=9` (LAND), **not** `NAV_LAND`
+- mission start often begins with `DO_SET_MODE GUIDED`, then `DO_SET_MODE AUTO` or `MISSION_START`
+
+Do not assume a UI action maps to the obvious MAVLink command. Always confirm in
+`mavlink-*.jsonl`.
+
+---
+
+## Key files
+
+### Service / wiring
+- `app/src/main/java/com/atomlink/aoabridge/AoABridgeService.kt`
+  - top-level service wiring
+  - owns USB TX queue, telemetry observer, mission handler, Remote ID manager
+
+### MAVLink
+- `app/src/main/java/com/atomlink/aoabridge/mavlink/MavlinkUdpServer.kt`
+  - UDP listener on `14550`
+  - heartbeat generation
+  - command intake
+  - client lock-on behavior
+  - temporary mode override / armed override behavior
+- `app/src/main/java/com/atomlink/aoabridge/mavlink/MavlinkJsonlLogger.kt`
+  - MAVLink JSONL logs
+- `app/src/main/java/com/atomlink/aoabridge/mavlink/MissionProgressTracker.kt`
+  - `MISSION_CURRENT`
+  - `MISSION_ITEM_REACHED`
+  - mission completion corroboration
+
+### Mission
+- `app/src/main/java/com/atomlink/aoabridge/mission/MissionProtocolHandler.kt`
+  - MAVLink mission protocol + command handling
+  - central QGC compatibility logic
+- `app/src/main/java/com/atomlink/aoabridge/mission/WaypointUploader.kt`
+  - sends Potensic mission frames
+  - waits for telemetry confirmations
+- `app/src/main/java/com/atomlink/aoabridge/mission/WaypointProtocol.kt`
+  - low-level Potensic mission / command frame builders
+- `app/src/main/java/com/atomlink/aoabridge/mission/MissionDebugJsonlLogger.kt`
+  - mission / K-frame / Remote ID JSONL logs
+
+### Remote ID
+- `app/src/main/java/com/atomlink/aoabridge/remoteid/RemoteIdManager.kt`
+- `app/src/main/java/com/atomlink/aoabridge/remoteid/RemoteIdProtocol.kt`
+
+### Telemetry parsing
+- `app/src/main/java/com/atomlink/aoabridge/telemetry/InnerFrameParser.kt`
+- `app/src/main/java/com/atomlink/aoabridge/telemetry/TelemetryModels.kt`
+- `app/src/main/java/com/atomlink/aoabridge/telemetry/TelemetryObserver.kt`
+
+---
+
+## Potensic command frames currently mirrored from Python
+
+These are intentionally mirrored from the Python bridge.
+If behavior changes, update both sides deliberately.
+
+- Takeoff:
+  - `fffd08000103048d00010183`
+- Land:
+  - `fffd08000103048f00020182`
+- Return-to-home:
+  - `fffd0800010304000003010c`
+
+When adding future simple flight commands, prefer mirroring Python’s exact bytes
+unless there is strong runtime evidence they need to differ.
+
+---
+
+## Mission semantics to preserve
+
+### ACK semantics
+For QGC compatibility, Android should usually match Python:
+
+- `MISSION_START` gets immediate terminal `COMMAND_ACK(..., ACCEPTED)`
+- do **not** send `IN_PROGRESS` and then a later terminal `COMMAND_ACK`
+  unless you have hard evidence QGC expects that specific pattern
+
+The real success/failure of mission start is derived from Potensic telemetry and
+logged in mission JSONL.
+
+### Mission start confirmation sources
+Mission start is considered confirmed from:
+
+- task ACK success
+- progress change / route change
+- entering waypoint mode in flight-state telemetry
+
+### Mission completion corroboration
+Final waypoint arrival alone is a soft signal. Completion should be corroborated
+by one of:
+
+- waypoint stop ACK success
+- waypoint-mode exit
+- timeout fallback
+
+### Mission upload compatibility
+Keep support for:
+
+- `MISSION_ITEM_INT`
+- legacy `MISSION_ITEM`
+- `MISSION_REQUEST_INT`
+- legacy `MISSION_REQUEST`
+
+### `mission_type` compatibility matters
+QGC performs follow-up empty uploads for:
+
+- `FENCE`
+- `RALLY`
+
+ACKs and requests must preserve the requested `mission_type`, or QGC rejects the
+upload as malformed.
+
+---
+
+## Remote ID policy
+
+The current policy is:
+
+- QGC / MAVLink is the RID source of truth
+- Android is bridge / transport / logging only
+- there is **no** permanent phone-owned RID UI
+- `ACTION_REMOTE_ID_READ` remains as a debug hook
+
+### Current RID flow
+- service startup automatically sends Potensic RID READ
+- readback is parsed from `cmd=0x1200`, `sub=0x73`
+- readback becomes the baseline Potensic config
+- QGC-provided identity updates are overlaid onto that baseline
+- if a write arrives before config is known, Android defers it and flushes it
+  after readback arrives
+
+### Current RID constraints
+- blank region defaults to `US`
+- blank/zero readback `ridType` must not clobber product type to `0`
+- for `US`, blank `registry_id` still blocks Potensic RID WRITE
+- `BasicId.uasId` is kept as Potensic `self_id`
+
+Do not reintroduce a phone settings UI unless explicitly requested.
+
+---
+
+## Logging and diagnostics
+
+### App-private logs
+Logs live under app-private storage:
+
+- `/data/data/com.atomlink.aoabridge/files/logs/`
+- `/data/user/0/com.atomlink.aoabridge/files/logs/`
+
+App id:
+
+- `com.atomlink.aoabridge`
+
+### Recommended log retrieval
+Use one of:
+
+- in-app **Share Logs**
+- `adb shell run-as com.atomlink.aoabridge ls -l files/logs`
+- `adb exec-out run-as com.atomlink.aoabridge sh -c 'cat files/logs/<file>.jsonl' > /tmp/<file>.jsonl`
+- `adb exec-out run-as com.atomlink.aoabridge sh -c 'cd files/logs && tar -cf - .' > atomlink-logs.tar`
+
+Plain `adb pull /data/user/0/...` will fail with permission denied.
+
+### Log types
+- `mavlink-*.jsonl`
+  - inbound/outbound MAVLink
+  - use this first to see what QGC actually sent
+- `mission-*.jsonl`
+  - Potensic K-frames for mission and Remote ID
+  - mission lifecycle logging
+  - start-confirmation and failure reasons
+
+### Practical debugging rule
+If a QGC button “does nothing”, check `mavlink-*.jsonl` before touching code.
+Very often the issue is that QGC sent a different command than expected.
+
+Examples already observed:
+
+- mission start path using `DO_SET_MODE GUIDED` then `AUTO`
+- landing via `DO_SET_MODE LAND`
+
+---
+
+## Build / test workflow
+
+Run from the repo root:
+
+```bash
+./gradlew testDebugUnitTest --no-daemon
+./gradlew assembleDebug --no-daemon
+```
+
+Useful focused runs:
+
+```bash
+./gradlew testDebugUnitTest --tests com.atomlink.aoabridge.mission.MissionProtocolHandlerTest --no-daemon
+./gradlew testDebugUnitTest --tests com.atomlink.aoabridge.mission.WaypointUploaderTest --no-daemon
+./gradlew testDebugUnitTest --tests com.atomlink.aoabridge.remoteid.RemoteIdManagerTest --no-daemon
+```
+
+Nix/SDK warnings about inconsistent Android SDK package locations are currently
+non-fatal and expected in this environment.
+
+---
+
+## Runtime validation checklist
+
+When validating with QGC on-device, verify these separately:
+
+### Basic command compatibility
+- arm/disarm
+- takeoff
+- land
+- return-to-home
+
+### Mission flow
+- upload succeeds
+- empty GeoFence/Rally phases succeed
+- `DO_SET_MODE GUIDED` gets ACKed
+- heartbeat temporarily shows `custom_mode=4`
+- `DO_SET_MODE AUTO` or `MISSION_START` gets accepted
+- Potensic mission start frame is sent
+- `MISSION_CURRENT` / `MISSION_ITEM_REACHED` emit
+- completion transitions to complete
+
+### Remote ID flow
+- startup RID READ is sent
+- RID readback is parsed
+- ODID component `236` is visible to QGC
+- QGC ODID updates trigger Potensic RID WRITE
+
+---
+
+## Current known gaps / next likely work
+
+These are the most likely follow-ups:
+
+1. **Mission start runtime parity on real devices**
+   - upload now works
+   - command compatibility improved
+   - but start confirmation still depends on what Potensic telemetry actually reports
+
+2. **Waypoint photo-action parity**
+   - do not focus on interval/timelapse first unless needed
+   - likely next parity item is Python’s pre-start camera single-shot/photo-mode priming
+
+3. **Mission completion JSONL polish**
+   - `MissionProgressTracker` already knows completion source
+   - optional: wire that through to explicit mission completion log records everywhere
+
+4. **Broader MAVLink status coverage**
+   - richer status for QGC where runtime logs show it still helps
+   - fill any remaining small/status-only parity gaps driven by real QGC behavior
+
+5. **Network/UI polish**
+   - optional phone IP display
+   - connected QGC endpoint display
+
+---
+
+## Manual control — design notes (not yet implemented)
+
+`MANUAL_CONTROL` / `RC_CHANNELS_OVERRIDE` stick forwarding from QGC is planned
+but not yet implemented in Android. The Python bridge has this behavior; it is
+**not shipped** in the APK because it requires custom RC firmware that most
+users won't have.
+
+### Why custom firmware is needed
+
+The RC's STM32 (IC2) constantly reads physical RC sticks and sends Slink stick
+frames over UART to the drone at ~50 Hz. Without a firmware patch, if the
+bridge also injects `MANUAL_CONTROL` stick frames from QGC, both sources reach
+the drone simultaneously — the physical RC and MAVLink fight each other for
+control. Sending conflicting stick inputs to the drone is unsafe.
+
+The custom firmware patch adds a PD2-button toggle gate at `0x0800c2d6` that
+can suppress IC2's stick frames when MAVLink injection is active. Boot default
+is safe (`uart_tx_enabled = 1`, manual RC control works normally).
+
+### Planned Mode 1 vs Mode 2 detection
+
+The bridge will detect whether raw `RCStickValues` telemetry is present:
+
+- **Mode 1** (sticks suppressed, custom firmware): `snap.rc_sticks is None` —
+  QGC has full joystick authority via `MANUAL_CONTROL`. Arm/disarm from QGC
+  work. This is the normal mode for QGC-controlled flight.
+- **Mode 2** (sticks streaming, stock firmware): `snap.rc_sticks is not None` —
+  physical RC owns control. `MANUAL_CONTROL` and `RC_CHANNELS_OVERRIDE` from
+  QGC are dropped. Arm/disarm from QGC are rejected with
+  `MAV_RESULT_DENIED`. Mission, camera, gimbal, telemetry, and Remote ID all
+  work normally.
+
+When implemented, `MavlinkUdpServer` will emit `manual_control_enabled` in the
+heartbeat based on this detection (`true` in Mode 1, `false` in Mode 2).
+
+
+
+---
+
+## Important do-not-regress behaviors
+
+- Do not revert `MISSION_START` back to `IN_PROGRESS` + delayed final ACK.
+  QGC timed out on that.
+- Do not remove `mission_type` preservation for `FENCE`/`RALLY`.
+- Do not remove the fake armed heartbeat override.
+  QGC arm/start flows depend on it.
+- Do not assume land/RTL always arrive as direct NAV commands.
+  QGC may use `DO_SET_MODE`.
+- Do not reintroduce app-owned RID config UI unless explicitly requested.
+- Do not assume app-private logs are directly pullable without `run-as` or Share Logs.
+
+---
+
+## If resuming after a long gap
+
+Start here:
+
+1. read this file
+2. inspect latest Android JSONL logs from a real run
+3. compare with Python bridge behavior
+4. run:
+   ```bash
+   ./gradlew testDebugUnitTest assembleDebug --no-daemon
+   ```
+5. only then make the next runtime-driven change
+
+The biggest risk in this tree is not build failure; it is subtle QGC / Potensic
+behavior drift. Prefer runtime evidence over assumptions.
+
+---
+
+## About the Atom 2 drone
+
+The drone is more capable than it looks:
+
+- **Linux 5.10** running on a HiSilicon HI3519DV500 (aarch64) SoC in the camera
+  module
+- **Integrated NPU** running ML models for obstacle avoidance, subject tracking,
+  and cinematic shot modes (Circle, Screw, Comet, Skyward, Hitchcock, etc.)
+- **13 AI camera modes** — automated cinematic sequences controllable via Slink
+  protocol
+- **8-slot 1VN mode** — native multi-drone architecture in the RC firmware
+- **AR8030 datalink** — custom RC↔drone communication protocol
+- **GD32F470VG flight controller** — ARM Cortex-M4, 128KB flash, waypoint agent
+  with 16KB stack
+- **ESC firmware** with tunable PID profiles (P/I/D values modifiable via OTA)
+
+This is a full Linux-based drone with ML inference, not a simple microcontroller
+platform. The bridge sits on top of a surprisingly rich stack.
