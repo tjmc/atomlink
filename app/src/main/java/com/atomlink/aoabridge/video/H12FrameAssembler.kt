@@ -19,6 +19,8 @@ data class H12Frame(
     val width: Int,
     /** Frame height from h12 header. */
     val height: Int,
+    /** Sequence number from h12 header (LE u16, wraps at 65535). */
+    val sequence: Int,
     /** Data type from h12 header (codec indicator). */
     val dataType: Int,
     /** Intra-frame flag from h12 header (1 = keyframe/IDR). */
@@ -55,8 +57,9 @@ class H12FrameAssembler(
     companion object {
         private const val TAG = "H12FrameAssembler"
         private const val HEADER_SIZE = 24
-        private const val MARKER = 0xFFAABBCC.toInt()
         private const val MAX_BUFFER_SIZE = 2 * 1024 * 1024  // 2 MB
+        private const val NO_MARKER_RETAIN_BYTES = 3
+        private const val NO_MARKER_WARN_INTERVAL_MS = 2_000L
 
         // Reasonable sanity bounds for parsed fields.
         private const val MAX_REASONABLE_WIDTH = 4096
@@ -69,6 +72,10 @@ class H12FrameAssembler(
     private var framesParsed = 0L
     private var parseErrors = 0L
     private var resyncs = 0L
+    private var noMarkerDiscards = 0L
+    private var noMarkerBytesDiscarded = 0L
+    private var lastNoMarkerWarnAtMs = 0L
+    private var suppressedNoMarkerWarnings = 0L
 
     /** Feed raw payload bytes into the assembler. */
     fun feed(data: ByteArray) {
@@ -84,11 +91,23 @@ class H12FrameAssembler(
         val markerPos = findMarker(buf)
 
         if (markerPos < 0) {
-            // No marker found — discard everything and wait for more data.
+            // No marker found. Keep a short tail so a marker split across USB
+            // reads can still be recovered on the next feed() call.
             if (buf.size > HEADER_SIZE * 2) {
-                Log.w(TAG, "No marker found in ${buf.size} bytes, clearing buffer")
-                parseErrors++
-                buffer.reset()
+                val retained = minOf(NO_MARKER_RETAIN_BYTES, buf.size)
+                val discarded = buf.size - retained
+                if (discarded > 0) {
+                    parseErrors++
+                    noMarkerDiscards++
+                    noMarkerBytesDiscarded += discarded.toLong()
+                    retainTail(retained)
+                    logNoMarkerDiscard(
+                        reason = "No marker found",
+                        originalBytes = buf.size,
+                        discardedBytes = discarded,
+                        retainedBytes = retained,
+                    )
+                }
             }
             return
         }
@@ -117,9 +136,19 @@ class H12FrameAssembler(
 
         // Check buffer cap.
         if (buffer.size() > MAX_BUFFER_SIZE) {
-            Log.w(TAG, "Buffer overflow (${buffer.size()} bytes), clearing")
+            val originalSize = buffer.size()
+            val retained = minOf(NO_MARKER_RETAIN_BYTES, originalSize)
+            val discarded = originalSize - retained
             parseErrors++
-            buffer.reset()
+            noMarkerDiscards++
+            noMarkerBytesDiscarded += discarded.toLong()
+            retainTail(retained)
+            logNoMarkerDiscard(
+                reason = "Buffer overflow",
+                originalBytes = originalSize,
+                discardedBytes = discarded,
+                retainedBytes = retained,
+            )
         }
     }
 
@@ -152,6 +181,9 @@ class H12FrameAssembler(
         bb.position(4)
         val width = bb.getShort().toInt() and 0xFFFF
         val height = bb.getShort().toInt() and 0xFFFF
+
+        bb.position(8)
+        val sequence = bb.short.toInt() and 0xFFFF
 
         bb.position(10)
         val dataType = bb.get().toInt() and 0xFF
@@ -205,6 +237,7 @@ class H12FrameAssembler(
             nalBytes = nalBytes,
             width = width,
             height = height,
+            sequence = sequence,
             dataType = dataType,
             intraFlag = intraFlag,
             receivedAtNs = System.nanoTime(),
@@ -224,9 +257,49 @@ class H12FrameAssembler(
         }
     }
 
+    /** Retain only the last [n] bytes from the internal buffer. */
+    private fun retainTail(n: Int) {
+        val buf = buffer.toByteArray()
+        buffer.reset()
+        if (n <= 0 || buf.isEmpty()) {
+            return
+        }
+        val keep = minOf(n, buf.size)
+        buffer.write(buf, buf.size - keep, keep)
+    }
+
+    private fun logNoMarkerDiscard(
+        reason: String,
+        originalBytes: Int,
+        discardedBytes: Int,
+        retainedBytes: Int,
+    ) {
+        val now = System.currentTimeMillis()
+        if (lastNoMarkerWarnAtMs == 0L || now - lastNoMarkerWarnAtMs >= NO_MARKER_WARN_INTERVAL_MS) {
+            val suppressed = suppressedNoMarkerWarnings
+            suppressedNoMarkerWarnings = 0L
+            lastNoMarkerWarnAtMs = now
+            val suffix = if (suppressed > 0L) " suppressed=$suppressed" else ""
+            Log.w(
+                TAG,
+                "$reason in $originalBytes bytes, discarded=$discardedBytes retained_tail=$retainedBytes$suffix",
+            )
+        } else {
+            suppressedNoMarkerWarnings++
+        }
+    }
+
     /** Reset the assembler state (e.g., on disconnect). */
     fun reset() {
         buffer.reset()
+        totalBytesIn = 0L
+        framesParsed = 0L
+        parseErrors = 0L
+        resyncs = 0L
+        noMarkerDiscards = 0L
+        noMarkerBytesDiscarded = 0L
+        lastNoMarkerWarnAtMs = 0L
+        suppressedNoMarkerWarnings = 0L
     }
 
     // ── Stats ──
@@ -236,10 +309,20 @@ class H12FrameAssembler(
         val framesParsed: Long,
         val parseErrors: Long,
         val resyncs: Long,
+        val noMarkerDiscards: Long,
+        val noMarkerBytesDiscarded: Long,
         val bufferBytes: Int,
     )
 
     fun stats(): Stats {
-        return Stats(totalBytesIn, framesParsed, parseErrors, resyncs, buffer.size())
+        return Stats(
+            totalBytesIn = totalBytesIn,
+            framesParsed = framesParsed,
+            parseErrors = parseErrors,
+            resyncs = resyncs,
+            noMarkerDiscards = noMarkerDiscards,
+            noMarkerBytesDiscarded = noMarkerBytesDiscarded,
+            bufferBytes = buffer.size(),
+        )
     }
 }

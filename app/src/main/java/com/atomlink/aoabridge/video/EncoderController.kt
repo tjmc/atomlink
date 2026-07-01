@@ -339,9 +339,17 @@ class EncoderController(
         val syncFrameRequests: Long,
         val encoderInitCount: Long,
         val hasSpsPps: Boolean,
+        val latencySamples: Long,
+        val latencyAvgMs: Double?,
+        val latencyMinMs: Double?,
+        val latencyMaxMs: Double?,
     )
 
     fun stats(): Stats {
+        val samples = latencySamples
+        val avgMs = if (samples > 0) (latencySumUs.toDouble() / samples) / 1000.0 else null
+        val minMs = if (samples > 0 && latencyMinUs != Long.MAX_VALUE) latencyMinUs / 1000.0 else null
+        val maxMs = if (samples > 0) latencyMaxUs / 1000.0 else null
         return Stats(
             running = running,
             accessUnitsEmitted = accessUnitsEmitted,
@@ -349,6 +357,10 @@ class EncoderController(
             syncFrameRequests = syncFrameRequests,
             encoderInitCount = encoderInitCount,
             hasSpsPps = encoderSps != null && encoderPps != null,
+            latencySamples = samples,
+            latencyAvgMs = avgMs,
+            latencyMinMs = minMs,
+            latencyMaxMs = maxMs,
         )
     }
 }

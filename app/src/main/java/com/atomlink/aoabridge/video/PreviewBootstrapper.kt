@@ -57,9 +57,21 @@ class PreviewBootstrapper(private val txQueue: UsbTxQueue) {
         Log.d(TAG, "Enqueued preview-start (${startFrame.size}B)")
 
         // 4. IDR request for fresh keyframe.
+        requestIdr(source = "video_bootstrap_idr")
+    }
+
+    /**
+     * Request a fresh source IDR frame from the drone.
+     */
+    fun requestIdr(source: String = "video_idr_request"): Boolean {
         val idrFrame = buildIdrRequestFrame()
-        txQueue.offer(idrFrame, "video_bootstrap_idr")
-        Log.d(TAG, "Enqueued IDR (${idrFrame.size}B)")
+        val offered = txQueue.offer(idrFrame, source)
+        if (offered) {
+            Log.d(TAG, "Enqueued IDR (${idrFrame.size}B) from $source")
+        } else {
+            Log.w(TAG, "Dropped IDR request from $source (USB TX queue full)")
+        }
+        return offered
     }
 
     /**
