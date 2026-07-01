@@ -1,6 +1,7 @@
 package com.atomlink.aoabridge.mission
 
 import android.util.Log
+import com.atomlink.aoabridge.telemetry.FlightSettingsLite
 import com.atomlink.aoabridge.telemetry.RemoteIdConfigLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.telemetry.WaypointDataAckLite
@@ -26,6 +27,7 @@ class MissionDebugJsonlLogger(baseDir: File) {
     private var lastDataAck: WaypointDataAckLite? = null
     private var lastTaskAck: WaypointTaskAckLite? = null
     private var lastProgress: WaypointProgressLite? = null
+    private var lastFlightSettings: FlightSettingsLite? = null
     private var lastRemoteIdConfig: RemoteIdConfigLite? = null
 
     init {
@@ -101,6 +103,24 @@ class MissionDebugJsonlLogger(baseDir: File) {
                 writeInboundRecord(
                     event = "waypoint_progress",
                     fields = progressFields(it),
+                )
+            }
+        }
+        snapshot.flightSettings?.let {
+            if (it != lastFlightSettings) {
+                lastFlightSettings = it
+                writeInboundRecord(
+                    event = "flight_settings_readback",
+                    fields = linkedMapOf(
+                        "request_id" to it.requestId,
+                        "limit_height_m" to it.limitHeightM,
+                        "limit_distance_m" to it.limitDistanceM,
+                        "return_height_m" to it.returnHeightM,
+                        "beginner_mode" to it.beginnerMode,
+                        "rocker_mode" to it.rockerMode,
+                        "lost_action" to it.lostAction,
+                        "speed_mode" to it.speedMode,
+                    ),
                 )
             }
         }

@@ -139,11 +139,15 @@ object InnerFrameParser {
             return null
         }
         val subType = payload[0].u8()
-        if (subType !in 1..2 || payload.size < 18) {
+        // Matches the working Python parser and official app kz1/gz1 parser:
+        //   byte 0    subtype (1/2 = current/set settings response)
+        //   bytes 1-2 request id
+        //   byte 3    result (0 = success)
+        //   bytes 4-17 current settings fields
+        if (subType !in 1..2 || payload.size < 18 || payload[3].u8() != 0) {
             return null
         }
-        val body = payload.copyOfRange(1, payload.size)
-        return parseFlightSettings(body)?.let { PartialTelemetryUpdate(flightSettings = it) }
+        return parseFlightSettingsResponse(payload)?.let { PartialTelemetryUpdate(flightSettings = it) }
     }
 
     private fun parseGps(data: ByteArray): GpsTelemetryLite? {
@@ -338,18 +342,23 @@ object InnerFrameParser {
         )
     }
 
-    private fun parseFlightSettings(data: ByteArray): FlightSettingsLite? {
-        if (data.size < 17) {
+    private fun parseFlightSettingsResponse(data: ByteArray): FlightSettingsLite? {
+        if (data.size < 18) {
             return null
         }
         return FlightSettingsLite(
-            limitHeightM = data.u16le(3),
-            limitDistanceM = data.u16le(5),
-            returnHeightM = data.u16le(7),
-            beginnerMode = data[9].u8() != 0,
-            rockerMode = data[10].u8(),
-            lostAction = data[11].u8(),
-            speedMode = data[12].u8(),
+            requestId = data.u16le(1),
+            limitHeightM = data.u16le(4),
+            limitDistanceM = data.u16le(6),
+            returnHeightM = data.u16le(8),
+            beginnerMode = data[10].u8() != 0,
+            rockerMode = data[11].u8(),
+            lostAction = data[12].u8(),
+            speedMode = data[13].u8(),
+            leftRockerVertical = data[14].u8(),
+            leftRockerHorizontal = data[15].u8(),
+            rightRockerVertical = data[16].u8(),
+            rightRockerHorizontal = data[17].u8(),
         )
     }
 

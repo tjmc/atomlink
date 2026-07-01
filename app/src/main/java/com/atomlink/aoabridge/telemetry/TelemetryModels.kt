@@ -100,6 +100,11 @@ data class FlightSettingsLite(
     val rockerMode: Int = 0,
     val lostAction: Int = 0,
     val speedMode: Int = 1,
+    val requestId: Int = 0,
+    val leftRockerVertical: Int = 0,
+    val leftRockerHorizontal: Int = 0,
+    val rightRockerVertical: Int = 0,
+    val rightRockerHorizontal: Int = 0,
 )
 
 data class WaypointHeadAckLite(

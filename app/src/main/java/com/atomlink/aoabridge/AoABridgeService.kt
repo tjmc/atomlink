@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.IBinder
 import android.net.wifi.WifiManager
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.atomlink.aoabridge.UsbAccessorySession.UsbSessionListener
@@ -55,6 +56,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         @Volatile var latestTelemetryText = "Waiting for local telemetry..."
         @Volatile var isRunning = false
         private const val TAG = "AoABridgeService"
+        private const val SAFETY_FLIGHT_SETTINGS_MIN_RETRY_MS = 2_000L
         val INIT_FRAME = byteArrayOf(
             0xFE.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x12.toByte(),
             0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x01.toByte(),
@@ -92,6 +94,7 @@ class AoABridgeService : Service(), UsbSessionListener {
     private var compatibilityParameters: CompatibilityParameterStore? = null
     @Volatile private var latestTelemetrySnapshot: TelemetrySnapshotLite? = null
     @Volatile private var latestMavlinkText = "MAVLink UDP: not started"
+    @Volatile private var lastSafetyFlightSettingsTxMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -178,6 +181,7 @@ class AoABridgeService : Service(), UsbSessionListener {
             usbTxQueue = UsbTxQueue()
             latestTelemetrySnapshot = null
             latestMavlinkText = "MAVLink UDP: listening on :14550, waiting for QGC"
+            lastSafetyFlightSettingsTxMs = 0L
             missionTelemetryLatch = MissionTelemetryLatch()
             missionDebugLogger = try {
                 MissionDebugJsonlLogger(filesDir).also {
@@ -206,6 +210,9 @@ class AoABridgeService : Service(), UsbSessionListener {
                 onArmedOverride = { armed, durationMs ->
                     mavlinkServer?.setArmedOverride(armed, durationMs)
                 },
+                onFlightSettingsSafetyNudge = { reason ->
+                    enqueueSafetyFlightSettings(reason)
+                },
                 defaultCruiseSpeedMsProvider = {
                     val wpnavSpeedCmS = sharedCompatibilityParameters.currentValue("WPNAV_SPEED") ?: 0f
                     if (wpnavSpeedCmS > 0f) wpnavSpeedCmS / 100.0 else 0.0
@@ -220,7 +227,6 @@ class AoABridgeService : Service(), UsbSessionListener {
                 onStatus = { text -> Log.i(TAG, text) },
             )
             remoteIdManager?.requestRead()
-            enqueueStartupFlightSettings()
             mavlinkJsonlLogger = try {
                 MavlinkJsonlLogger(filesDir).also {
                     Log.i(TAG, "MAVLink JSONL logging enabled: ${it.path}")
@@ -291,6 +297,8 @@ class AoABridgeService : Service(), UsbSessionListener {
 
         heartbeatThread = Thread { heartbeatLoop(generation) }
         heartbeatThread?.start()
+
+        scheduleStartupFlightSettingsSync(generation)
     }
 
     override fun onAccessoryClosed(reason: String) {
@@ -467,19 +475,84 @@ class AoABridgeService : Service(), UsbSessionListener {
      * Mirrors the Python bridge force write in
      * src/atomlink/bridge/main.py (beginner_mode=off, limit=120m/500m).
      */
+    private fun scheduleStartupFlightSettingsSync(generation: Int) {
+        Thread({
+            enqueueFlightSettingsRead("startup")
+            Thread.sleep(300L)
+            if (generation == sessionGeneration && writerRunning) {
+                enqueueStartupFlightSettings()
+            }
+        }, "FlightSettingsStartupSync").start()
+    }
+
+    private fun enqueueFlightSettingsRead(reason: String) {
+        val frame = WaypointProtocol.buildFlightSettingsReadFrame()
+        missionDebugLogger?.logTx(frame, "flight_settings_read")
+        if (usbTxQueue?.offer(frame, "flight_settings_read") == true) {
+            Log.i(TAG, "Queued flight settings READ for $reason")
+        } else {
+            Log.w(TAG, "Failed to queue flight settings READ for $reason")
+        }
+    }
+
     private fun enqueueStartupFlightSettings() {
+        val settings = latestTelemetrySnapshot?.flightSettings
         val frame = WaypointProtocol.buildFlightSettingsFrame(
+            droneSn = settings?.requestId ?: 0,
             limitHeight = 120,
             limitDistance = 500,
-            returnHeight = 120,
+            returnHeight = settings?.returnHeightM ?: 30,
             beginnerMode = false,
-            speedMode = 1,
+            rockerMode = settings?.rockerMode ?: 0,
+            lostAction = settings?.lostAction ?: 0,
+            speedMode = settings?.speedMode?.takeIf { it in 1..2 } ?: 1,
         )
-        missionDebugLogger?.logTx(frame)
+        missionDebugLogger?.logTx(frame, "flight_settings")
         if (usbTxQueue?.offer(frame, "flight_settings") == true) {
             Log.i(TAG, "Queued startup flight settings WRITE: beginner=off limit=120m/500m")
         } else {
             Log.w(TAG, "Failed to queue startup flight settings WRITE")
+        }
+    }
+
+    private fun enqueueSafetyFlightSettings(reason: String) {
+        val settings = latestTelemetrySnapshot?.flightSettings
+        val alreadySafe = settings != null &&
+            !settings.beginnerMode &&
+            settings.limitHeightM >= 120 &&
+            settings.limitDistanceM >= 500 &&
+            settings.returnHeightM >= 30
+        if (alreadySafe) {
+            Log.i(
+                TAG,
+                "Flight settings already safe before $reason: " +
+                    "beginner=off limit=${settings.limitHeightM}m/${settings.limitDistanceM}m return=${settings.returnHeightM}m",
+            )
+            return
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = now - lastSafetyFlightSettingsTxMs
+        if (lastSafetyFlightSettingsTxMs != 0L && elapsed < SAFETY_FLIGHT_SETTINGS_MIN_RETRY_MS) {
+            Log.i(TAG, "Skipping flight settings safety resend before $reason: last send ${elapsed}ms ago")
+            return
+        }
+        lastSafetyFlightSettingsTxMs = now
+
+        val frame = WaypointProtocol.buildFlightSettingsFrame(
+            limitHeight = maxOf(settings?.limitHeightM ?: 120, 120),
+            limitDistance = maxOf(settings?.limitDistanceM ?: 500, 500),
+            returnHeight = settings?.returnHeightM ?: 30,
+            beginnerMode = false,
+            rockerMode = settings?.rockerMode ?: 0,
+            lostAction = settings?.lostAction ?: 0,
+            speedMode = settings?.speedMode?.takeIf { it in 1..2 } ?: 1,
+        )
+        missionDebugLogger?.logTx(frame, "flight_settings")
+        if (usbTxQueue?.offer(frame, "flight_settings") == true) {
+            Log.i(TAG, "Queued flight settings safety resend before $reason")
+        } else {
+            Log.w(TAG, "Failed to queue flight settings safety resend before $reason")
         }
     }
 

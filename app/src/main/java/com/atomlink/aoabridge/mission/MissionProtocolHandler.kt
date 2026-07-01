@@ -106,6 +106,7 @@ class MissionProtocolHandler(
     private val localSystemId: UByte = 1u,
     private val onCustomModeOverride: (customMode: UInt?, durationMs: Long) -> Unit = { _, _ -> },
     private val onArmedOverride: (armed: Boolean?, durationMs: Long) -> Unit = { _, _ -> },
+    private val onFlightSettingsSafetyNudge: (reason: String) -> Unit = {},
     private val defaultCruiseSpeedMsProvider: () -> Double = { 0.0 },
     /**
      * Called when a mission is paused (via DO_PAUSE_CONTINUE or
@@ -622,6 +623,7 @@ class MissionProtocolHandler(
     ) {
         val arm = param1 >= 0.5f
         if (arm) {
+            onFlightSettingsSafetyNudge("arm")
             onArmedOverride(true, ARMED_OVERRIDE_ARM_MS)
             onStatus("ARM acknowledged (RC-controlled, faking armed state)")
         } else {
@@ -639,6 +641,7 @@ class MissionProtocolHandler(
         val customMode = param2.toInt()
         when (customMode) {
             COPTER_MODE_GUIDED -> {
+                onFlightSettingsSafetyNudge("guided")
                 onCustomModeOverride(COPTER_MODE_GUIDED.toUInt(), MODE_OVERRIDE_GUIDED_MS)
                 onStatus("DO_SET_MODE GUIDED accepted")
                 responder.sendCommandAck(frame.systemId, frame.componentId, MavCmd.DO_SET_MODE, MavResult.ACCEPTED)
@@ -720,6 +723,7 @@ class MissionProtocolHandler(
             responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.DENIED)
             return false
         }
+        onFlightSettingsSafetyNudge(statusPrefix)
         onStatus("$statusPrefix requested: mission_id=$missionId start_index=$startIndex")
         responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.ACCEPTED)
         startMissionThread(

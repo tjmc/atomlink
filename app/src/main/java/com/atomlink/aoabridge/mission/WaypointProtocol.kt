@@ -162,6 +162,9 @@ object WaypointProtocol {
     fun buildMissionClearFrame(): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_WAYPOINT_CLEAR, byteArrayOf())
 
+    fun buildFlightSettingsReadFrame(): ByteArray =
+        buildKFrameWithSub(CMD_FLIGHT_CTRL, 0x0E, byteArrayOf())
+
     fun buildFlightSettingsFrame(
         droneSn: Int = 0,
         limitHeight: Int = 120,
