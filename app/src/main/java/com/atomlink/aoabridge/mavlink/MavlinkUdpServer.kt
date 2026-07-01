@@ -925,6 +925,18 @@ class MavlinkUdpServer(
             guard = { it.flightRevLog != null }) { conn, snap ->
             snap.flightRevLog?.let { sendUnsignedV2Locked(conn, buildEscTelemetry(it)) }
         }
+
+        // VIDEO_STREAM_INFORMATION (~0.2 Hz, mirrors Python video_info_interval=5.0s)
+        // QGC auto-discovers the RTSP stream from this; must be sent proactively
+        // because QGC does not always REQUEST_MESSAGE for msg_id 269.
+        telemetryScheduler.register("video_stream_information", 5000) { conn, _ ->
+            sendUnsignedV2Locked(conn, SYSTEM_ID, CAMERA_COMPONENT_ID, buildVideoStreamInformation())
+        }
+
+        // VIDEO_STREAM_STATUS (~0.2 Hz)
+        telemetryScheduler.register("video_stream_status", 5000) { conn, _ ->
+            sendUnsignedV2Locked(conn, SYSTEM_ID, CAMERA_COMPONENT_ID, buildVideoStreamStatus())
+        }
     }
 
     // -- HOME_POSITION --
