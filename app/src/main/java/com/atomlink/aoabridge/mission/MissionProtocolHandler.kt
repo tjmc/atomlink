@@ -545,27 +545,32 @@ class MissionProtocolHandler(
             return
         }
 
+        val missionId: Long
+        val resumeIndex: Int
         synchronized(lock) {
             // Invalidate any in-flight start thread
             startInProgress = false
             startToken += 1L
 
-            val missionId = storedMissionId
-            val resumeIndex = uploader.lastWaypointIndex()?.coerceAtLeast(0) ?: 0
-            pausedMission = true
-            resumeStartIndex = resumeIndex
-
-            // Stop mission only if one exists
+            missionId = storedMissionId
             if (missionId != 0L) {
-                uploader.stopMission(missionId)
+                resumeIndex = uploader.lastWaypointIndex()?.coerceAtLeast(0) ?: 0
+                pausedMission = true
+                resumeStartIndex = resumeIndex
+            } else {
+                resumeIndex = 0
+                clearPauseStateLocked()
             }
-            // Always try to disable camera trigger
-            uploader.disableCameraTrigger()
-
-            onStatus("Mission paused (resume_index=$resumeIndex)")
-            onMissionPaused()
-            responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.ACCEPTED)
         }
+
+        if (missionId != 0L) {
+            uploader.stopMission(missionId)
+        }
+        uploader.disableCameraTrigger()
+
+        onStatus("Mission paused (resume_index=$resumeIndex)")
+        onMissionPaused()
+        responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.ACCEPTED)
     }
 
     /**
@@ -597,7 +602,6 @@ class MissionProtocolHandler(
                 return
             }
             startIndex = if (pausedMission) resumeStartIndex else 0
-            pausedMission = false
         }
 
         beginMissionStart(
@@ -684,7 +688,7 @@ class MissionProtocolHandler(
         ackCommand: MavCmd,
         startIndex: Int,
         statusPrefix: String,
-    ) {
+    ): Boolean {
         val uploader = uploaderProvider()
         val missionId: Long
         val token: Long
@@ -692,26 +696,27 @@ class MissionProtocolHandler(
             missionId = storedMissionId
             if (missionId == 0L || uploader == null) {
                 responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.DENIED)
-                return
+                return false
             }
             if (uploadInProgress) {
                 onStatus("$statusPrefix rejected: upload in progress")
                 responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.TEMPORARILY_REJECTED)
-                return
+                return false
             }
             if (startInProgress) {
                 onStatus("$statusPrefix rejected: start already in progress")
                 responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.TEMPORARILY_REJECTED)
-                return
+                return false
             }
             startInProgress = true
             startToken += 1L
             token = startToken
+            clearPauseStateLocked()
         }
 
         val confirmedUploader = uploader ?: run {
             responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.DENIED)
-            return
+            return false
         }
         onStatus("$statusPrefix requested: mission_id=$missionId start_index=$startIndex")
         responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.ACCEPTED)
@@ -722,6 +727,7 @@ class MissionProtocolHandler(
             token = token,
             statusPrefix = statusPrefix,
         )
+        return true
     }
 
     private fun startUploadThread(items: List<MissionItemIntLite>, missionId: Long, token: Long, cruiseSpeedMs: Double) {
@@ -746,6 +752,7 @@ class MissionProtocolHandler(
                 if (ok) {
                     storedMissionItems = items
                     storedMissionId = missionId
+                    clearPauseStateLocked()
                 }
             }
             if (ok) {
@@ -796,15 +803,22 @@ class MissionProtocolHandler(
         pendingMissionId = 0L
     }
 
+    private fun clearPauseStateLocked() {
+        pausedMission = false
+        resumeStartIndex = 0
+    }
+
     private fun clearStoredForTypeLocked(type: MavMissionType?) {
         when (type) {
             null, MavMissionType.MISSION -> {
                 storedMissionItems = emptyList()
                 storedMissionId = 0L
+                clearPauseStateLocked()
             }
             MavMissionType.ALL -> {
                 storedMissionItems = emptyList()
                 storedMissionId = 0L
+                clearPauseStateLocked()
             }
             MavMissionType.FENCE,
             MavMissionType.RALLY,

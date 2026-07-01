@@ -314,6 +314,284 @@ class MissionProtocolHandlerTest {
         assertEquals(7.5, uploader.uploadCalls.single().cliSpeedMs, 0.0001)
     }
 
+    // ── DO_SET_MISSION_CURRENT tests ──────────────────────────────────────
+
+    @Test
+    fun doSetMissionCurrentWithoutResetIsNoOpAck() {
+        val handler = MissionProtocolHandler(uploaderProvider = { FakeMissionUploader(uploadResult = true) })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(doSetMissionCurrentCommand(wpIndex = 5, reset = 0), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavCmd.DO_SET_MISSION_CURRENT, responder.commandAcks[0].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
+    }
+
+    @Test
+    fun doSetMissionCurrentWithResetRoutesThroughPausePath() {
+        val uploader = FakeMissionUploader(uploadResult = true)
+        val paused = mutableListOf<Boolean>()
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            onMissionPaused = { paused += true },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(doSetMissionCurrentCommand(wpIndex = 3, reset = 1), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavCmd.DO_SET_MISSION_CURRENT, responder.commandAcks[0].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
+        assertEquals(1, paused.size)
+        assertEquals(1, uploader.disableCameraTriggerCalls)
+    }
+
+    // ── DO_PAUSE_CONTINUE tests ──────────────────────────────────────────
+
+    @Test
+    fun pauseContinuePauseStopsMissionAndStoresResumeIndex() {
+        val uploader = FakeMissionUploader(uploadResult = true, lastWaypointIndex = 7)
+        val paused = mutableListOf<Boolean>()
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            onMissionPaused = { paused += true },
+        )
+        val responder = FakeResponder()
+
+        // Upload and store a mission first
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        // Pause
+        handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavCmd.DO_PAUSE_CONTINUE, responder.commandAcks[0].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
+        assertEquals(1, paused.size)
+        assertEquals(1, uploader.stopCalls)
+        assertEquals(1, uploader.disableCameraTriggerCalls)
+    }
+
+    @Test
+    fun pauseContinueResumeStartsMissionAtStoredResumeIndex() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true, lastWaypointIndex = 5)
+        val paused = mutableListOf<Boolean>()
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            onMissionPaused = { paused += true },
+        )
+        val responder = FakeResponder()
+
+        // Upload and store a mission
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        // Pause (saves resume index = 5)
+        handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
+
+        // Resume
+        handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        awaitCommandAcks(responder, 2)
+
+        assertEquals(2, responder.commandAcks.size)
+        assertEquals(MavCmd.DO_PAUSE_CONTINUE, responder.commandAcks[1].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[1].result)
+        assertEquals(1, uploader.startCalls.size)
+        assertEquals(5, uploader.startCalls.single().second) // resumed from saved index
+    }
+
+    @Test
+    fun pauseContinueResumeRejectedWhenUploadInProgress() {
+        val uploader = SlowFakeMissionUploader(uploadResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        // Upload a mission (count + item triggers upload thread)
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+
+        // Wait for upload thread to start (uploadInProgress = true)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        // Resume while upload is in progress → rejected
+        handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavCmd.DO_PAUSE_CONTINUE, responder.commandAcks[0].command)
+        assertEquals(MavResult.TEMPORARILY_REJECTED, responder.commandAcks[0].result)
+
+        // Unblock the upload
+        uploader.unblock()
+    }
+
+    @Test
+    fun pauseContinueResumeRejectedWithoutStoredMission() {
+        val uploader = FakeMissionUploader(uploadResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        // No mission uploaded yet
+        handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavCmd.DO_PAUSE_CONTINUE, responder.commandAcks[0].command)
+        assertEquals(MavResult.DENIED, responder.commandAcks[0].result)
+    }
+
+    @Test
+    fun pauseContinuePauseWithNoMissionIsAccepted() {
+        // Mirrors Python: pause with no active mission still ACKs accepted (no-op)
+        val uploader = FakeMissionUploader(uploadResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavCmd.DO_PAUSE_CONTINUE, responder.commandAcks[0].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
+        assertEquals(0, uploader.stopCalls) // no mission to stop
+    }
+
+    @Test
+    fun pauseContinueResumeRejectedWithUnavailableUploaderPreservesStoredResumeIndex() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true, lastWaypointIndex = 5)
+        var activeUploader: MissionUploader? = uploader
+        val handler = MissionProtocolHandler(uploaderProvider = { activeUploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
+
+        activeUploader = null
+        handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
+
+        activeUploader = uploader
+        handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        awaitCommandAcks(responder, 3)
+
+        assertEquals(MavResult.DENIED, responder.commandAcks[1].result)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[2].result)
+        assertEquals(1, uploader.startCalls.size)
+        assertEquals(5, uploader.startCalls.single().second)
+    }
+
+    @Test
+    fun newUploadClearsStalePausedResumeIndex() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true, lastWaypointIndex = 7)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 40.0, lng = 116.4)), responder)
+        awaitCondition("second upload completes") { uploader.uploadCalls.size >= 2 }
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+
+        assertEquals(1, uploader.startCalls.size)
+        assertEquals(0, uploader.startCalls.single().second)
+    }
+
+    @Test
+    fun missionStartClearsPausedResumeState() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = false, lastWaypointIndex = 5)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        awaitCondition("mission start recorded") { uploader.startCalls.size >= 1 }
+        Thread.sleep(20)
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
+        awaitCondition("resume start recorded") { uploader.startCalls.size >= 2 }
+
+        assertEquals(2, uploader.startCalls.size)
+        assertEquals(0, uploader.startCalls[0].second)
+        assertEquals(0, uploader.startCalls[1].second)
+    }
+
+    @Test
+    fun doSetModeAutoClearsPausedResumeState() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = false, lastWaypointIndex = 6)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
+        handler.onFrame(frame(doSetModeCommand(customMode = 3), systemId = 255u, componentId = 190u), responder)
+        awaitCondition("AUTO start recorded") { uploader.startCalls.size >= 1 }
+        Thread.sleep(20)
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
+        awaitCondition("resume after AUTO recorded") { uploader.startCalls.size >= 2 }
+
+        assertEquals(2, uploader.startCalls.size)
+        assertEquals(0, uploader.startCalls[0].second)
+        assertEquals(0, uploader.startCalls[1].second)
+    }
+
+    @Test
+    fun pauseWithNoMissionDoesNotPoisonLaterResumeIndex() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true, lastWaypointIndex = 9)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+
+        assertEquals(1, uploader.startCalls.size)
+        assertEquals(0, uploader.startCalls.single().second)
+    }
+
+    @Test
+    fun clearAllAfterPauseClearsStoredResumeState() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true, lastWaypointIndex = 6)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
+        handler.onFrame(frame(missionClearAll()), responder)
+        handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
+
+        awaitCommandAcks(responder, 2)
+        assertEquals(MavResult.DENIED, responder.commandAcks.last().result)
+        assertEquals(0, uploader.startCalls.size)
+    }
+
     private fun missionCount(count: Int, missionType: MavMissionType = MavMissionType.MISSION): MissionCount = MissionCount {
         targetSystem = 1u
         targetComponent = 1u
@@ -500,6 +778,34 @@ class MissionProtocolHandlerTest {
         z = 0f
     }
 
+    private fun doSetMissionCurrentCommand(wpIndex: Int, reset: Int = 0): CommandLong = CommandLong {
+        targetSystem = 1u
+        targetComponent = 1u
+        command = MavCmd.DO_SET_MISSION_CURRENT.wrap()
+        confirmation = 0u
+        param1 = wpIndex.toFloat()
+        param2 = reset.toFloat()
+        param3 = 0f
+        param4 = 0f
+        param5 = 0f
+        param6 = 0f
+        param7 = 0f
+    }
+
+    private fun doPauseContinueCommand(pause: Int): CommandLong = CommandLong {
+        targetSystem = 1u
+        targetComponent = 1u
+        command = MavCmd.DO_PAUSE_CONTINUE.wrap()
+        confirmation = 0u
+        param1 = pause.toFloat()
+        param2 = 0f
+        param3 = 0f
+        param4 = 0f
+        param5 = 0f
+        param6 = 0f
+        param7 = 0f
+    }
+
     private fun frame(
         message: MavMessage<*>,
         systemId: UByte = 255u,
@@ -526,6 +832,7 @@ class MissionProtocolHandlerTest {
     private class FakeMissionUploader(
         private val uploadResult: Boolean,
         private val startResult: Boolean = true,
+        private val lastWaypointIndex: Int? = null,
     ) : MissionUploader {
         data class UploadCall(val items: List<MissionItemIntLite>, val missionId: Long?, val cliSpeedMs: Double)
 
@@ -535,7 +842,9 @@ class MissionProtocolHandlerTest {
         var takeoffCalls = 0
         var landCalls = 0
         var returnToHomeCalls = 0
+        var stopCalls = 0
         var clearCalls = 0
+        var disableCameraTriggerCalls = 0
         val uploadLatch = CountDownLatch(1)
         val startLatch = CountDownLatch(1)
 
@@ -578,7 +887,10 @@ class MissionProtocolHandlerTest {
             return true
         }
 
-        override fun stopMission(taskId: Long): Boolean = true
+        override fun stopMission(taskId: Long): Boolean {
+            stopCalls += 1
+            return true
+        }
 
         override fun clearMission(): Boolean {
             clearCalls += 1
@@ -587,13 +899,67 @@ class MissionProtocolHandlerTest {
 
         override fun enableCameraTrigger(intervalMs: Int): Boolean = true
 
-        override fun disableCameraTrigger(): Boolean = true
+        override fun disableCameraTrigger(): Boolean {
+            disableCameraTriggerCalls += 1
+            return true
+        }
 
         override fun takePhoto(): Boolean = true
 
         override fun startRecordVideo(): Boolean = true
 
         override fun stopRecordVideo(): Boolean = true
+
+        override fun lastWaypointIndex(): Int? = lastWaypointIndex
+    }
+
+    /**
+     * FakeMissionUploader that blocks on upload completion so tests can
+     * verify behavior while uploadInProgress is true.
+     */
+    private class SlowFakeMissionUploader(
+        private val uploadResult: Boolean,
+    ) : MissionUploader {
+        override var lastError: String? = null
+        private val block = Object()
+        private var unblocked = false
+        val uploadLatch = CountDownLatch(1)
+
+        fun unblock() {
+            synchronized(block) {
+                unblocked = true
+                block.notifyAll()
+            }
+        }
+
+        override fun upload(
+            missionItems: List<MissionItemIntLite>,
+            missionId: Long?,
+            finishAction: Int,
+            lostAction: Int,
+            cliSpeedMs: Double,
+        ): Boolean {
+            uploadLatch.countDown()
+            synchronized(block) {
+                while (!unblocked) {
+                    block.wait(5000)
+                }
+            }
+            return uploadResult
+        }
+
+        override fun startMission(taskId: Long, startIndex: Int): Boolean = true
+        override fun takeoff(): Boolean = true
+        override fun land(): Boolean = true
+        override fun returnToHome(): Boolean = true
+        override fun stopMission(taskId: Long): Boolean = true
+        override fun clearMission(): Boolean = true
+        override fun enableCameraTrigger(intervalMs: Int): Boolean = true
+        override fun disableCameraTrigger(): Boolean = true
+        override fun takePhoto(): Boolean = true
+        override fun startRecordVideo(): Boolean = true
+        override fun stopRecordVideo(): Boolean = true
+        override fun lastWaypointIndex(): Int? = null
     }
 
     private fun awaitCommandAcks(responder: FakeResponder, expected: Int) {
@@ -605,6 +971,17 @@ class MissionProtocolHandlerTest {
             Thread.sleep(10)
         }
         assertTrue("expected at least $expected command ACKs, got ${responder.commandAcks.size}", responder.commandAcks.size >= expected)
+    }
+
+    private fun awaitCondition(label: String, condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (System.nanoTime() < deadline) {
+            if (condition()) {
+                return
+            }
+            Thread.sleep(10)
+        }
+        assertTrue("condition timed out: $label", condition())
     }
 
     private class FakeResponder : MissionMavlinkResponder {
