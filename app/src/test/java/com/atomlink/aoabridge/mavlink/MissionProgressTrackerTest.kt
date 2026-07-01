@@ -105,6 +105,33 @@ class MissionProgressTrackerTest {
         assertEquals(MissionState.COMPLETE, timedOut!!.missionState)
     }
 
+    @Test
+    fun completionDoesNotDemoteToActiveForNoisySameRouteFinalProgress() {
+        val tracker = MissionProgressTracker()
+
+        tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 3, wpProgress = 71, wpSum = 4), lastUpdatedAtMs = 1000L))
+        val completeAtThree = tracker.onSnapshot(
+            snapshot(
+                progress(routeId = 10L, wpIndex = 3, wpProgress = 100, wpSum = 4),
+                flightState = flightState(waypointMode = false),
+                lastUpdatedAtMs = 1500L,
+            )
+        )
+        assertNotNull(completeAtThree)
+        assertEquals(MissionState.COMPLETE, completeAtThree!!.missionState)
+
+        val finalAtFour = tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 4, wpProgress = 100, wpSum = 4), lastUpdatedAtMs = 2000L))
+        assertNotNull(finalAtFour)
+        assertEquals(MissionState.COMPLETE, finalAtFour!!.missionState)
+        assertEquals(4, finalAtFour.itemReachedSeq)
+
+        val noisyReset = tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 4, wpProgress = 0, wpSum = 4), lastUpdatedAtMs = 2500L))
+        assertNull(noisyReset)
+
+        val finalRepeat = tracker.onSnapshot(snapshot(progress(routeId = 10L, wpIndex = 4, wpProgress = 100, wpSum = 4), lastUpdatedAtMs = 3000L))
+        assertNull(finalRepeat)
+    }
+
     private fun snapshot(
         progress: WaypointProgressLite? = null,
         flightState: FlightStateLite? = null,

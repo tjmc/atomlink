@@ -49,6 +49,24 @@ class MissionProgressTracker {
                     progress.wpIndex != previous.wpIndex ||
                     progress.wpProgress != previous.wpProgress ||
                     progress.wpSum != previous.wpSum
+            if (changed && phase == Phase.COMPLETE && previous != null && progress.routeId == previous.routeId) {
+                // Potensic can continue emitting noisy final-route progress after
+                // completion.  A sequence observed on-device was final 4/100,
+                // then 4/0, then 4/100.  Once COMPLETE is corroborated, never
+                // demote the same route back to ACTIVE; only allow additional
+                // final-candidate updates to refresh QGC with COMPLETE.
+                if (!isFinalWaypointCandidate(progress)) {
+                    return null
+                }
+                val itemReachedSeq = if (progress.wpIndex != previous.wpIndex) progress.wpIndex else null
+                lastProgress = progress
+                return Event(
+                    progress = progress,
+                    missionState = MissionState.COMPLETE,
+                    itemReachedSeq = itemReachedSeq,
+                    completionSource = null,
+                )
+            }
             if (changed) {
                 val itemReachedSeq = if (previous == null || progress.wpIndex != previous.wpIndex) progress.wpIndex else null
                 lastProgress = progress
