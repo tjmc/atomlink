@@ -47,7 +47,7 @@ interface MissionMavlinkResponder {
     /**
      * @param sourceComponent component the ACK should appear to originate from.
      * `0u` (default) means the autopilot component. Camera/gimbal command ACKs
-     * must originate from the camera (180) / gimbal (187) component so QGC matches
+     * must originate from the camera (100) / gimbal (187) component so QGC matches
      * the ACK to the command it sent to that component.
      */
     fun sendCommandAck(
@@ -142,7 +142,9 @@ class MissionProtocolHandler(
         private const val MODE_OVERRIDE_AUTO_MS = 10_000L
         private const val ARMED_OVERRIDE_ARM_MS = 30_000L
         private const val ARMED_OVERRIDE_DISARM_MS = 10_000L
-        private val CAMERA_COMPONENT_ID: UByte = 180u
+        // MAV_COMP_ID_CAMERA (100). Must match MavlinkUdpServer.CAMERA_COMPONENT_ID
+        // so camera command ACKs come from the component QGC actually tracks.
+        private val CAMERA_COMPONENT_ID: UByte = 100u
     }
 
     fun onFrame(frame: MavFrame<out MavMessage<*>>, responder: MissionMavlinkResponder) {

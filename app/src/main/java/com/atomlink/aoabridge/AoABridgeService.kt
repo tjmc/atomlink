@@ -243,6 +243,7 @@ class AoABridgeService : Service(), UsbSessionListener {
                     missionDebugLogger?.logTx(frame, source)
                     usbTxQueue?.offer(frame, source) == true
                 },
+                videoStreamUriProvider = { latestRtspUri ?: videoController?.getRtspUri() },
             ).also { it.start() }
             telemetryObserver = TelemetryObserver(onSnapshot = { snapshot ->
                 missionTelemetryLatch?.onSnapshot(snapshot)
@@ -448,6 +449,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         tcpServer = null
         latestTelemetrySnapshot = null
         latestMavlinkText = "MAVLink UDP: stopped"
+        latestRtspUri = null
         publishTelemetryText(composeTelemetryText(null))
         if (reason != null) {
             Log.i(TAG, reason)
@@ -517,13 +519,16 @@ class AoABridgeService : Service(), UsbSessionListener {
     private fun publishStatus(state: String, text: String, rtspUri: String? = null) {
         latestStatus = text
         latestState = state
-        latestRtspUri = rtspUri
+        if (rtspUri != null) {
+            latestRtspUri = rtspUri
+        }
+        val effectiveRtspUri = rtspUri ?: latestRtspUri
         val intent = Intent(ACTION_STATUS_UPDATE).apply {
             putExtra(EXTRA_STATUS_TEXT, text)
             putExtra(EXTRA_STATUS_STATE, state)
             putExtra(EXTRA_CLIENT_COUNT, latestClientCount)
             putExtra(EXTRA_ACCESSORY_NAME, latestAccessoryName)
-            if (rtspUri != null) putExtra(EXTRA_RTSP_URI, rtspUri)
+            if (effectiveRtspUri != null) putExtra(EXTRA_RTSP_URI, effectiveRtspUri)
             setPackage(packageName)
         }
         sendBroadcast(intent)
@@ -531,7 +536,7 @@ class AoABridgeService : Service(), UsbSessionListener {
 
     private fun updateNotification(state: String, text: String, rtspUri: String? = null) {
         publishStatus(state, text, rtspUri)
-        notification = buildNotification(text, rtspUri)
+        notification = buildNotification(text, rtspUri ?: latestRtspUri)
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIFICATION_ID, notification!!)
     }

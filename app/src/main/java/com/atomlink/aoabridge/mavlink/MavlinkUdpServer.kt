@@ -107,6 +107,7 @@ class MavlinkUdpServer(
     private val logger: MavlinkJsonlLogger? = null,
     private val compatibilityParameters: CompatibilityParameterStore = CompatibilityParameterStore(SYSTEM_ID),
     private val sendPotensicFrame: ((ByteArray, String) -> Boolean)? = null,
+    private val videoStreamUriProvider: () -> String? = { null },
 ) {
     companion object {
         private const val TAG = "MavlinkUdp"
@@ -115,7 +116,12 @@ class MavlinkUdpServer(
         private val COMPONENT_ID: UByte = 1u
         private val ODID_COMPONENT_ID: UByte = 236u
         private val GIMBAL_COMPONENT_ID: UByte = 187u
-        private val CAMERA_COMPONENT_ID: UByte = 180u
+        // Must be MAV_COMP_ID_CAMERA (100). QGC only accepts camera messages
+        // (HEARTBEAT/CAMERA_INFORMATION/VIDEO_STREAM_INFORMATION) from component
+        // IDs in the range MAV_COMP_ID_CAMERA..MAV_COMP_ID_CAMERA6 (100..105);
+        // anything else (e.g. 180) is dropped and the camera/stream never
+        // appears. Mirrors the Python bridge (MAV_COMP_ID_CAMERA).
+        private val CAMERA_COMPONENT_ID: UByte = 100u
         private const val HEARTBEAT_MS = 1000L
         private const val CLIENT_TIMEOUT_MS = 10000L
         private const val MAVFTP_OPCODE_OPEN_FILE_RO = 4
@@ -532,6 +538,12 @@ class MavlinkUdpServer(
                 mavlinkVersion = 3u
             },
         )
+        // Python parity: QGC creates the camera object from CAMERA_INFORMATION,
+        // and only then associates VIDEO_STREAM_INFORMATION with it. Emit camera
+        // information/status proactively with the camera heartbeat so QGC does
+        // not have to win the request/response race before seeing stream info.
+        sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraInformation())
+        sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
     }
 
     private fun sendOpenDroneIdStatusLocked(connection: MavConnection, hasTelemetry: Boolean) {
@@ -721,7 +733,7 @@ class MavlinkUdpServer(
         param3: Float,
     ): Boolean {
         // Gate on owned components (autopilot/camera/gimbal), not just COMPONENT_ID.
-        // QGC addresses camera commands to comp 180 and gimbal commands to comp 187
+        // QGC addresses camera commands to comp 100 and gimbal commands to comp 187
         // once it discovers those components from their heartbeats. Python's
         // _handle_command_long only checks target_system; we additionally accept the
         // specific component IDs this server emits heartbeats for.
@@ -750,11 +762,35 @@ class MavlinkUdpServer(
                 }
                 true
             }
+            MavCmd.REQUEST_CAMERA_INFORMATION -> {
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_CAMERA_INFORMATION, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraInformation())
+                println("[MAVLink] COMMAND: request camera information")
+                true
+            }
+            MavCmd.REQUEST_CAMERA_SETTINGS -> {
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_CAMERA_SETTINGS, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+                println("[MAVLink] COMMAND: request camera settings")
+                true
+            }
+            MavCmd.REQUEST_STORAGE_INFORMATION -> {
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_STORAGE_INFORMATION, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildStorageInformation())
+                println("[MAVLink] COMMAND: request storage information")
+                true
+            }
+            MavCmd.REQUEST_CAMERA_CAPTURE_STATUS -> {
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.REQUEST_CAMERA_CAPTURE_STATUS, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                println("[MAVLink] COMMAND: request camera capture status")
+                true
+            }
             MavCmd.SET_CAMERA_ZOOM -> {
                 val zoomType = param1.toInt()
                 val zoomValue = param2
-                // param1: 0=focus, 1=relative, 2=position, 3=optical, 4=digital
-                // Python oracle accepts zoom and stores _camera_zoom_level
+                // param1: zoom type, param2: zoom value, param3: target camera ID.
+                // Python oracle accepts zoom and stores _camera_zoom_level.
                 cameraZoomLevel = zoomValue
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_ZOOM, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                 sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
@@ -762,7 +798,8 @@ class MavlinkUdpServer(
                 true
             }
             MavCmd.SET_CAMERA_MODE -> {
-                val mode = param1.toInt()
+                // MAV_CMD_SET_CAMERA_MODE: param1 is Target Camera ID, param2 is CAMERA_MODE.
+                val mode = param2.toInt()
                 val modeEntry = CameraMode.entries.firstOrNull { it.value == mode.toUInt() }
                 if (modeEntry == null) {
                     sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.UNSUPPORTED, CAMERA_COMPONENT_ID)
@@ -1122,11 +1159,11 @@ class MavlinkUdpServer(
 
     // -- VIDEO_STREAM_INFORMATION --
     // Field values mirror the Python oracle (emit_video_stream_information).
-    // uri is intentionally empty: Android hosts video locally via
-    // PhoneVideoController rather than advertising an RTSP/UDP endpoint, so
-    // there is no stream URI to publish (Python passes its configured
-    // video_uri here).
+    // The URI is supplied by PhoneVideoController once the RTSP server/pipeline
+    // is ready; before then it is empty, but the stream record is still emitted
+    // so QGC can discover that a stream exists and refresh later.
     private fun buildVideoStreamInformation(): VideoStreamInformation {
+        val uri = videoStreamUriProvider().orEmpty()
         return VideoStreamInformation {
             streamId = 1.toUByte()
             count = 1.toUByte()
@@ -1139,9 +1176,11 @@ class MavlinkUdpServer(
             rotation = 0.toUShort()
             hfov = 0.toUShort()
             name = "Atom2 Camera"
-            uri = ""
+            this.uri = uri
             encoding = VideoStreamEncoding.H264.wrap()
-            cameraDeviceId = 1.toUByte()
+            // This is a real MAVLink camera component (compid=100), not an
+            // autopilot-attached proxied camera, so camera_device_id must be 0.
+            cameraDeviceId = 0.toUByte()
         }
     }
 
@@ -1156,7 +1195,8 @@ class MavlinkUdpServer(
             bitrate = 0.toUInt()
             rotation = 0.toUShort()
             hfov = 0.toUShort()
-            cameraDeviceId = 1.toUByte()
+            // See VIDEO_STREAM_INFORMATION.cameraDeviceId.
+            cameraDeviceId = 0.toUByte()
         }
     }
 
@@ -1553,7 +1593,7 @@ class MavlinkUdpServer(
 
     /**
      * Like [isForLocalTarget] but also accepts commands addressed to the camera
-     * (180) and gimbal (187) components this server emits heartbeats for. QGC
+     * (100) and gimbal (187) components this server emits heartbeats for. QGC
      * sends camera/gimbal commands directly to those component IDs after
      * discovering them, so the autopilot-only check would silently drop them.
      */
