@@ -33,7 +33,7 @@ class MissionDebugJsonlLoggerTest {
     }
 
     @Test
-    fun onSnapshotDedupesRepeatedAck() {
+    fun onSnapshotAlwaysLogsEveryAck() {
         val dir = Files.createTempDirectory("mission-jsonl-test").toFile()
         val logger = MissionDebugJsonlLogger(dir)
         val snapshot = TelemetrySnapshotLite(
@@ -52,9 +52,11 @@ class MissionDebugJsonlLoggerTest {
         logger.close()
 
         val lines = logger.path.readLines()
-        assertEquals(1, lines.size)
-        assertTrue(lines.single().contains("\"event\":\"waypoint_data_ack\""))
-        assertTrue(lines.single().contains("\"success\":true"))
+        assertEquals(2, lines.size)
+        assertTrue(lines[0].contains("\"event\":\"waypoint_data_ack\""))
+        assertTrue(lines[0].contains("\"success\":true"))
+        assertTrue(lines[1].contains("\"event\":\"waypoint_data_ack\""))
+        assertTrue(lines[1].contains("\"success\":true"))
     }
 
     @Test

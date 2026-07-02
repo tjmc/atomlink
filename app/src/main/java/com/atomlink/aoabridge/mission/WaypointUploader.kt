@@ -36,6 +36,7 @@ class WaypointUploader(
         lastWaypointCount = 0
         lastRequiresTakeoff = false
         lastTriggerConfig = CameraTriggerConfig()
+        telemetryLatch?.reset()
 
         if (missionItems.isEmpty()) {
             lastError = "Empty mission"
@@ -119,9 +120,16 @@ class WaypointUploader(
             }
 
             if (!ack.success) {
+                if (ack.startIndex > offset) {
+                    // Drone NACK'd but advanced us — waypoints accepted through startIndex
+                    retries = 0
+                    offset = ack.startIndex.coerceIn(0, count - 1)
+                    continue
+                }
+                // Same-offset or backwards NACK — genuine retry
                 retries += 1
                 if (retries >= maxRetries) {
-                    lastError = "Data upload failed after $maxRetries retries (error_code=${ack.errorCode})"
+                    lastError = "Data upload failed at offset $offset after $maxRetries retries (error_code=${ack.errorCode})"
                     return false
                 }
                 offset = ack.startIndex.coerceIn(0, count - 1)

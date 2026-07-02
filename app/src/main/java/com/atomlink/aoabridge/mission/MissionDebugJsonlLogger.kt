@@ -25,8 +25,6 @@ class MissionDebugJsonlLogger(baseDir: File) {
     val path: File
     private var writer: BufferedWriter? = null
 
-    private var lastHeadAck: WaypointHeadAckLite? = null
-    private var lastDataAck: WaypointDataAckLite? = null
     private var lastTaskAck: WaypointTaskAckLite? = null
     private var lastProgress: WaypointProgressLite? = null
     private var lastFlightSettings: FlightSettingsLite? = null
@@ -62,29 +60,25 @@ class MissionDebugJsonlLogger(baseDir: File) {
 
     fun onSnapshot(snapshot: TelemetrySnapshotLite) {
         snapshot.waypointHeadAck?.let {
-            if (it != lastHeadAck) {
-                lastHeadAck = it
-                writeInboundRecord(
-                    event = "waypoint_head_ack",
-                    fields = linkedMapOf(
-                        "success" to it.success,
-                        "error_code" to it.errorCode,
-                    ),
-                )
-            }
+            // Always log every ACK — dedup silently drops ACKs across
+            // upload sessions where structurally-equal values re-appear.
+            writeInboundRecord(
+                event = "waypoint_head_ack",
+                fields = linkedMapOf(
+                    "success" to it.success,
+                    "error_code" to it.errorCode,
+                ),
+            )
         }
         snapshot.waypointDataAck?.let {
-            if (it != lastDataAck) {
-                lastDataAck = it
-                writeInboundRecord(
-                    event = "waypoint_data_ack",
-                    fields = linkedMapOf(
-                        "success" to it.success,
-                        "start_index" to it.startIndex,
-                        "error_code" to it.errorCode,
-                    ),
-                )
-            }
+            writeInboundRecord(
+                event = "waypoint_data_ack",
+                fields = linkedMapOf(
+                    "success" to it.success,
+                    "start_index" to it.startIndex,
+                    "error_code" to it.errorCode,
+                ),
+            )
         }
         snapshot.waypointTaskAck?.let {
             if (it != lastTaskAck) {
