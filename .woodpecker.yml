@@ -9,9 +9,3 @@ steps:
       - chmod +x ./gradlew
       - ./gradlew --version
       - ./gradlew assembleDebug
-
-    volumes:
-      - gradle-cache:/root/.gradle
-
-volumes:
-  gradle-cache:
