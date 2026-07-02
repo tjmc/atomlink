@@ -1,5 +1,5 @@
 when:
-  event: [push, pull_request, manual]
+  event: [push, pull_request, manual, tag]
 
 steps:
   build-apk:
@@ -7,9 +7,8 @@ steps:
     commands:
       - chmod +x ./gradlew || true
       - ./gradlew --no-daemon --stacktrace assembleDebug
-      - mkdir -p ../artifacts
-      - cp app/build/outputs/apk/debug/*.apk ../artifacts/
-      - cd ..
+      - mkdir -p artifacts
+      - cp app/build/outputs/apk/debug/*.apk artifacts/
       - sha256sum artifacts/*.apk > artifacts/SHA256SUMS
   release:
     image: woodpeckerci/plugin-release
