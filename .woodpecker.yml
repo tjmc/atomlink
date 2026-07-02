@@ -10,6 +10,15 @@ steps:
       - mkdir -p artifacts
       - cp app/build/outputs/apk/debug/*.apk artifacts/
       - sha256sum artifacts/*.apk > artifacts/SHA256SUMS
+  debug-tag:
+    image: alpine
+    when:
+      event: tag
+    commands:
+      - echo "sha=$CI_COMMIT_SHA"
+      - echo "tag=$CI_COMMIT_TAG"
+      - echo "ref=$CI_COMMIT_REF"
+      - echo "default=$CI_REPO_DEFAULT_BRANCH"      
   release:
     image: woodpeckerci/plugin-release
     when:
