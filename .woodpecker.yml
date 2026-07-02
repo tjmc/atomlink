@@ -25,6 +25,7 @@ steps:
       event: tag
     settings:
       target: main
+      files:
         - artifacts/*.apk
         - artifacts/SHA256SUMS
       title: "AtomLink ${CI_COMMIT_TAG}"
