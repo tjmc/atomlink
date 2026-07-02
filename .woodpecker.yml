@@ -1,0 +1,17 @@
+when:
+  - event: [push, pull_request]
+
+steps:
+  build:
+    image: mingc/android-build-box:latest
+
+    commands:
+      - chmod +x ./gradlew
+      - ./gradlew --version
+      - ./gradlew assembleDebug
+
+    volumes:
+      - gradle-cache:/root/.gradle
+
+volumes:
+  gradle-cache:
