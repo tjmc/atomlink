@@ -1,11 +1,15 @@
 when:
-  - event: [push, pull_request]
+  event: [push, pull_request, manual]
 
 steps:
-  build:
-    image: mingc/android-build-box:latest
-
+  build-apk:
+    image: ghcr.io/cirruslabs/android-sdk:35
     commands:
-      - chmod +x ./gradlew
-      - ./gradlew --version
-      - ./gradlew assembleDebug
+      - chmod +x ./gradlew || true
+      - chmod +x android/gradlew || true
+      - cd android
+      - ./gradlew --no-daemon --stacktrace assembleDebug
+      - mkdir -p ../artifacts
+      - cp app/build/outputs/apk/debug/*.apk ../artifacts/
+      - cd ..
+      - sha256sum artifacts/*.apk > artifacts/SHA256SUMS
