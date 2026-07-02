@@ -24,7 +24,7 @@ steps:
     when:
       event: tag
     settings:
-      target: ${CI_COMMIT_SHA}
+      target: ${CI_COMMIT_TAG}
       files:
         - artifacts/*.apk
         - artifacts/SHA256SUMS
