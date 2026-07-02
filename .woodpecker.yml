@@ -6,8 +6,6 @@ steps:
     image: ghcr.io/cirruslabs/android-sdk:35
     commands:
       - chmod +x ./gradlew || true
-      - chmod +x android/gradlew || true
-      - cd android
       - ./gradlew --no-daemon --stacktrace assembleDebug
       - mkdir -p ../artifacts
       - cp app/build/outputs/apk/debug/*.apk ../artifacts/
