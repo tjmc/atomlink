@@ -1,6 +1,6 @@
-# AGENTS.md — `android/`
+# AGENTS.md — `atomlink_android/`
 
-Android AoA bridge notes for continuing development.
+Active production Android AoA/MAVLink bridge notes for continuing development.
 
 This file is intentionally practical: it records the current behavior, the
 important compatibility quirks, and the quickest ways to validate changes.
@@ -11,9 +11,11 @@ Also see [`TODO.md`](TODO.md) for the current outstanding Android tasks.
 
 ## Scope
 
-This `android/` tree is the recommended production transport path for the repo.
+This repo is the recommended production Android transport path for the workspace.
 It hosts the phone-side AoA bridge and now also a growing subset of MAVLink,
 mission, and Remote ID behavior.
+
+Do not confuse this repo with `../atomlink_python/android/`, which is retained as a reference/stale copy in this workspace.
 
 Keep the existing USB/TCP/AoA forwarding path intact while extending Android.
 When reasoning about bridge semantics, use the Python bridge as the oracle.
