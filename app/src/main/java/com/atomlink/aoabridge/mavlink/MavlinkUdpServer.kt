@@ -144,6 +144,7 @@ class MavlinkUdpServer(
         private const val MAVFTP_ERROR_FILE_NOT_FOUND = 10
         private const val MAVFTP_FILE_NAME = "camdef.xml"
         private const val BRIDGE_SW_VERSION = 0x01030420u
+        private const val CAMERA_MODE_PENDING_GRACE_MS = 2000L
         private const val VIDEO_CAPTURE_STATUS_STOPPED = 0
         private const val VIDEO_CAPTURE_STATUS_RUNNING = 1
         private const val PHOTO_CAPTURE_IDLE = 0
@@ -239,6 +240,8 @@ class MavlinkUdpServer(
     private var cameraVideoStatus: Int = VIDEO_CAPTURE_STATUS_STOPPED
     private var cameraSdCardStateCode: Int = 0
     private var cameraRecordingStartElapsedMs: Long? = null
+    private var pendingCameraMode: CameraMode? = null
+    private var pendingCameraModeExpiresAtMs: Long = 0L
     // MAVFTP simple session state: sessionId -> file bytes
     private val mavftpOpenFiles = mutableMapOf<Byte, ByteArray>()
     private var receiverThread: Thread? = null
@@ -332,6 +335,8 @@ class MavlinkUdpServer(
         cameraVideoStatus = VIDEO_CAPTURE_STATUS_STOPPED
         cameraSdCardStateCode = 0
         cameraRecordingStartElapsedMs = null
+        pendingCameraMode = null
+        pendingCameraModeExpiresAtMs = 0L
         mavftpOpenFiles.clear()
         closeActiveConnectionLocked()
         openingConnection?.let {
@@ -913,17 +918,14 @@ class MavlinkUdpServer(
             }
             MavCmd.VIDEO_START_CAPTURE -> {
                 if (cameraMode != CameraMode.VIDEO) {
-                    val potensicMode = potensicModeForCameraMode(CameraMode.VIDEO)
-                    val modeFrame = WaypointProtocol.buildSetCameraModeFrame(
-                        mode = potensicMode.first,
-                        subMode = potensicMode.second,
-                    )
+                    val modeFrame = buildPotensicCameraModeFrame(CameraMode.VIDEO)
                     val modeSent = sendPotensicFrame?.invoke(modeFrame, "CAMERA_MODE") == true
                     if (!modeSent) {
                         sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_CAPTURE, MavResult.FAILED, CAMERA_COMPONENT_ID)
                         return true
                     }
                     cameraMode = CameraMode.VIDEO
+                    markPendingCameraModeLocked(cameraMode)
                     cameraShutterSpdValue = coerceShutterValueForMode(cameraShutterSpdValue, cameraMode)
                     publishLocalCameraModeLocked(connection)
                     dispatchWbExposure()
@@ -981,16 +983,13 @@ class MavlinkUdpServer(
                     sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.UNSUPPORTED, CAMERA_COMPONENT_ID)
                     true
                 } else {
-                    val potensicMode = potensicModeForCameraMode(modeEntry)
-                    val modeFrame = WaypointProtocol.buildSetCameraModeFrame(
-                        mode = potensicMode.first,
-                        subMode = potensicMode.second,
-                    )
+                    val modeFrame = buildPotensicCameraModeFrame(modeEntry)
                     val sent = sendPotensicFrame?.invoke(modeFrame, "CAMERA_MODE") == true
                     if (!sent) {
                         sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.FAILED, CAMERA_COMPONENT_ID)
                     } else {
                         cameraMode = modeEntry
+                        markPendingCameraModeLocked(cameraMode)
                         cameraShutterSpdValue = coerceShutterValueForMode(cameraShutterSpdValue, cameraMode)
                         sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                         publishLocalCameraModeLocked(connection)
@@ -1949,6 +1948,11 @@ class MavlinkUdpServer(
         return true
     }
 
+    private fun markPendingCameraModeLocked(mode: CameraMode) {
+        pendingCameraMode = mode
+        pendingCameraModeExpiresAtMs = elapsedRealtimeMs() + CAMERA_MODE_PENDING_GRACE_MS
+    }
+
     private fun publishLocalCameraModeLocked(connection: MavConnection?) {
         if (connection != null) {
             sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
@@ -2048,6 +2052,15 @@ class MavlinkUdpServer(
         CameraMode.IMAGE, CameraMode.IMAGE_SURVEY -> Pair(WaypointProtocol.CAML_MODE_PHOTO, WaypointProtocol.CAML_SUB_SINGLE)
     }
 
+    private fun buildPotensicCameraModeFrame(mode: CameraMode): ByteArray {
+        val potensicMode = potensicModeForCameraMode(mode)
+        return WaypointProtocol.buildCameraProFrame(
+            mode = potensicMode.first,
+            subMode = potensicMode.second,
+            intervalMs = 0,
+        )
+    }
+
     private fun cameraModeFromTelemetry(status: CameraModeStatusLite): CameraMode = when (status.workModeCode) {
         WaypointProtocol.CAML_MODE_RECORD -> CameraMode.VIDEO
         else -> CameraMode.IMAGE
@@ -2080,14 +2093,32 @@ class MavlinkUdpServer(
             return
         }
         val telemetryMode = cameraModeFromTelemetry(status)
-        val modeChanged = telemetryMode != cameraMode
         val previousShutter = cameraShutterSpdValue
         val previousImageStatus = cameraImageStatus
         val previousVideoStatus = cameraVideoStatus
         val previousSdState = cameraSdCardStateCode
 
-        if (modeChanged) {
+        var modeChanged = false
+        val pendingMode = pendingCameraMode
+        val nowElapsedMs = elapsedRealtimeMs()
+        val allowTelemetryModeUpdate = when {
+            pendingMode == null -> true
+            telemetryMode == pendingMode -> {
+                pendingCameraMode = null
+                pendingCameraModeExpiresAtMs = 0L
+                true
+            }
+            nowElapsedMs < pendingCameraModeExpiresAtMs -> false
+            else -> {
+                pendingCameraMode = null
+                pendingCameraModeExpiresAtMs = 0L
+                true
+            }
+        }
+
+        if (allowTelemetryModeUpdate && telemetryMode != cameraMode) {
             cameraMode = telemetryMode
+            modeChanged = true
         }
         cameraShutterSpdValue = coerceShutterValueForMode(cameraShutterSpdValue, cameraMode)
         val shutterChanged = cameraShutterSpdValue != previousShutter

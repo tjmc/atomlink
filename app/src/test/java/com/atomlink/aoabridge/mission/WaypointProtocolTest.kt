@@ -129,6 +129,13 @@ class WaypointProtocolTest {
         val disable = WaypointProtocol.buildCameraTriggerDisableFrame()
         assertEquals("fffd0c0000121a010000000000000005", disable.toHex())
 
+        val plainRecord = WaypointProtocol.buildCameraProFrame(
+            WaypointProtocol.CAML_MODE_RECORD,
+            WaypointProtocol.CAML_SUB_SINGLE,
+            0,
+        )
+        assertEquals("fffd0c0000121a000000000000000004", plainRecord.toHex())
+
         val takePhoto = WaypointProtocol.buildTakePhotoFrame()
         assertEquals("fffd040000125147", takePhoto.toHex())
 

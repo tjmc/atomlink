@@ -2,6 +2,7 @@ package com.atomlink.aoabridge.mavlink
 
 import com.atomlink.aoabridge.telemetry.CameraModeStatusLite
 import com.divpundir.mavlink.connection.MavConnection
+import com.divpundir.mavlink.definitions.common.CameraMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -51,6 +52,26 @@ class MavlinkUdpServerCameraStatusTest {
         assertEquals(0, u8(status, "getVideoStatus-w2LRezQ"))
     }
 
+    @Test
+    fun pendingLocalVideoModeIgnoresImmediateStalePhotoTelemetry() {
+        val server = MavlinkUdpServer()
+        setField(server, "cameraMode", CameraMode.VIDEO)
+        setField(server, "pendingCameraMode", CameraMode.VIDEO)
+        setField(server, "pendingCameraModeExpiresAtMs", System.currentTimeMillis() + 2000L)
+
+        invokeSyncCameraTelemetry(
+            server,
+            CameraModeStatusLite(
+                workModeCode = 1,
+                subModeCode = 0,
+                active = false,
+                sdCardStateCode = 1,
+            ),
+        )
+
+        assertEquals(CameraMode.VIDEO, getField(server, "cameraMode"))
+    }
+
     private fun invokeSyncCameraTelemetry(server: MavlinkUdpServer, status: CameraModeStatusLite) {
         val method = MavlinkUdpServer::class.java.getDeclaredMethod(
             "syncCameraTelemetryLocked",
@@ -65,6 +86,19 @@ class MavlinkUdpServerCameraStatusTest {
         val method = MavlinkUdpServer::class.java.getDeclaredMethod("buildCameraCaptureStatus")
         method.isAccessible = true
         return requireNotNull(method.invoke(server))
+    }
+
+    private fun setField(server: MavlinkUdpServer, name: String, value: Any?) {
+        MavlinkUdpServer::class.java.getDeclaredField(name).apply {
+            isAccessible = true
+            set(server, value)
+        }
+    }
+
+    private fun getField(server: MavlinkUdpServer, name: String): Any? {
+        return MavlinkUdpServer::class.java.getDeclaredField(name).apply {
+            isAccessible = true
+        }.get(server)
     }
 
     private fun u8(message: Any, getterName: String): Int {
