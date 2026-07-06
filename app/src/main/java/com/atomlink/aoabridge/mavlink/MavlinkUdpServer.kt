@@ -1975,7 +1975,7 @@ class MavlinkUdpServer(
             }
             "CAM_PHOTORATIO" -> {
                 val photoRatioValue = canonicalizePhotoRatioValue(valueStr)
-                if (photoRatioValue != null && cameraMode != CameraMode.VIDEO) {
+                if (photoRatioValue != null) {
                     cameraPhotoRatioValue = photoRatioValue
                     dispatchPhotoResolution()
                 } else {
