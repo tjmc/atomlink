@@ -59,6 +59,9 @@ class AoABridgeService : Service(), UsbSessionListener {
         private const val TAG = "AoABridgeService"
         private const val SAFETY_FLIGHT_SETTINGS_MIN_RETRY_MS = 2_000L
         private const val FLIGHT_HEARTBEAT_INTERVAL_MS = 100L
+        private const val STARTUP_TELEMETRY_RETRY_DELAY_MS = 1_500L
+        private const val STARTUP_TELEMETRY_REOPEN_DELAY_MS = 2_500L
+        private const val MAX_STARTUP_USB_RECOVERY_ATTEMPTS = 1
         val INIT_FRAME = byteArrayOf(
             0xFE.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x12.toByte(),
             0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x01.toByte(),
@@ -97,6 +100,7 @@ class AoABridgeService : Service(), UsbSessionListener {
     @Volatile private var latestTelemetrySnapshot: TelemetrySnapshotLite? = null
     @Volatile private var latestMavlinkText = "MAVLink UDP: not started"
     @Volatile private var lastSafetyFlightSettingsTxMs = 0L
+    @Volatile private var startupUsbRecoveryAttempts = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -309,6 +313,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         heartbeatThread?.start()
 
         scheduleStartupFlightSettingsSync(generation)
+        scheduleStartupTelemetryRecovery(generation)
     }
 
     override fun onAccessoryClosed(reason: String) {
@@ -499,6 +504,40 @@ class AoABridgeService : Service(), UsbSessionListener {
         }, "FlightSettingsStartupSync").start()
     }
 
+    private fun scheduleStartupTelemetryRecovery(generation: Int) {
+        Thread({
+            Thread.sleep(STARTUP_TELEMETRY_RETRY_DELAY_MS)
+            if (generation != sessionGeneration || !writerRunning) {
+                return@Thread
+            }
+            if (!hasPrimaryTelemetry(latestTelemetrySnapshot)) {
+                Log.w(TAG, "Startup telemetry incomplete; requeueing INIT and flight settings READ")
+                enqueueInitFrame("startup_recovery")
+                enqueueFlightSettingsRead("startup_recovery")
+            }
+
+            Thread.sleep(STARTUP_TELEMETRY_REOPEN_DELAY_MS)
+            if (generation != sessionGeneration || !writerRunning || hasPrimaryTelemetry(latestTelemetrySnapshot)) {
+                return@Thread
+            }
+            if (startupUsbRecoveryAttempts >= MAX_STARTUP_USB_RECOVERY_ATTEMPTS) {
+                Log.w(TAG, "Startup telemetry still incomplete; recovery budget exhausted")
+                return@Thread
+            }
+            startupUsbRecoveryAttempts += 1
+            Log.w(TAG, "Startup telemetry still incomplete; reopening accessory (attempt $startupUsbRecoveryAttempts)")
+            recoverAccessorySession(generation, "Startup telemetry recovery")
+        }, "StartupTelemetryRecovery").start()
+    }
+
+    private fun enqueueInitFrame(reason: String) {
+        if (usbTxQueue?.offer(INIT_FRAME, "init") == true) {
+            Log.i(TAG, "Queued INIT for $reason")
+        } else {
+            Log.w(TAG, "Failed to queue INIT for $reason")
+        }
+    }
+
     private fun enqueueFlightSettingsRead(reason: String) {
         val frame = WaypointProtocol.buildFlightSettingsReadFrame()
         missionDebugLogger?.logTx(frame, "flight_settings_read")
@@ -570,6 +609,23 @@ class AoABridgeService : Service(), UsbSessionListener {
         }
     }
 
+    private fun recoverAccessorySession(generation: Int, reason: String) {
+        var shouldRecover = false
+        synchronized(bridgeLock) {
+            if (generation == sessionGeneration) {
+                sessionGeneration += 1
+                stopBridgeLocked(reason)
+                usbSession?.close(reason, notify = false)
+                shouldRecover = true
+            }
+        }
+        if (!shouldRecover) {
+            return
+        }
+        updateNotification("connecting", "Recovering accessory...")
+        usbSession?.discoverAndRequestPermission()
+    }
+
     private fun enqueuePendingFlightSettings() {
         val store = compatibilityParameters ?: return
         val result = tryEnqueuePendingFlightSettings(
@@ -630,12 +686,26 @@ class AoABridgeService : Service(), UsbSessionListener {
 
     private fun publishTelemetry(snapshot: TelemetrySnapshotLite) {
         latestTelemetrySnapshot = snapshot
+        if (hasPrimaryTelemetry(snapshot)) {
+            startupUsbRecoveryAttempts = 0
+        }
         publishTelemetryText(composeTelemetryText(snapshot))
     }
 
     private fun updateMavlinkStatus(text: String) {
         latestMavlinkText = text
         publishTelemetryText(composeTelemetryText(latestTelemetrySnapshot))
+    }
+
+    private fun hasPrimaryTelemetry(snapshot: TelemetrySnapshotLite?): Boolean {
+        return snapshot?.gps != null ||
+            snapshot?.geo != null ||
+            snapshot?.battery != null ||
+            snapshot?.flightState != null ||
+            snapshot?.flightSettings != null ||
+            snapshot?.flightRevLog != null ||
+            snapshot?.homePoint != null ||
+            snapshot?.gimbal != null
     }
 
     private fun composeTelemetryText(snapshot: TelemetrySnapshotLite?): String {
