@@ -2,9 +2,18 @@ package com.atomlink.aoabridge.mavlink
 
 import com.atomlink.aoabridge.telemetry.CameraModeStatusLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
+import com.divpundir.mavlink.api.MavFrame
+import com.divpundir.mavlink.api.MavMessage
+import com.divpundir.mavlink.api.wrap
 import com.divpundir.mavlink.connection.MavConnection
 import com.divpundir.mavlink.definitions.common.CameraMode
+import com.divpundir.mavlink.definitions.common.CommandAck
+import com.divpundir.mavlink.definitions.common.CommandLong
+import com.divpundir.mavlink.definitions.common.MavCmd
+import com.divpundir.mavlink.definitions.common.MavResult
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -96,6 +105,61 @@ class MavlinkUdpServerCameraStatusTest {
         assertEquals(CameraMode.VIDEO, getField(server, "cameraMode"))
     }
 
+    @Test
+    fun videoStartCaptureSendsInProgressAckUntilConfirmed() {
+        val server = MavlinkUdpServer(sendPotensicFrame = { _, _ -> true })
+        val connection = RecordingConnection()
+
+        invokeHandleBuiltinFrame(server, connection, commandFrame(MavCmd.VIDEO_START_CAPTURE))
+
+        val ack = connection.sentMessages.filterIsInstance<CommandAck>().lastOrNull()
+        assertNotNull(ack)
+        assertEquals(MavCmd.VIDEO_START_CAPTURE, ack!!.command.entry)
+        assertEquals(MavResult.IN_PROGRESS, ack.result.entry)
+        assertNotNull(getField(server, "pendingVideoCommand"))
+
+        invokeSyncCameraRecordState(server, true, connection)
+
+        val finalAck = connection.sentMessages.filterIsInstance<CommandAck>().last()
+        assertEquals(MavCmd.VIDEO_START_CAPTURE, finalAck.command.entry)
+        assertEquals(MavResult.ACCEPTED, finalAck.result.entry)
+        assertNull(getField(server, "pendingVideoCommand"))
+    }
+
+    @Test
+    fun pendingVideoStartTimeoutFailsCommand() {
+        val server = MavlinkUdpServer(sendPotensicFrame = { _, _ -> true })
+        val connection = RecordingConnection()
+
+        invokeHandleBuiltinFrame(server, connection, commandFrame(MavCmd.VIDEO_START_CAPTURE))
+
+        val pending = getField(server, "pendingVideoCommand")!!
+        pending.javaClass.getDeclaredField("deadlineElapsedMs").apply {
+            isAccessible = true
+            setLong(pending, 0L)
+        }
+
+        invokeProcessPendingVideoCommand(server, connection)
+
+        val finalAck = connection.sentMessages.filterIsInstance<CommandAck>().last()
+        assertEquals(MavCmd.VIDEO_START_CAPTURE, finalAck.command.entry)
+        assertEquals(MavResult.FAILED, finalAck.result.entry)
+        assertNull(getField(server, "pendingVideoCommand"))
+    }
+
+    @Test
+    fun videoStartCaptureIsTemporarilyRejectedDuringStopCooldown() {
+        val server = MavlinkUdpServer(sendPotensicFrame = { _, _ -> true })
+        val connection = RecordingConnection()
+        setField(server, "videoRestartBlockedUntilMs", Long.MAX_VALUE)
+
+        invokeHandleBuiltinFrame(server, connection, commandFrame(MavCmd.VIDEO_START_CAPTURE))
+
+        val ack = connection.sentMessages.filterIsInstance<CommandAck>().last()
+        assertEquals(MavCmd.VIDEO_START_CAPTURE, ack.command.entry)
+        assertEquals(MavResult.TEMPORARILY_REJECTED, ack.result.entry)
+    }
+
     private fun invokeSyncCameraTelemetry(server: MavlinkUdpServer, status: CameraModeStatusLite) {
         val method = MavlinkUdpServer::class.java.getDeclaredMethod(
             "syncCameraTelemetryLocked",
@@ -104,6 +168,39 @@ class MavlinkUdpServerCameraStatusTest {
         )
         method.isAccessible = true
         method.invoke(server, status, null)
+    }
+
+    private fun invokeSyncCameraRecordState(server: MavlinkUdpServer, running: Boolean, connection: MavConnection) {
+        val method = MavlinkUdpServer::class.java.getDeclaredMethod(
+            "syncCameraRecordStateLocked",
+            Boolean::class.javaObjectType,
+            MavConnection::class.java,
+        )
+        method.isAccessible = true
+        method.invoke(server, running, connection)
+    }
+
+    private fun invokeProcessPendingVideoCommand(server: MavlinkUdpServer, connection: MavConnection) {
+        val method = MavlinkUdpServer::class.java.getDeclaredMethod(
+            "processPendingVideoCommandLocked",
+            MavConnection::class.java,
+        )
+        method.isAccessible = true
+        method.invoke(server, connection)
+    }
+
+    private fun invokeHandleBuiltinFrame(
+        server: MavlinkUdpServer,
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+    ) {
+        val method = MavlinkUdpServer::class.java.getDeclaredMethod(
+            "handleBuiltinFrameLocked",
+            MavConnection::class.java,
+            MavFrame::class.java,
+        )
+        method.isAccessible = true
+        method.invoke(server, connection, frame)
     }
 
     private fun invokeBuildCameraCaptureStatus(server: MavlinkUdpServer): Any {
@@ -125,6 +222,26 @@ class MavlinkUdpServerCameraStatusTest {
         }.get(server)
     }
 
+    private fun commandFrame(command: MavCmd): MavFrame<CommandLong> = FakeFrame(
+        sequence = 1u,
+        systemId = 255u,
+        componentId = 190u,
+        message = CommandLong {
+            targetSystem = 1u
+            targetComponent = 100u
+            this.command = command.wrap()
+            confirmation = 0u
+            param1 = 0f
+            param2 = 0f
+            param3 = 0f
+            param4 = 0f
+            param5 = 0f
+            param6 = 0f
+            param7 = 0f
+        },
+        checksum = 0u,
+    )
+
     private fun u8(message: Any, getterName: String): Int {
         val value = message.javaClass.getMethod(getterName).invoke(message) as Byte
         return value.toInt() and 0xFF
@@ -133,5 +250,42 @@ class MavlinkUdpServerCameraStatusTest {
     private fun u32(message: Any, getterName: String): Long {
         val value = message.javaClass.getMethod(getterName).invoke(message) as Int
         return value.toLong() and 0xFFFF_FFFFL
+    }
+
+    private data class FakeFrame<T>(
+        override val sequence: UByte,
+        override val systemId: UByte,
+        override val componentId: UByte,
+        override val message: T,
+        override val checksum: UShort,
+    ) : MavFrame<T>
+
+    private class RecordingConnection : MavConnection {
+        val sentMessages = mutableListOf<Any>()
+
+        override fun connect() = Unit
+
+        override fun next(): MavFrame<out MavMessage<*>> = error("unused")
+
+        override fun <T : MavMessage<T>> sendV1(systemId: UByte, componentId: UByte, payload: T) {
+            sentMessages += payload as Any
+        }
+
+        override fun <T : MavMessage<T>> sendUnsignedV2(systemId: UByte, componentId: UByte, payload: T) {
+            sentMessages += payload as Any
+        }
+
+        override fun <T : MavMessage<T>> sendSignedV2(
+            systemId: UByte,
+            componentId: UByte,
+            payload: T,
+            linkId: UByte,
+            timestamp: UInt,
+            secretKey: ByteArray,
+        ) {
+            sentMessages += payload as Any
+        }
+
+        override fun close() = Unit
     }
 }
