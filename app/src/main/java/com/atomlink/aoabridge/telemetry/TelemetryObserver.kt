@@ -20,6 +20,7 @@ class TelemetryObserver(
     private var waypointProgressUpdatedAtMs: Long = 0L
     private var remoteIdConfig: RemoteIdConfigLite? = null
     private var cameraModeStatus: CameraModeStatusLite? = null
+    private var pendingCameraRecordState: Boolean? = null
     private var rcSticks: RCStickValuesLite? = null
     private var flightRevLog: FlightRevLogLite? = null
     private var homePoint: HomePointLite? = null
@@ -48,6 +49,7 @@ class TelemetryObserver(
         waypointProgressUpdatedAtMs = 0L
         remoteIdConfig = null
         cameraModeStatus = null
+        pendingCameraRecordState = null
         rcSticks = null
         flightRevLog = null
         homePoint = null
@@ -112,6 +114,10 @@ class TelemetryObserver(
                 cameraModeStatus = it
                 changed = true
             }
+            update.cameraRecordState?.let {
+                pendingCameraRecordState = it
+                changed = true
+            }
             update.rcSticks?.let {
                 rcSticks = it
                 changed = true
@@ -174,6 +180,7 @@ class TelemetryObserver(
                     waypointProgress = waypointProgress,
                     remoteIdConfig = remoteIdConfig,
                     cameraModeStatus = cameraModeStatus,
+                    cameraRecordState = pendingCameraRecordState,
                     rcSticks = rcSticks,
                     flightRevLog = flightRevLog,
                     homePoint = homePoint,
@@ -190,6 +197,7 @@ class TelemetryObserver(
                     lastUpdatedAtMs = now,
                 )
             )
+            pendingCameraRecordState = null
         }
     }
 }

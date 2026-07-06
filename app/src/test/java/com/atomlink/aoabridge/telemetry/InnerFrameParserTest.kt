@@ -259,6 +259,16 @@ class InnerFrameParserTest {
     }
 
     @Test
+    fun parseCameraRecordResultFromMediaFrame() {
+        val update = parseSingle(
+            buildFeFrame(0x0012, byteArrayOf(0x50, 0x00, 0x01)),
+            outerType = 0x15,
+        )
+
+        assertEquals(true, update.cameraRecordState)
+    }
+
+    @Test
     fun parseCameraHeartbeatFromMediaFrame() {
         val payload = cameraHeartbeatPayload(
             workMode = 0,

@@ -36,6 +36,7 @@ object InnerFrameParser {
         val waypointProgress: WaypointProgressLite? = null,
         val remoteIdConfig: RemoteIdConfigLite? = null,
         val cameraModeStatus: CameraModeStatusLite? = null,
+        val cameraRecordState: Boolean? = null,
         val rcSticks: RCStickValuesLite? = null,
         val flightRevLog: FlightRevLogLite? = null,
         val homePoint: HomePointLite? = null,
@@ -256,6 +257,9 @@ object InnerFrameParser {
             0x82 -> parseWaypointDataAck(payload.copyOfRange(1, payload.size))?.let {
                 PartialTelemetryUpdate(waypointDataAck = it)
             }
+            0x50 -> parseCameraRecordResult(payload.copyOfRange(1, payload.size))?.let {
+                PartialTelemetryUpdate(cameraRecordState = it)
+            }
             0xC0 -> parseCameraHeartbeat(payload.copyOfRange(1, payload.size))?.let {
                 PartialTelemetryUpdate(cameraModeStatus = it)
             }
@@ -277,6 +281,15 @@ object InnerFrameParser {
             return null
         }
         return parseFlightSettingsResponse(payload)?.let { PartialTelemetryUpdate(flightSettings = it) }
+    }
+
+    private fun parseCameraRecordResult(data: ByteArray): Boolean? {
+        // Stock app parser: c00 (CamRevRecord), media sub=0x50.
+        // Layout: [0]=result (0=success), [1]=isStart (1=start, 0=stop).
+        if (data.size < 2 || data[0].u8() != 0) {
+            return null
+        }
+        return data[1].u8() == 1
     }
 
     private fun parseCameraHeartbeat(data: ByteArray): CameraModeStatusLite? {

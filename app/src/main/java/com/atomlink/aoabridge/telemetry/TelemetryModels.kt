@@ -295,6 +295,7 @@ data class TelemetrySnapshotLite(
     val waypointProgress: WaypointProgressLite?,
     val remoteIdConfig: RemoteIdConfigLite? = null,
     val cameraModeStatus: CameraModeStatusLite? = null,
+    val cameraRecordState: Boolean? = null,
     val rcSticks: RCStickValuesLite? = null,
     val flightRevLog: FlightRevLogLite? = null,
     val homePoint: HomePointLite? = null,
@@ -322,6 +323,7 @@ data class TelemetrySnapshotLite(
             waypointProgress == null &&
             remoteIdConfig == null &&
             cameraModeStatus == null &&
+            cameraRecordState == null &&
             homePoint == null &&
             noFlyZone == null &&
             rcBindResult == null &&

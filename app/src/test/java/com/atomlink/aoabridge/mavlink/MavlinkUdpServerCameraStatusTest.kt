@@ -1,6 +1,7 @@
 package com.atomlink.aoabridge.mavlink
 
 import com.atomlink.aoabridge.telemetry.CameraModeStatusLite
+import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.divpundir.mavlink.connection.MavConnection
 import com.divpundir.mavlink.definitions.common.CameraMode
 import org.junit.Assert.assertEquals
@@ -69,6 +70,29 @@ class MavlinkUdpServerCameraStatusTest {
             ),
         )
 
+        assertEquals(CameraMode.VIDEO, getField(server, "cameraMode"))
+    }
+
+    @Test
+    fun directRecordReplyMarksVideoRunning() {
+        val server = MavlinkUdpServer()
+
+        server.onSnapshot(
+            TelemetrySnapshotLite(
+                gps = null,
+                flightState = null,
+                flightSettings = null,
+                waypointHeadAck = null,
+                waypointDataAck = null,
+                waypointTaskAck = null,
+                waypointProgress = null,
+                cameraRecordState = true,
+                lastUpdatedAtMs = 1L,
+            )
+        )
+
+        val status = invokeBuildCameraCaptureStatus(server)
+        assertEquals(1, u8(status, "getVideoStatus-w2LRezQ"))
         assertEquals(CameraMode.VIDEO, getField(server, "cameraMode"))
     }
 

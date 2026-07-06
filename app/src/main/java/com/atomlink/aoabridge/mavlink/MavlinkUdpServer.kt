@@ -229,7 +229,7 @@ class MavlinkUdpServer(
     @Volatile private var activeMissionInProgress = false
     // Camera state (mutable, guarded by lock)
     private var cameraZoomLevel = 0f
-    private var cameraMode: CameraMode = CameraMode.VIDEO
+    private var cameraMode: CameraMode = CameraMode.IMAGE
     // Camera ISO / shutter speed state (populated by PARAM_EXT_SET, used by buildCameraSettings)
     // Shutter is stored as the exact stock-app string form (e.g. "1/1000",
     // "1/12.5", "1.3").  The Potensic serializer derives ssUp/ssDown from
@@ -288,6 +288,7 @@ class MavlinkUdpServer(
 
             val connection = activeConnection
             syncCameraTelemetryLocked(snapshot.cameraModeStatus, connection)
+            syncCameraRecordStateLocked(snapshot.cameraRecordState, connection)
             if (connection == null) {
                 return
             }
@@ -935,7 +936,7 @@ class MavlinkUdpServer(
                     sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
                     true
                 } else {
-                    val sent = sendPotensicFrame?.invoke(WaypointProtocol.buildToggleRecordVideoFrame(), "VIDEO_START_CAPTURE") == true
+                    val sent = sendPotensicFrame?.invoke(WaypointProtocol.buildRecordVideoFrame(start = true), "VIDEO_START_CAPTURE") == true
                     sendCommandAckLocked(
                         connection,
                         frame.systemId,
@@ -944,6 +945,9 @@ class MavlinkUdpServer(
                         if (sent) MavResult.ACCEPTED else MavResult.FAILED,
                         CAMERA_COMPONENT_ID,
                     )
+                    if (sent) {
+                        setLocalVideoCaptureStatusLocked(running = true, connection = connection)
+                    }
                     true
                 }
             }
@@ -953,7 +957,7 @@ class MavlinkUdpServer(
                     sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
                     true
                 } else {
-                    val sent = sendPotensicFrame?.invoke(WaypointProtocol.buildToggleRecordVideoFrame(), "VIDEO_STOP_CAPTURE") == true
+                    val sent = sendPotensicFrame?.invoke(WaypointProtocol.buildRecordVideoFrame(start = false), "VIDEO_STOP_CAPTURE") == true
                     sendCommandAckLocked(
                         connection,
                         frame.systemId,
@@ -962,6 +966,9 @@ class MavlinkUdpServer(
                         if (sent) MavResult.ACCEPTED else MavResult.FAILED,
                         CAMERA_COMPONENT_ID,
                     )
+                    if (sent) {
+                        setLocalVideoCaptureStatusLocked(running = false, connection = connection)
+                    }
                     true
                 }
             }
@@ -2086,6 +2093,36 @@ class MavlinkUdpServer(
         4 -> StorageStatus.UNFORMATTED
         0, 2, 10, 255 -> StorageStatus.EMPTY
         else -> StorageStatus.NOT_SUPPORTED
+    }
+
+    private fun setLocalVideoCaptureStatusLocked(running: Boolean, connection: MavConnection?) {
+        val previousMode = cameraMode
+        val previousVideoStatus = cameraVideoStatus
+        if (running) {
+            cameraMode = CameraMode.VIDEO
+            cameraVideoStatus = VIDEO_CAPTURE_STATUS_RUNNING
+            if (cameraRecordingStartElapsedMs == null) {
+                cameraRecordingStartElapsedMs = elapsedRealtimeMs()
+            }
+        } else {
+            cameraVideoStatus = VIDEO_CAPTURE_STATUS_STOPPED
+            cameraRecordingStartElapsedMs = null
+        }
+        if (connection != null) {
+            if (cameraMode != previousMode) {
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+            }
+            if (cameraVideoStatus != previousVideoStatus) {
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+            }
+        }
+    }
+
+    private fun syncCameraRecordStateLocked(isStart: Boolean?, connection: MavConnection?) {
+        if (isStart == null) {
+            return
+        }
+        setLocalVideoCaptureStatusLocked(running = isStart, connection = connection)
     }
 
     private fun syncCameraTelemetryLocked(status: CameraModeStatusLite?, connection: MavConnection?) {
