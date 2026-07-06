@@ -4,8 +4,8 @@ package com.atomlink.aoabridge.mavlink
  * Embedded MAVLink Camera Definition XML for the Atom 2 camera.
  *
  * Declares the supported parameter set so QGC renders a camera-settings UI
- * with dropdowns for ISO and shutter speed.  QGC fetches this XML via MAVFTP
- * when CAMERA_INFORMATION.camDefinitionUri points at it.
+ * with dropdowns for ISO, shutter speed, and photo aspect ratio. QGC fetches
+ * this XML via MAVFTP when CAMERA_INFORMATION.camDefinitionUri points at it.
  *
  * Parameter identities (param_index in PARAM_EXT_VALUE) are assigned
  * sequentially starting at 0 so they stay stable across runtime changes.
@@ -17,6 +17,9 @@ object CameraDefinition {
     /** Single-host URL for QGC — matches what we set in CAMERA_INFORMATION. */
     const val MAVFTP_URI = "mftp:///camdef.xml"
 
+    /** Bump when XML structure/options change so QGC knows to refresh. */
+    const val DEFINITION_VERSION = 2
+
     /**
      * Parameter names that we expose to QGC via PARAM_EXT.
      *
@@ -26,6 +29,7 @@ object CameraDefinition {
     val PARAM_NAMES: List<String> = listOf(
         "CAM_ISO",
         "CAM_SHUTTERSPD",
+        "CAM_PHOTORATIO",
     )
 
     val PARAM_INDEX_BY_NAME: Map<String, Int> = PARAM_NAMES.withIndex().associate { (i, n) -> n to i }
@@ -109,6 +113,15 @@ object CameraDefinition {
           <option name="6s"     value="6" />
           <option name="7s"     value="7" />
           <option name="8s"     value="8" />
+        </options>
+      </parameter>
+      <!-- param_index 2 -->
+      <parameter name="CAM_PHOTORATIO" type="string" default="16:9">
+        <description>Photo aspect ratio</description>
+        <options>
+          <option name="16:9" value="16:9" />
+          <option name="4:3"  value="4:3" />
+          <option name="9:16" value="9:16" />
         </options>
       </parameter>
   </parameters>

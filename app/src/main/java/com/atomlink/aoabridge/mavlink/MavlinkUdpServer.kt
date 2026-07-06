@@ -155,6 +155,12 @@ class MavlinkUdpServer(
         private const val PHOTO_CAPTURE_IN_PROGRESS = 1
         private const val PHOTO_CAPTURE_INTERVAL_IDLE = 2
         private const val PHOTO_CAPTURE_INTERVAL_IN_PROGRESS = 3
+        private val SUPPORTED_PHOTO_RATIO_VALUES = linkedSetOf("16:9", "4:3", "9:16")
+        private val PHOTO_RATIO_TO_RESOLUTION_CODE = mapOf(
+            "16:9" to 0,
+            "4:3" to 1,
+            "9:16" to 7,
+        )
         private val SUPPORTED_SHUTTER_VALUES = setOf(
             "1/6400", "1/5000", "1/4000", "1/3200", "1/2500", "1/2000", "1/1600", "1/1250",
             "1/1000", "1/800", "1/640", "1/500", "1/400", "1/320", "1/240", "1/200",
@@ -249,6 +255,7 @@ class MavlinkUdpServer(
     // that string, not from microseconds.
     private var cameraIso: Int = 100
     private var cameraShutterSpdValue: String = "1/1000"
+    private var cameraPhotoRatioValue: String = "16:9"
     private var cameraImageStatus: Int = PHOTO_CAPTURE_IDLE
     private var cameraVideoStatus: Int = VIDEO_CAPTURE_STATUS_STOPPED
     private var cameraSdCardStateCode: Int = 0
@@ -1325,7 +1332,7 @@ class MavlinkUdpServer(
                 CameraCapFlags.CAPTURE_IMAGE,
                 CameraCapFlags.CAPTURE_VIDEO,
             ).wrap()
-            camDefinitionVersion = 1.toUShort()
+            camDefinitionVersion = CameraDefinition.DEFINITION_VERSION.toUShort()
             camDefinitionUri = CameraDefinition.MAVFTP_URI
             gimbalDeviceId = 1.toUByte()
         }
@@ -1966,6 +1973,15 @@ class MavlinkUdpServer(
                     ackResult = ParamAck.VALUE_UNSUPPORTED
                 }
             }
+            "CAM_PHOTORATIO" -> {
+                val photoRatioValue = canonicalizePhotoRatioValue(valueStr)
+                if (photoRatioValue != null && cameraMode != CameraMode.VIDEO) {
+                    cameraPhotoRatioValue = photoRatioValue
+                    dispatchPhotoResolution()
+                } else {
+                    ackResult = ParamAck.VALUE_UNSUPPORTED
+                }
+            }
             else -> {
                 ackResult = ParamAck.VALUE_UNSUPPORTED
             }
@@ -2078,6 +2094,12 @@ class MavlinkUdpServer(
         sendPotensicFrame?.invoke(frame, "CAM_WB_EXPOSURE")
     }
 
+    private fun dispatchPhotoResolution() {
+        val resolutionCode = PHOTO_RATIO_TO_RESOLUTION_CODE[cameraPhotoRatioValue] ?: return
+        val frame = WaypointProtocol.buildSetPhotoResolutionFrame(resolutionCode)
+        sendPotensicFrame?.invoke(frame, "CAM_PHOTORATIO")
+    }
+
     /**
      * Potensic's CameraWB serializer derives ssUp/ssDown from the *display
      * string*, not from seconds/microseconds:
@@ -2121,6 +2143,11 @@ class MavlinkUdpServer(
             return LEGACY_SHUTTER_US_TO_VALUE[legacyUs]
         }
         return null
+    }
+
+    private fun canonicalizePhotoRatioValue(rawValue: String): String? {
+        val value = rawValue.trimEnd('\u0000').trim()
+        return if (value in SUPPORTED_PHOTO_RATIO_VALUES) value else null
     }
 
     private fun isShutterSupportedForMode(shutterValue: String, mode: CameraMode): Boolean {
@@ -2341,6 +2368,7 @@ class MavlinkUdpServer(
         val valueStr = when (name) {
             "CAM_ISO" -> cameraIso.toString()
             "CAM_SHUTTERSPD" -> cameraShutterSpdValue
+            "CAM_PHOTORATIO" -> cameraPhotoRatioValue
             else -> ""
         }
         sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, ParamExtValue {

@@ -20,6 +20,8 @@ object WaypointProtocol {
     const val SUB_WAYPOINT_CLEAR = 0x84
     const val SUB_WAYPOINT_TASK = 0x1A
     const val SUB_PRO_PARAMS = 0x1A
+    const val SUB_GET_PHOTO_RES = 0x08
+    const val SUB_SET_PHOTO_RES = 0x09
     const val SUB_RECORD_VIDEO = 0x50
     const val SUB_TAKE_PHOTO = 0x51
     const val SUB_GET_WB_EXPOSURE = 0x1B
@@ -280,6 +282,14 @@ object WaypointProtocol {
 
     fun buildTakePhotoFrame(): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_TAKE_PHOTO, byteArrayOf())
+
+    /**
+     * Stock app set_photo_res path (cmd=0x1200, sub=0x09) sends a single-byte
+     * photo-resolution code. The app maps aspect-ratio picks to representative
+     * photo-resolution codes: 16:9->0, 4:3->1, 9:16->7.
+     */
+    fun buildSetPhotoResolutionFrame(resolutionCode: Int): ByteArray =
+        buildKFrameWithSub(CMD_MEDIA, SUB_SET_PHOTO_RES, byteArrayOf((resolutionCode and 0xFF).toByte()))
 
     /**
      * Stock app direct camera UI path for record-video (u20.a.Q / sub=0x50)
