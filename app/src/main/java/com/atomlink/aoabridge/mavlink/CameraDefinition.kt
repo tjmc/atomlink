@@ -43,7 +43,7 @@ object CameraDefinition {
   </definition>
   <parameters>
     <!-- param_index 0 -->
-      <parameter name="CAM_ISO" type="uint32" default="100">
+      <parameter name="CAM_ISO" type="string" default="100">
         <description>Sensor ISO sensitivity</description>
         <options>
           <option name="100"  value="100" />
@@ -56,7 +56,7 @@ object CameraDefinition {
         </options>
       </parameter>
       <!-- param_index 1 -->
-      <parameter name="CAM_SHUTTERSPD" type="uint32" default="1000">
+      <parameter name="CAM_SHUTTERSPD" type="string" default="1000">
         <description>Shutter speed in microseconds</description>
         <options>
           <option name="1/6400" value="156" />

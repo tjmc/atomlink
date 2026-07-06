@@ -1732,20 +1732,23 @@ class MavlinkUdpServer(
             return false
         }
         val name = message.paramId
-        val rawVal = paramValueToUint32(message.paramValue)
+        // QGC sends CUSTOM type (string) because the XML type is "string".
+        val valueStr = message.paramValue.trimEnd('\u0000')
         var ackResult = ParamAck.ACCEPTED
         when (name) {
             "CAM_ISO" -> {
-                if (rawVal in listOf(100, 200, 400, 800, 1600, 3200, 6400)) {
-                    cameraIso = rawVal
+                val iso = valueStr.toIntOrNull()
+                if (iso != null && iso in listOf(100, 200, 400, 800, 1600, 3200, 6400)) {
+                    cameraIso = iso
                     dispatchWbExposure()
                 } else {
                     ackResult = ParamAck.VALUE_UNSUPPORTED
                 }
             }
             "CAM_SHUTTERSPD" -> {
-                if (rawVal > 0) {
-                    cameraShutterSpdUs = rawVal
+                val us = valueStr.toIntOrNull()
+                if (us != null && us > 0) {
+                    cameraShutterSpdUs = us
                     dispatchWbExposure()
                 } else {
                     ackResult = ParamAck.VALUE_UNSUPPORTED
@@ -1796,49 +1799,20 @@ class MavlinkUdpServer(
     }
 
     private fun sendParamExtValueLocked(connection: MavConnection, name: String, index: Int) {
-        val rawValue = when (name) {
-            "CAM_ISO" -> uint32ToParamValue(cameraIso)
-            "CAM_SHUTTERSPD" -> uint32ToParamValue(cameraShutterSpdUs)
+        // Use CUSTOM type with decimal string values — safe UTF-8 round-trip
+        // through mavlink-kotlin's String-based char[128] mapping.
+        val valueStr = when (name) {
+            "CAM_ISO" -> cameraIso.toString()
+            "CAM_SHUTTERSPD" -> cameraShutterSpdUs.toString()
             else -> ""
         }
         sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, ParamExtValue {
             paramId = name
-            paramValue = rawValue
-            paramType = MavParamExtType.UINT32.wrap()
+            paramValue = valueStr
+            paramType = MavParamExtType.CUSTOM.wrap()
             paramCount = CameraDefinition.PARAM_NAMES.size.toUShort()
             paramIndex = index.toUShort()
         })
-    }
-
-    // ── uint32 ↔ param_value helpers ────────────────────────────────────
-    // QGC reads the 128-byte param_value as raw binary bytes, casting them
-    // according to param_type. The mavlink-kotlin library maps char[128] to a
-    // String encoded via UTF-8.  Bytes 0x00–0x7F survive UTF-8 round-tripping;
-    // bytes ≥ 0x80 are re-encoded as multi-byte sequences and corrupt the value.
-    // All current ISO/shutter-speed uint32 values use only the lower 7 bits per
-    // byte (max 8 000 000 µs = 0x7A1200), so they are safe.
-
-    /** Pack a uint32 into a String whose UTF-8 bytes are the LE representation. */
-    private fun uint32ToParamValue(value: Int): String {
-        // ISO-8859-1 preserves every 0x00-0xFF value as a single char.
-        // Subsequent UTF-8 encoding is identity for bytes < 0x80 (our range).
-        val b = ByteArray(4)
-        b[0] = (value and 0xFF).toByte()
-        b[1] = ((value shr 8) and 0xFF).toByte()
-        b[2] = ((value shr 16) and 0xFF).toByte()
-        b[3] = ((value shr 24) and 0xFF).toByte()
-        return String(b, Charsets.ISO_8859_1)
-    }
-
-    /** Decode a uint32 from the raw bytes of the param_value string. */
-    private fun paramValueToUint32(raw: String): Int {
-        // Char values < 256 in ISO-8859-1 map directly to their byte values.
-        val bytes = raw.toByteArray(Charsets.ISO_8859_1)
-        var result = 0
-        for (i in 0 until minOf(bytes.size, 4)) {
-            result = result or ((bytes[i].toInt() and 0xFF) shl (i * 8))
-        }
-        return result
     }
 
     private fun sendParamValueLocked(connection: MavConnection, param: CompatibilityParam, valueOverride: Float? = null) {
