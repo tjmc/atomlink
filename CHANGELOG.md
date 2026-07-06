@@ -1,5 +1,72 @@
 # Changelog
 
+## 1.2.0 — 2026-07-06
+
+Camera control, Android 14 compatibility, and startup reliability release.
+
+### New features
+
+**Camera control**
+
+- Full QGC camera-control integration via MAVLink camera surface
+- `CAMERA_INFORMATION` advertises Atom 2 metadata (vendor, model, firmware,
+  focal length, sensor size, capabilities including `PARAM_EXT` and video
+  stream)
+- Self-hosted camera definition XML served over MAVFTP with correct opcode,
+  sequence, file-size offset, burst-read and EOF handling; replies come from
+  the camera component
+- `PARAM_EXT` round-trip for `CAM_ISO`, `CAM_SHUTTERSPD`, `CAM_PHOTORATIO`,
+  `CAM_VIDEORES` using the binary encoding QGC accepts
+- `IMAGE_START_CAPTURE` / `IMAGE_STOP_CAPTURE` and video start/stop with
+  pending-ack + confirm latch and cooldown after stop
+- Camera capture gated on SD-ready: returns `DENIED` when SD card is
+  missing/unformatted so QGC surfaces the real error
+- `CAMERA_CAPTURE_STATUS.available_capacity` now spec-compliant (`NaN` when
+  SD ready, `0` when missing)
+- Camera mode and record state derived from Potensic camera heartbeat;
+  user-set modes latched with 30 s grace period that expires cleanly if
+  telemetry never confirms
+- Camera/photo-ratio/video-res/mode frames now correctly routed over AoA
+  type `0x15` (media channel) instead of the control channel
+
+**Telemetry recovery**
+
+- Startup USB telemetry recovery — if primary telemetry (GPS, battery, flight
+  state, etc.) is missing after session open, the bridge retries INIT +
+  flight settings READ and can reopen the accessory session as a last resort
+- Recovery is budget-limited to avoid infinite retry loops
+
+**Logging**
+
+- New `AoARawFrameJsonlLogger` for clean per-type USB frame capture
+- `adb-pull-logs.sh` helper with hardened device check and glob handling
+
+### Bug fixes
+
+**Compatibility**
+
+- Fix Android 14 (API 34) USB permission `PendingIntent` — use explicit
+  component intent with package name so permission request works on modern
+  Android
+
+### Tests
+
+- `MavlinkUdpServerCameraStatusTest` — camera info, capture status, video
+  start/stop pending flow, SD-ready gating, capacity semantics, camera-mode
+  latching/expiry, `CAM_PHOTORATIO`/`CAM_VIDEORES`
+- `AoARawFrameJsonlLoggerTest`, `MissionDebugJsonlLoggerTest`,
+  `InnerFrameParserTest`
+- `AoAFramingTest` gains regression coverage for media-type routing
+- `WaypointProtocolTest` expanded
+
+### Documentation
+
+- Reconcile QGC log triage checklist with merged camera branch
+- Clarify active Android agent guidance
+- Add `strace-decode` SKILL for AoA capture analysis
+
+---
+
 ## 1.1.0 — 2026-07-02
 
 Stability and compatibility release. Fixes mission completion state flapping,
