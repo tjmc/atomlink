@@ -161,6 +161,18 @@ class MavlinkUdpServer(
             "4:3" to 1,
             "9:16" to 7,
         )
+        private val SUPPORTED_VIDEO_RES_VALUES = linkedSetOf(
+            "4K 30fps", "2.7K 30fps", "1080p 60fps", "1080p 30fps",
+            "1080p 30fps 9:16", "1440p 30fps 4:3",
+        )
+        private val VIDEO_RES_TO_CODE = mapOf(
+            "4K 30fps" to 0,
+            "2.7K 30fps" to 1,
+            "1080p 60fps" to 3,
+            "1080p 30fps" to 5,
+            "1080p 30fps 9:16" to 14,
+            "1440p 30fps 4:3" to 15,
+        )
         private val SUPPORTED_SHUTTER_VALUES = setOf(
             "1/6400", "1/5000", "1/4000", "1/3200", "1/2500", "1/2000", "1/1600", "1/1250",
             "1/1000", "1/800", "1/640", "1/500", "1/400", "1/320", "1/240", "1/200",
@@ -256,6 +268,7 @@ class MavlinkUdpServer(
     private var cameraIso: Int = 100
     private var cameraShutterSpdValue: String = "1/1000"
     private var cameraPhotoRatioValue: String = "16:9"
+    private var cameraVideoResValue: String = "4K 30fps"
     private var cameraImageStatus: Int = PHOTO_CAPTURE_IDLE
     private var cameraVideoStatus: Int = VIDEO_CAPTURE_STATUS_STOPPED
     private var cameraSdCardStateCode: Int = 0
@@ -1982,6 +1995,15 @@ class MavlinkUdpServer(
                     ackResult = ParamAck.VALUE_UNSUPPORTED
                 }
             }
+            "CAM_VIDEORES" -> {
+                val videoResValue = canonicalizeVideoResValue(valueStr)
+                if (videoResValue != null) {
+                    cameraVideoResValue = videoResValue
+                    dispatchRecordResolution()
+                } else {
+                    ackResult = ParamAck.VALUE_UNSUPPORTED
+                }
+            }
             else -> {
                 ackResult = ParamAck.VALUE_UNSUPPORTED
             }
@@ -2100,6 +2122,12 @@ class MavlinkUdpServer(
         sendPotensicFrame?.invoke(frame, "CAM_PHOTORATIO")
     }
 
+    private fun dispatchRecordResolution() {
+        val resolutionCode = VIDEO_RES_TO_CODE[cameraVideoResValue] ?: return
+        val frame = WaypointProtocol.buildSetRecordResolutionFrame(resolutionCode)
+        sendPotensicFrame?.invoke(frame, "CAM_VIDEORES")
+    }
+
     /**
      * Potensic's CameraWB serializer derives ssUp/ssDown from the *display
      * string*, not from seconds/microseconds:
@@ -2148,6 +2176,11 @@ class MavlinkUdpServer(
     private fun canonicalizePhotoRatioValue(rawValue: String): String? {
         val value = rawValue.trimEnd('\u0000').trim()
         return if (value in SUPPORTED_PHOTO_RATIO_VALUES) value else null
+    }
+
+    private fun canonicalizeVideoResValue(rawValue: String): String? {
+        val value = rawValue.trimEnd('\u0000').trim()
+        return if (value in SUPPORTED_VIDEO_RES_VALUES) value else null
     }
 
     private fun isShutterSupportedForMode(shutterValue: String, mode: CameraMode): Boolean {
@@ -2369,6 +2402,7 @@ class MavlinkUdpServer(
             "CAM_ISO" -> cameraIso.toString()
             "CAM_SHUTTERSPD" -> cameraShutterSpdValue
             "CAM_PHOTORATIO" -> cameraPhotoRatioValue
+            "CAM_VIDEORES" -> cameraVideoResValue
             else -> ""
         }
         sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, ParamExtValue {

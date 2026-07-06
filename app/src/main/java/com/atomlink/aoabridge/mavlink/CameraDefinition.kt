@@ -30,6 +30,7 @@ object CameraDefinition {
         "CAM_ISO",
         "CAM_SHUTTERSPD",
         "CAM_PHOTORATIO",
+        "CAM_VIDEORES",
     )
 
     val PARAM_INDEX_BY_NAME: Map<String, Int> = PARAM_NAMES.withIndex().associate { (i, n) -> n to i }
@@ -122,6 +123,18 @@ object CameraDefinition {
           <option name="16:9" value="16:9" />
           <option name="4:3"  value="4:3" />
           <option name="9:16" value="9:16" />
+        </options>
+      </parameter>
+      <!-- param_index 3 -->
+      <parameter name="CAM_VIDEORES" type="string" default="4K 30fps">
+        <description>Video recording resolution</description>
+        <options>
+          <option name="4K 30fps" value="4K 30fps" />
+          <option name="2.7K 30fps" value="2.7K 30fps" />
+          <option name="1080p 60fps" value="1080p 60fps" />
+          <option name="1080p 30fps" value="1080p 30fps" />
+          <option name="1080p 30fps 9:16" value="1080p 30fps 9:16" />
+          <option name="1440p 30fps 4:3" value="1440p 30fps 4:3" />
         </options>
       </parameter>
   </parameters>

@@ -142,6 +142,9 @@ class WaypointProtocolTest {
         val photoRes43 = WaypointProtocol.buildSetPhotoResolutionFrame(1)
         assertEquals("fffd0500001209011f", photoRes43.toHex())
 
+        val videoRes4k = WaypointProtocol.buildSetRecordResolutionFrame(0)
+        assertEquals("fffd05000012070010", videoRes4k.toHex())
+
         val recordToggle = WaypointProtocol.buildToggleRecordVideoFrame()
         assertEquals("fffd040000125046", recordToggle.toHex())
 

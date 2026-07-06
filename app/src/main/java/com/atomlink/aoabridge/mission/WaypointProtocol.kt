@@ -20,6 +20,8 @@ object WaypointProtocol {
     const val SUB_WAYPOINT_CLEAR = 0x84
     const val SUB_WAYPOINT_TASK = 0x1A
     const val SUB_PRO_PARAMS = 0x1A
+    const val SUB_GET_RECORD_RES = 0x06
+    const val SUB_SET_RECORD_RES = 0x07
     const val SUB_GET_PHOTO_RES = 0x08
     const val SUB_SET_PHOTO_RES = 0x09
     const val SUB_RECORD_VIDEO = 0x50
@@ -290,6 +292,14 @@ object WaypointProtocol {
      */
     fun buildSetPhotoResolutionFrame(resolutionCode: Int): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_SET_PHOTO_RES, byteArrayOf((resolutionCode and 0xFF).toByte()))
+
+    /**
+     * Stock app set_record_res path (cmd=0x1200, sub=0x07). Uses the same
+     * single-byte code serializer (kp2) as sub=0x09. Codes come from the
+     * u10 CamVideoSupportSize enum.
+     */
+    fun buildSetRecordResolutionFrame(resolutionCode: Int): ByteArray =
+        buildKFrameWithSub(CMD_MEDIA, SUB_SET_RECORD_RES, byteArrayOf((resolutionCode and 0xFF).toByte()))
 
     /**
      * Stock app direct camera UI path for record-video (u20.a.Q / sub=0x50)
