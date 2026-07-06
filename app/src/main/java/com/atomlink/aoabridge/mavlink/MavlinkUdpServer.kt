@@ -949,6 +949,12 @@ class MavlinkUdpServer(
                 if (intervalS > 0f || totalImages > 1) {
                     sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.IMAGE_START_CAPTURE, MavResult.UNSUPPORTED, CAMERA_COMPONENT_ID)
                     true
+                } else if (!isStorageReadyForCapture()) {
+                    // Refuse capture when the SD card is missing / unformatted so QGC
+                    // surfaces a real error instead of silently swallowing the shot.
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.IMAGE_START_CAPTURE, MavResult.DENIED, CAMERA_COMPONENT_ID)
+                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                    true
                 } else {
                     sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.IMAGE_START_CAPTURE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                     sendPotensicFrame?.invoke(WaypointProtocol.buildTakePhotoFrame(), "TAKE_PHOTO")
@@ -966,6 +972,11 @@ class MavlinkUdpServer(
                 val nowElapsedMs = elapsedRealtimeMs()
                 if (cameraVideoStatus == VIDEO_CAPTURE_STATUS_RUNNING) {
                     sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_CAPTURE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                    true
+                } else if (!isStorageReadyForCapture()) {
+                    // No usable SD card — refuse and let QGC surface the error.
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_CAPTURE, MavResult.DENIED, CAMERA_COMPONENT_ID)
                     sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
                     true
                 } else if (nowElapsedMs < videoRestartBlockedUntilMs) {
@@ -1373,7 +1384,10 @@ class MavlinkUdpServer(
         } else {
             0u
         }
-        val availableCapacity = if (cameraSdCardStateCode == 0) 0f else -1f
+        // MAVLink spec: available_capacity is MiB, NaN when unknown.  With no
+        // usable SD card the capacity is a real 0; with a ready card the drone
+        // does not report MiB to us, so surface NaN instead of a magic sentinel.
+        val availableCapacity = if (isStorageReadyForCapture()) Float.NaN else 0f
         return CameraCaptureStatus {
             timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
             imageStatus = cameraImageStatus.toUByte()
@@ -2253,6 +2267,10 @@ class MavlinkUdpServer(
         0, 2, 10, 255 -> StorageStatus.EMPTY
         else -> StorageStatus.NOT_SUPPORTED
     }
+
+    /** True only when the drone reports the SD card as READY for capture. */
+    private fun isStorageReadyForCapture(): Boolean =
+        storageStatusForSdState(cameraSdCardStateCode) == StorageStatus.READY
 
     private fun setLocalVideoCaptureStatusLocked(running: Boolean, connection: MavConnection?) {
         val previousMode = cameraMode

@@ -132,6 +132,7 @@ class MavlinkUdpServerCameraStatusTest {
     fun videoStartCaptureSendsInProgressAckUntilConfirmed() {
         val server = MavlinkUdpServer(sendPotensicFrame = { _, _ -> true })
         val connection = RecordingConnection()
+        setField(server, "cameraSdCardStateCode", 1)
 
         invokeHandleBuiltinFrame(server, connection, commandFrame(MavCmd.VIDEO_START_CAPTURE))
 
@@ -153,6 +154,7 @@ class MavlinkUdpServerCameraStatusTest {
     fun pendingVideoStartTimeoutFailsCommand() {
         val server = MavlinkUdpServer(sendPotensicFrame = { _, _ -> true })
         val connection = RecordingConnection()
+        setField(server, "cameraSdCardStateCode", 1)
 
         invokeHandleBuiltinFrame(server, connection, commandFrame(MavCmd.VIDEO_START_CAPTURE))
 
@@ -175,12 +177,91 @@ class MavlinkUdpServerCameraStatusTest {
         val server = MavlinkUdpServer(sendPotensicFrame = { _, _ -> true })
         val connection = RecordingConnection()
         setField(server, "videoRestartBlockedUntilMs", Long.MAX_VALUE)
+        setField(server, "cameraSdCardStateCode", 1)
 
         invokeHandleBuiltinFrame(server, connection, commandFrame(MavCmd.VIDEO_START_CAPTURE))
 
         val ack = connection.sentMessages.filterIsInstance<CommandAck>().last()
         assertEquals(MavCmd.VIDEO_START_CAPTURE, ack.command.entry)
         assertEquals(MavResult.TEMPORARILY_REJECTED, ack.result.entry)
+    }
+
+    @Test
+    fun imageStartCaptureIsDeniedWhenSdCardMissing() {
+        val sentPotensic = mutableListOf<String>()
+        val server = MavlinkUdpServer(sendPotensicFrame = { _, tag ->
+            sentPotensic += tag
+            true
+        })
+        val connection = RecordingConnection()
+        // sdCardStateCode = 0 => EMPTY (no card) via storageStatusForSdState.
+        setField(server, "cameraSdCardStateCode", 0)
+
+        invokeHandleBuiltinFrame(server, connection, commandFrame(MavCmd.IMAGE_START_CAPTURE))
+
+        val ack = connection.sentMessages.filterIsInstance<CommandAck>().last()
+        assertEquals(MavCmd.IMAGE_START_CAPTURE, ack.command.entry)
+        assertEquals(MavResult.DENIED, ack.result.entry)
+        assertTrue(
+            "TAKE_PHOTO must not be forwarded when SD is missing",
+            sentPotensic.none { it == "TAKE_PHOTO" },
+        )
+    }
+
+    @Test
+    fun imageStartCaptureAcceptedWhenSdCardReady() {
+        val sentPotensic = mutableListOf<String>()
+        val server = MavlinkUdpServer(sendPotensicFrame = { _, tag ->
+            sentPotensic += tag
+            true
+        })
+        val connection = RecordingConnection()
+        setField(server, "cameraSdCardStateCode", 1)
+
+        invokeHandleBuiltinFrame(server, connection, commandFrame(MavCmd.IMAGE_START_CAPTURE))
+
+        val ack = connection.sentMessages.filterIsInstance<CommandAck>().last()
+        assertEquals(MavCmd.IMAGE_START_CAPTURE, ack.command.entry)
+        assertEquals(MavResult.ACCEPTED, ack.result.entry)
+        assertTrue(
+            "TAKE_PHOTO must be forwarded when SD is ready",
+            sentPotensic.contains("TAKE_PHOTO"),
+        )
+    }
+
+    @Test
+    fun videoStartCaptureIsDeniedWhenSdCardMissing() {
+        val sentPotensic = mutableListOf<String>()
+        val server = MavlinkUdpServer(sendPotensicFrame = { _, tag ->
+            sentPotensic += tag
+            true
+        })
+        val connection = RecordingConnection()
+        setField(server, "cameraSdCardStateCode", 0)
+
+        invokeHandleBuiltinFrame(server, connection, commandFrame(MavCmd.VIDEO_START_CAPTURE))
+
+        val ack = connection.sentMessages.filterIsInstance<CommandAck>().last()
+        assertEquals(MavCmd.VIDEO_START_CAPTURE, ack.command.entry)
+        assertEquals(MavResult.DENIED, ack.result.entry)
+        assertTrue(
+            "VIDEO_START_CAPTURE must not be forwarded when SD is missing",
+            sentPotensic.none { it == "VIDEO_START_CAPTURE" },
+        )
+    }
+
+    @Test
+    fun cameraCaptureStatusAvailableCapacityIsNanWhenSdReadyAndZeroOtherwise() {
+        val server = MavlinkUdpServer()
+        setField(server, "cameraSdCardStateCode", 1)
+        val ready = invokeBuildCameraCaptureStatus(server)
+        val readyCapacity = ready.javaClass.getMethod("getAvailableCapacity").invoke(ready) as Float
+        assertTrue("expected NaN when SD ready, got $readyCapacity", readyCapacity.isNaN())
+
+        setField(server, "cameraSdCardStateCode", 0)
+        val empty = invokeBuildCameraCaptureStatus(server)
+        val emptyCapacity = empty.javaClass.getMethod("getAvailableCapacity").invoke(empty) as Float
+        assertEquals(0f, emptyCapacity, 0f)
     }
 
     private fun invokeSyncCameraTelemetry(server: MavlinkUdpServer, status: CameraModeStatusLite) {
