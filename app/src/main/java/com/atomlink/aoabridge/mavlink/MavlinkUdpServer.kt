@@ -1336,11 +1336,11 @@ class MavlinkUdpServer(
             vendorName = "Potensic".toByteArray().map { it.toUByte() }
             modelName = "Atom2 Camera".toByteArray().map { it.toUByte() }
             firmwareVersion = 0.toUInt()
-            focalLength = 0f
-            sensorSizeH = 0f
-            sensorSizeV = 0f
-            resolutionH = 1920.toUShort()
-            resolutionV = 1080.toUShort()
+            focalLength = 4.2f
+            sensorSizeH = 6.17f
+            sensorSizeV = 4.55f
+            resolutionH = 4000.toUShort()
+            resolutionV = 3000.toUShort()
             lensId = 0.toUByte()
             flags = listOf(
                 CameraCapFlags.HAS_VIDEO_STREAM,
