@@ -38,8 +38,11 @@ object CameraDefinition {
     private const val XML_STRING = """<?xml version="1.0" encoding="UTF-8"?>
 <mavlinkcamera>
   <definition version="1">
-    <parameters>
-      <!-- param_index 0 -->
+    <model>Atom2 Camera</model>
+    <vendor>Potensic</vendor>
+  </definition>
+  <parameters>
+    <!-- param_index 0 -->
       <parameter name="CAM_ISO" type="uint32" default="100">
         <description>Sensor ISO sensitivity</description>
         <options>
@@ -108,8 +111,7 @@ object CameraDefinition {
           <option name="8s"     value="8.0" />
         </options>
       </parameter>
-    </parameters>
-  </definition>
+  </parameters>
 </mavlinkcamera>
 """
 }
