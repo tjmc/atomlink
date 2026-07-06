@@ -138,6 +138,7 @@ class MavlinkUdpServer(
         private const val MAVFTP_OPCODE_TERMINATE_SESSION = 7
         private const val MAVFTP_OPCODE_ACK = 128
         private const val MAVFTP_OPCODE_NAK = 129
+        private const val MAVFTP_ERROR_EOF = 6
         private const val MAVFTP_ERROR_UNKNOWN_COMMAND = 7
         private const val MAVFTP_ERROR_FILE_NOT_FOUND = 10
         private const val MAVFTP_FILE_NAME = "camdef.xml"
@@ -1600,26 +1601,33 @@ class MavlinkUdpServer(
                         ((payload[9].toInt() and 0xFF) shl 8) or
                         ((payload[10].toInt() and 0xFF) shl 16) or
                         ((payload[11].toInt() and 0xFF) shl 24)
-                    val maxRead = 239  // max data bytes in FTP payload
-                    val end = minOf(offset + maxRead, fileData.size)
-                    val chunk = if (offset < fileData.size) fileData.copyOfRange(offset, end) else ByteArray(0)
-                    val reply = ByteArray(251)
-                    reply[0] = replySeqLo; reply[1] = replySeqHi
-                    reply[2] = session
-                    reply[3] = MAVFTP_OPCODE_ACK.toByte()
-                    reply[4] = chunk.size.toByte()  // size = bytes read
-                    reply[5] = opcode.toByte()  // req_opcode
-                    // We send a single chunk per request, so mark every burst
-                    // response complete. QGC will request the next offset.
-                    reply[6] = 1  // burstComplete
-                    reply[7] = 0
-                    // Echo offset
-                    reply[8] = (offset and 0xFF).toByte()
-                    reply[9] = ((offset ushr 8) and 0xFF).toByte()
-                    reply[10] = ((offset ushr 16) and 0xFF).toByte()
-                    reply[11] = ((offset ushr 24) and 0xFF).toByte()
-                    chunk.copyInto(reply, 12)
-                    sendMavftpReply(connection, frame, message, reply)
+                    if (offset >= fileData.size) {
+                        // QGC keeps issuing Burst Read at exactly EOF until the
+                        // server returns NAK/EOF. A zero-length ACK causes an
+                        // infinite read loop.
+                        sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_EOF)
+                    } else {
+                        val maxRead = 239  // max data bytes in FTP payload
+                        val end = minOf(offset + maxRead, fileData.size)
+                        val chunk = fileData.copyOfRange(offset, end)
+                        val reply = ByteArray(251)
+                        reply[0] = replySeqLo; reply[1] = replySeqHi
+                        reply[2] = session
+                        reply[3] = MAVFTP_OPCODE_ACK.toByte()
+                        reply[4] = chunk.size.toByte()  // size = bytes read
+                        reply[5] = opcode.toByte()  // req_opcode
+                        // We send a single chunk per request, so mark every burst
+                        // response complete. QGC will request the next offset.
+                        reply[6] = 1  // burstComplete
+                        reply[7] = 0
+                        // Echo offset
+                        reply[8] = (offset and 0xFF).toByte()
+                        reply[9] = ((offset ushr 8) and 0xFF).toByte()
+                        reply[10] = ((offset ushr 16) and 0xFF).toByte()
+                        reply[11] = ((offset ushr 24) and 0xFF).toByte()
+                        chunk.copyInto(reply, 12)
+                        sendMavftpReply(connection, frame, message, reply)
+                    }
                 }
             }
             else -> {
