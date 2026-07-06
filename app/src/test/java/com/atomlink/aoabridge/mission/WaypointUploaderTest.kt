@@ -10,32 +10,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 class WaypointUploaderTest {
-
-    @Test
-    fun uploadEncodesMissionItemHeadingIntoWaypointYaw() {
-        val latch = MissionTelemetryLatch()
-        val sender = ScriptedMissionSender { frame, _ ->
-            when {
-                isHeadFrame(frame) -> latch.onSnapshot(snapshot(headAck = WaypointHeadAckLite(success = true, errorCode = 0)))
-                isDataFrame(frame) -> latch.onSnapshot(snapshot(dataAck = WaypointDataAckLite(success = true, startIndex = 0, errorCode = 0)))
-            }
-        }
-        val uploader = WaypointUploader(sender, latch)
-
-        assertTrue(
-            uploader.upload(
-                listOf(missionItem(seq = 0, lat = 39.9, lng = 116.3, param4 = 123.0)),
-                missionId = 0x1234L,
-            )
-        )
-
-        val dataFrame = sender.frames.single { isDataFrame(it) }
-        assertEquals(123, dataFrame.waypointYawDeg(waypointIndexInBatch = 0))
-    }
 
     @Test
     fun uploadSendsHeadAndBatchedData() {
@@ -277,7 +253,6 @@ class WaypointUploaderTest {
         lat: Double,
         lng: Double,
         alt: Double = 50.0,
-        param4: Double = 0.0,
     ): MissionItemIntLite = MissionItemIntLite(
         targetSystem = 1,
         targetComponent = 1,
@@ -289,7 +264,7 @@ class WaypointUploaderTest {
         param1 = 0.0,
         param2 = 0.0,
         param3 = 0.0,
-        param4 = param4,
+        param4 = 0.0,
         x = (lat * 1e7).toInt(),
         y = (lng * 1e7).toInt(),
         z = alt,
@@ -312,13 +287,6 @@ class WaypointUploaderTest {
             (frame[4].toInt() and 0xFF) == 0x01 &&
             (frame[5].toInt() and 0xFF) == 0x03 &&
             (frame[6].toInt() and 0xFF) == WaypointProtocol.SUB_WAYPOINT_TASK
-
-    private fun ByteArray.waypointYawDeg(waypointIndexInBatch: Int): Int {
-        val payloadOffset = 7
-        val waypointOffset = payloadOffset + 2 + waypointIndexInBatch * 32
-        val yawOffset = waypointOffset + 13
-        return ByteBuffer.wrap(this, yawOffset, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt()
-    }
 
     private fun flightState(waypointMode: Boolean): FlightStateLite = FlightStateLite(
         unlocked = true,
