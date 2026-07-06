@@ -104,7 +104,7 @@ check_adb() {
         exit 1
     fi
 
-    if ! adb devices | grep -q "device"; then
+    if ! adb devices | awk 'NR > 1 && $2 == "device" { found = 1 } END { exit found ? 0 : 1 }'; then
         echo "Error: No Android device found" >&2
         echo "Connect your phone and enable USB debugging." >&2
         exit 1
@@ -127,7 +127,7 @@ pull_latest() {
 
     # List all files and filter by prefix (Android shell doesn't expand globs reliably)
     local file
-    file=$(adb shell run-as "${PACKAGE}" ls -1 "${REMOTE_DIR}" 2>/dev/null | grep "^${prefix}" | sort | tail -1)
+    file=$(adb shell run-as "${PACKAGE}" ls -1 "${REMOTE_DIR}" 2>/dev/null | grep "^${prefix}" | sort | tail -1 || true)
 
     if [[ -z "$file" ]]; then
         echo "  No ${label} logs found"

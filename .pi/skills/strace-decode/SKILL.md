@@ -87,17 +87,17 @@ for event in iter_reassembled_frames('/path/to/capture.log'):
     data = event['data']
     aoa = decode_aoa(data)
     if not aoa: continue
-    
+
     inner = aoa['inner']
     direction = event.get('direction', '?')
     line = event.get('line', '?')
-    
+
     # Try Slink first (TX commands + telemetry)
     slink = decode_slink(inner)
     if slink:
         print(f'[{direction}] line {line}: slink cmd=0x{slink["cmd"]:04x} payload={slink["payload"].hex()}')
         continue
-    
+
     # Try FE frame (RX responses on camera_debug)
     fe = decode_fe_frame(inner)
     if fe:
