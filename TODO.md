@@ -96,6 +96,88 @@ runtime confirmation against QGC behavior.
 
 ---
 
+## QGC log triage (`/tmp/qgc.log`) — reconciled
+
+From the QGC log review performed against the squashed camera branch.
+Categorized as **done**, **QGC-side / not actionable**, or **still open**.
+
+### Done in the camera branch (already on `main`)
+
+- [x] `REQUEST_MESSAGE` matrix built and audited in `MavlinkUdpServer.kt`
+      (`handleRequestMessageLocked`)
+  - Full body responses for: `148` `AUTOPILOT_VERSION`, `300`
+    `PROTOCOL_VERSION`, `259` `CAMERA_INFORMATION`, `260` `CAMERA_SETTINGS`,
+    `261` `STORAGE_INFORMATION`, `262` `CAMERA_CAPTURE_STATUS`,
+    `269` `VIDEO_STREAM_INFORMATION`, `270` `VIDEO_STREAM_STATUS`,
+    `280` `GIMBAL_MANAGER_INFORMATION`, `281` `GIMBAL_MANAGER_STATUS`,
+    `283` `GIMBAL_DEVICE_INFORMATION`.
+  - Everything else returns `MAV_RESULT_UNSUPPORTED` (correct: `395`, `397`,
+    `435` are QGC compat probes, no bridge action needed).
+- [x] QGC operates from camera definition + `PARAM_EXT_*` only
+      (`CameraDefinition.kt`, XML `version="2"`, binary uint32 encoding).
+      Log shows all four params round-trip: `CAM_ISO`, `CAM_SHUTTERSPD`,
+      `CAM_PHOTORATIO`, `CAM_VIDEORES`.
+- [x] `CAMERA_CAPTURE_STATUS.available_capacity` now spec-compliant
+      (`NaN` when SD ready, `0f` when missing).
+- [x] `IMAGE_START_CAPTURE` / `VIDEO_START_CAPTURE` gated on SD-ready:
+      returns `DENIED` and skips forwarding the Potensic frame when the SD
+      card is missing/unformatted.
+- [x] Camera routing bug fixed: mode / photo-ratio / video-res frames now
+      go over AoA type `0x15` (media) instead of the control channel.
+- [x] Pending camera-mode latch expires cleanly after
+      `CAMERA_MODE_PENDING_GRACE_MS` if telemetry never confirms.
+- [x] Camera capture status is broadcast at ~1 s cadence (from
+      `TelemetryScheduler.kt` / Potensic heartbeat sync); `VIDEO_STREAM_*`
+      answered on request — log confirms `handleVideoInfo` fires by 14.4 s
+      even in a slow-start session.
+
+### QGC-side / not actionable from the bridge
+
+- [x] `void Vehicle::_sendMavCommandWorker ... failing duplicate command`
+      and `Command failed for 512` — QGC’s `_sendMessageMultipleNext` fires
+      the same `REQUEST_MESSAGE` on every link, then its own dedup rejects
+      the second copy. Bridge never sees the retry.
+- [x] `"Vehicle does not support Mavlink 2.0 / MISSION_ITEM_INT / ..."` at
+      startup — legacy QGC log wording; INT-based mission protocol still
+      succeeds (see `_handleMissionCount` in the same log). Capability bits
+      are correctly advertised in `AUTOPILOT_VERSION`.
+- [x] `GCS GPS data error (no altitude)` — desktop QGC has no GPS altitude
+      source for the GCS position it broadcasts in OpenDroneID. Not
+      fixable from `RemoteIdManager.kt`; user must supply a GPS or manual
+      GCS altitude.
+- [x] `_storageInfoTimeout()` on the first probe — QGC falls back to
+      legacy `MAV_CMD_REQUEST_STORAGE_INFORMATION` which the bridge answers;
+      state latches correctly on the fallback path.
+- [x] `QGCSlider Binding loop detected for property "value"` — QGC QML bug.
+
+### Still open
+
+- [ ] `STORAGE_INFORMATION`: no drone-side capacity telemetry has been
+      observed. Current message reports `total_capacity=0` /
+      `used_capacity=0` and only trusts the SD state code from
+      `InnerFrameParser` / `TelemetryModels`. Document as synthetic in
+      `TelemetryModels.kt` and revisit only if a capacity FE frame is
+      identified in `atom_captures/`.
+- [ ] Consider suppressing the second `COMMAND_ACK` that fires after each
+      `REQUEST_MESSAGE` follow-up message. Currently harmless (QGC logs
+      `_handleCommandAck Ack not in list`) but noisy.
+- [ ] MAVFTP `@PARAM/param.pck` returns `File Not Found`. QGC treats this
+      as optional; leave unhandled unless a real UI regression appears.
+- [ ] Optional: pre-emit `CAMERA_INFORMATION` / `VIDEO_STREAM_INFORMATION`
+      once on link-up so the initial QGC probe of msg 259 does not
+      time out before the second attempt.
+
+### Validation on the next real flight
+
+- [ ] Re-run QGC against the merged build and diff a fresh `qgc.log`:
+  - Confirm `IMAGE_START_CAPTURE` with no SD returns `DENIED` (not
+    `ACCEPTED` → silent no-op).
+  - Confirm `CAMERA_CAPTURE_STATUS` shows `Capacity: nan` with SD ready.
+  - Camera panel still exposes `CAM_ISO`, `CAM_SHUTTERSPD`,
+    `CAM_PHOTORATIO`, `CAM_VIDEORES` and RTSP `handleVideoInfo` succeeds.
+- [ ] Pull matching `mavlink-*.jsonl` / `mission-*.jsonl` / new
+      `aoa-raw-*.jsonl` (from `AoARawFrameJsonlLogger`) for correlation.
+
 ## Medium priority
 
 ### 6. Improve mission observability
