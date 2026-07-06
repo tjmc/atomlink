@@ -15,7 +15,7 @@ package com.atomlink.aoabridge.mavlink
 object CameraDefinition {
 
     /** Single-host URL for QGC — matches what we set in CAMERA_INFORMATION. */
-    const val MAVFTP_URI = "mavftp:///camdef.xml"
+    const val MAVFTP_URI = "mftp:///camdef.xml"
 
     /**
      * Parameter names that we expose to QGC via PARAM_EXT.

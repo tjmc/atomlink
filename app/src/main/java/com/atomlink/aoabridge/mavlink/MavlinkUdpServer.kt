@@ -1529,7 +1529,7 @@ class MavlinkUdpServer(
         frame: MavFrame<out MavMessage<*>>,
         message: FileTransferProtocol,
     ): Boolean {
-        if (!isForLocalTarget(message.targetSystem, message.targetComponent)) {
+        if (!isForOwnedComponent(message.targetSystem, message.targetComponent)) {
             return false
         }
         val payload = message.payload.map { it.toByte() }.toByteArray()
