@@ -807,6 +807,25 @@ class MavlinkUdpServer(
                 sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
                 true
             }
+            MavCmd.IMAGE_START_CAPTURE -> {
+                val intervalS = param2
+                val totalImages = param3.toInt()
+                // Atom2 only supports single-photo capture (no burst/lapse)
+                if (intervalS > 0f || totalImages > 1) {
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.IMAGE_START_CAPTURE, MavResult.UNSUPPORTED, CAMERA_COMPONENT_ID)
+                    true
+                } else {
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.IMAGE_START_CAPTURE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                    sendPotensicFrame?.invoke(WaypointProtocol.buildTakePhotoFrame(), "TAKE_PHOTO")
+                    // Single photo completes instantly — emit idle status
+                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                    true
+                }
+            }
+            MavCmd.IMAGE_STOP_CAPTURE -> {
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.IMAGE_STOP_CAPTURE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                true
+            }
             MavCmd.SET_CAMERA_ZOOM -> {
                 val zoomType = param1.toInt()
                 val zoomValue = param2
