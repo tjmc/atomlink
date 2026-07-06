@@ -1540,6 +1540,12 @@ class MavlinkUdpServer(
         val session = payload[2]
         val opcode = payload[3].toInt() and 0xFF
         val size = payload[4].toInt() and 0xFF
+        // MAVFTP: reply sequence number must be request seq + 1.
+        // QGC discards replies with a stale seq as "old packets".
+        val reqSeq = (payload[0].toInt() and 0xFF) or ((payload[1].toInt() and 0xFF) shl 8)
+        val replySeq = (reqSeq + 1) and 0xFFFF
+        val replySeqLo = (replySeq and 0xFF).toByte()
+        val replySeqHi = ((replySeq ushr 8) and 0xFF).toByte()
 
         when (opcode) {
             MAVFTP_OPCODE_OPEN_FILE_RO -> {
@@ -1551,7 +1557,7 @@ class MavlinkUdpServer(
                     mavftpOpenFiles[session] = fileData
                     // ACK: size=4, data = file size (uint32 LE)
                     val reply = ByteArray(251)
-                    reply[0] = seqNumber[0]; reply[1] = seqNumber[1]
+                    reply[0] = replySeqLo; reply[1] = replySeqHi
                     reply[2] = session
                     reply[3] = MAVFTP_OPCODE_ACK.toByte()
                     reply[4] = 4  // size of payload
@@ -1580,7 +1586,7 @@ class MavlinkUdpServer(
                     val end = minOf(offset + maxRead, fileData.size)
                     val chunk = if (offset < fileData.size) fileData.copyOfRange(offset, end) else ByteArray(0)
                     val reply = ByteArray(251)
-                    reply[0] = seqNumber[0]; reply[1] = seqNumber[1]
+                    reply[0] = replySeqLo; reply[1] = replySeqHi
                     reply[2] = session
                     reply[3] = MAVFTP_OPCODE_ACK.toByte()
                     reply[4] = chunk.size.toByte()  // size = bytes read
@@ -1598,7 +1604,7 @@ class MavlinkUdpServer(
             MAVFTP_OPCODE_TERMINATE_SESSION -> {
                 mavftpOpenFiles.remove(session)
                 val reply = ByteArray(251)
-                reply[0] = seqNumber[0]; reply[1] = seqNumber[1]
+                reply[0] = replySeqLo; reply[1] = replySeqHi
                 reply[2] = session
                 reply[3] = MAVFTP_OPCODE_ACK.toByte()
                 reply[4] = 0
@@ -1641,9 +1647,12 @@ class MavlinkUdpServer(
         reqOpcode: Int,
         errorCode: Int,
     ) {
+        val reqSeq = (requestPayload.getOrElse(0) { 0 }.toInt() and 0xFF) or
+            ((requestPayload.getOrElse(1) { 0 }.toInt() and 0xFF) shl 8)
+        val replySeq = (reqSeq + 1) and 0xFFFF
         val reply = ByteArray(251)
-        reply[0] = requestPayload.getOrElse(0) { 0 }
-        reply[1] = requestPayload.getOrElse(1) { 0 }
+        reply[0] = (replySeq and 0xFF).toByte()
+        reply[1] = ((replySeq ushr 8) and 0xFF).toByte()
         reply[2] = requestPayload.getOrElse(2) { 0 }
         reply[3] = MAVFTP_OPCODE_NAK.toByte()
         reply[4] = 1
