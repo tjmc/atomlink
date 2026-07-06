@@ -80,7 +80,10 @@ class UsbAccessorySession(
             listener.onAccessoryClosed("No accessory attached")
             return
         }
-        val intent = Intent("com.atomlink.aoabridge.USB_PERMISSION")
+        val intent = Intent(context, UsbPermissionReceiver::class.java).apply {
+            action = "com.atomlink.aoabridge.USB_PERMISSION"
+            `package` = context.packageName
+        }
         val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         } else {
