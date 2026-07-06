@@ -1618,7 +1618,14 @@ class MavlinkUdpServer(
         message: FileTransferProtocol,
         reply: ByteArray,
     ) {
-        sendUnsignedV2Locked(connection, FileTransferProtocol {
+        // Reply from the component QGC addressed the request to (e.g. 100 for
+        // camera MAVFTP). QGC's FTPManager matches ACKs by source component.
+        val replyComponentId = if (message.targetComponent == 0.toUByte()) {
+            COMPONENT_ID
+        } else {
+            message.targetComponent
+        }
+        sendUnsignedV2Locked(connection, SYSTEM_ID, replyComponentId, FileTransferProtocol {
             targetNetwork = message.targetNetwork
             targetSystem = frame.systemId
             targetComponent = frame.componentId
