@@ -144,6 +144,12 @@ class MavlinkUdpServer(
         private const val MAVFTP_ERROR_FILE_NOT_FOUND = 10
         private const val MAVFTP_FILE_NAME = "camdef.xml"
         private const val BRIDGE_SW_VERSION = 0x01030420u
+        private const val VIDEO_CAPTURE_STATUS_STOPPED = 0
+        private const val VIDEO_CAPTURE_STATUS_RUNNING = 1
+        private const val PHOTO_CAPTURE_IDLE = 0
+        private const val PHOTO_CAPTURE_IN_PROGRESS = 1
+        private const val PHOTO_CAPTURE_INTERVAL_IDLE = 2
+        private const val PHOTO_CAPTURE_INTERVAL_IN_PROGRESS = 3
         private val SUPPORTED_SHUTTER_VALUES = setOf(
             "1/6400", "1/5000", "1/4000", "1/3200", "1/2500", "1/2000", "1/1600", "1/1250",
             "1/1000", "1/800", "1/640", "1/500", "1/400", "1/320", "1/240", "1/200",
@@ -229,6 +235,10 @@ class MavlinkUdpServer(
     // that string, not from microseconds.
     private var cameraIso: Int = 100
     private var cameraShutterSpdValue: String = "1/1000"
+    private var cameraImageStatus: Int = PHOTO_CAPTURE_IDLE
+    private var cameraVideoStatus: Int = VIDEO_CAPTURE_STATUS_STOPPED
+    private var cameraSdCardStateCode: Int = 0
+    private var cameraRecordingStartElapsedMs: Long? = null
     // MAVFTP simple session state: sessionId -> file bytes
     private val mavftpOpenFiles = mutableMapOf<Byte, ByteArray>()
     private var receiverThread: Thread? = null
@@ -274,7 +284,7 @@ class MavlinkUdpServer(
             }
 
             val connection = activeConnection
-            syncCameraModeFromTelemetryLocked(snapshot.cameraModeStatus, connection)
+            syncCameraTelemetryLocked(snapshot.cameraModeStatus, connection)
             if (connection == null) {
                 return
             }
@@ -318,6 +328,10 @@ class MavlinkUdpServer(
         homePosition = null
         homePositionCaptured = false
         activeMissionInProgress = false
+        cameraImageStatus = PHOTO_CAPTURE_IDLE
+        cameraVideoStatus = VIDEO_CAPTURE_STATUS_STOPPED
+        cameraSdCardStateCode = 0
+        cameraRecordingStartElapsedMs = null
         mavftpOpenFiles.clear()
         closeActiveConnectionLocked()
         openingConnection?.let {
@@ -1245,13 +1259,21 @@ class MavlinkUdpServer(
 
     // -- CAMERA_CAPTURE_STATUS --
     private fun buildCameraCaptureStatus(): CameraCaptureStatus {
+        val nowElapsedMs = elapsedRealtimeMs()
+        val recordingTimeMs = if (cameraVideoStatus == VIDEO_CAPTURE_STATUS_RUNNING) {
+            val startedAt = cameraRecordingStartElapsedMs ?: nowElapsedMs
+            (nowElapsedMs - startedAt).coerceAtLeast(0L).toUInt()
+        } else {
+            0u
+        }
+        val availableCapacity = if (cameraSdCardStateCode == 0) 0f else -1f
         return CameraCaptureStatus {
             timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
-            imageStatus = 0.toUByte()
-            videoStatus = 0.toUByte()
+            imageStatus = cameraImageStatus.toUByte()
+            videoStatus = cameraVideoStatus.toUByte()
             imageInterval = 0f
-            recordingTimeMs = 0.toUInt()
-            availableCapacity = -1f
+            this.recordingTimeMs = recordingTimeMs
+            this.availableCapacity = availableCapacity
             imageCount = 0
         }
     }
@@ -1262,7 +1284,7 @@ class MavlinkUdpServer(
             timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
             storageId = 1.toUByte()
             storageCount = 1.toUByte()
-            status = StorageStatus.READY.wrap()
+            status = storageStatusForSdState(cameraSdCardStateCode).wrap()
             totalCapacity = 0f
             usedCapacity = 0f
             availableCapacity = 0f
@@ -1973,29 +1995,86 @@ class MavlinkUdpServer(
         else -> CameraMode.IMAGE
     }
 
-    private fun syncCameraModeFromTelemetryLocked(status: CameraModeStatusLite?, connection: MavConnection?) {
+    private fun captureStatusesFromTelemetry(status: CameraModeStatusLite): Pair<Int, Int> {
+        val imageStatus = when {
+            status.isPhotoIntervalMode() && status.active -> PHOTO_CAPTURE_INTERVAL_IN_PROGRESS
+            status.isPhotoIntervalMode() -> PHOTO_CAPTURE_INTERVAL_IDLE
+            status.isPhotoCaptureActive() -> PHOTO_CAPTURE_IN_PROGRESS
+            else -> PHOTO_CAPTURE_IDLE
+        }
+        val videoStatus = if (status.isVideoCaptureRunning()) {
+            VIDEO_CAPTURE_STATUS_RUNNING
+        } else {
+            VIDEO_CAPTURE_STATUS_STOPPED
+        }
+        return Pair(imageStatus, videoStatus)
+    }
+
+    private fun storageStatusForSdState(sdStateCode: Int): StorageStatus = when (sdStateCode) {
+        1 -> StorageStatus.READY
+        4 -> StorageStatus.UNFORMATTED
+        0, 2, 10, 255 -> StorageStatus.EMPTY
+        else -> StorageStatus.NOT_SUPPORTED
+    }
+
+    private fun syncCameraTelemetryLocked(status: CameraModeStatusLite?, connection: MavConnection?) {
         if (status == null) {
             return
         }
         val telemetryMode = cameraModeFromTelemetry(status)
         val modeChanged = telemetryMode != cameraMode
         val previousShutter = cameraShutterSpdValue
+        val previousImageStatus = cameraImageStatus
+        val previousVideoStatus = cameraVideoStatus
+        val previousSdState = cameraSdCardStateCode
+
         if (modeChanged) {
             cameraMode = telemetryMode
         }
         cameraShutterSpdValue = coerceShutterValueForMode(cameraShutterSpdValue, cameraMode)
         val shutterChanged = cameraShutterSpdValue != previousShutter
-        if (!modeChanged && !shutterChanged) {
+
+        val (imageStatus, videoStatus) = captureStatusesFromTelemetry(status)
+        cameraImageStatus = imageStatus
+        cameraVideoStatus = videoStatus
+        cameraSdCardStateCode = status.sdCardStateCode
+
+        if (previousVideoStatus != VIDEO_CAPTURE_STATUS_RUNNING && videoStatus == VIDEO_CAPTURE_STATUS_RUNNING) {
+            cameraRecordingStartElapsedMs = elapsedRealtimeMs()
+        } else if (previousVideoStatus == VIDEO_CAPTURE_STATUS_RUNNING && videoStatus != VIDEO_CAPTURE_STATUS_RUNNING) {
+            cameraRecordingStartElapsedMs = null
+        }
+
+        val captureStatusChanged = previousImageStatus != imageStatus || previousVideoStatus != videoStatus
+        val storageStatusChanged = previousSdState != cameraSdCardStateCode
+
+        if (!modeChanged && !shutterChanged && !captureStatusChanged && !storageStatusChanged) {
             return
         }
         if (connection != null) {
-            sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
-            if (shutterChanged) {
-                val shutterParamIndex = CameraDefinition.PARAM_INDEX_BY_NAME["CAM_SHUTTERSPD"]
-                if (shutterParamIndex != null) {
-                    sendParamExtValueLocked(connection, "CAM_SHUTTERSPD", shutterParamIndex)
+            if (modeChanged || shutterChanged) {
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+                if (shutterChanged) {
+                    val shutterParamIndex = CameraDefinition.PARAM_INDEX_BY_NAME["CAM_SHUTTERSPD"]
+                    if (shutterParamIndex != null) {
+                        sendParamExtValueLocked(connection, "CAM_SHUTTERSPD", shutterParamIndex)
+                    }
                 }
             }
+            if (captureStatusChanged) {
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+            }
+            if (storageStatusChanged) {
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildStorageInformation())
+            }
+        }
+    }
+
+    private fun elapsedRealtimeMs(): Long {
+        return try {
+            SystemClock.elapsedRealtime()
+        } catch (_: RuntimeException) {
+            System.currentTimeMillis()
         }
     }
 

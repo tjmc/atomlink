@@ -157,6 +157,7 @@ class InnerFrameParserTest {
         assertEquals(0, camera.workModeCode)
         assertEquals(0, camera.subModeCode)
         assertTrue(camera.active)
+        assertEquals("recording", camera.captureStateLabel())
         assertEquals(321, camera.operationCounter)
         assertEquals(2, camera.sdCardStateCode)
     }
@@ -241,7 +242,7 @@ class InnerFrameParserTest {
             lastUpdatedAtMs = 1L,
         ).toDisplayText()
 
-        assertTrue(text.contains("Camera: record sub=0 active=yes"))
+        assertTrue(text.contains("Camera: record sub=0 state=recording"))
     }
 
     @Test

@@ -205,6 +205,45 @@ data class CameraModeStatusLite(
         3 -> "delay"
         else -> "unknown($workModeCode)"
     }
+
+    fun captureStateLabel(): String = when (workModeCode) {
+        0 -> when (subModeCode) {
+            0 -> if (active) "recording" else "video_idle"
+            1 -> if (active) "ai_night_recording" else "ai_night_idle"
+            2 -> if (active) "slow_motion_recording" else "slow_motion_idle"
+            3 -> if (active) "weightlessness_recording" else "weightlessness_idle"
+            16 -> if (active) "delay_video_free" else "delay_video_free_idle"
+            17 -> if (active) "delay_video_surround" else "delay_video_surround_idle"
+            18 -> if (active) "delay_video_orientation" else "delay_video_orientation_idle"
+            19 -> if (active) "delay_video_orbit" else "delay_video_orbit_idle"
+            else -> if (active) "video_active" else "video_idle"
+        }
+        1 -> when (subModeCode) {
+            0 -> if (active) "taking_photo" else "photo_idle"
+            1 -> if (active) "timed_photo_active" else "timed_photo_idle"
+            2 -> if (active) "bkt_active" else "bkt_idle"
+            3 -> if (active) "continuous_active" else "continuous_idle"
+            4 -> if (active) "take_8k_active" else "take_8k_idle"
+            16 -> if (active) "horizontal_180_active" else "horizontal_180_idle"
+            17 -> if (active) "vertical_180_active" else "vertical_180_idle"
+            18 -> if (active) "super_wide_active" else "super_wide_idle"
+            19 -> if (active) "spherical_active" else "spherical_idle"
+            else -> if (active) "photo_active" else "photo_idle"
+        }
+        2 -> if (active) "panorama_active" else "panorama_idle"
+        3 -> if (active) "delay_active" else "delay_idle"
+        else -> if (active) "active" else "idle"
+    }
+
+    fun isVideoMode(): Boolean = workModeCode == 0
+
+    fun isVideoCaptureRunning(): Boolean = isVideoMode() && active
+
+    fun isPhotoIntervalMode(): Boolean = workModeCode == 1 && subModeCode == 1
+
+    fun isPhotoModeLike(): Boolean = !isVideoMode()
+
+    fun isPhotoCaptureActive(): Boolean = isPhotoModeLike() && active
 }
 
 data class TelemetrySnapshotLite(
@@ -276,7 +315,7 @@ data class TelemetrySnapshotLite(
             lines += "Limits: ${it.limitHeightM}m alt / ${it.limitDistanceM}m dist / ${it.returnHeightM}m RTH"
         }
         cameraModeStatus?.let {
-            lines += "Camera: ${it.workModeLabel()} sub=${it.subModeCode} active=${if (it.active) "yes" else "no"}"
+            lines += "Camera: ${it.workModeLabel()} sub=${it.subModeCode} state=${it.captureStateLabel()}"
         }
         waypointProgress?.let {
             lines += "Mission progress: wp ${it.wpIndex + 1}/${it.wpSum} ${it.wpProgress}%"

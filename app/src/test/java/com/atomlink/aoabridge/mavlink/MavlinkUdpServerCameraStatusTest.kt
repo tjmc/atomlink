@@ -1,0 +1,79 @@
+package com.atomlink.aoabridge.mavlink
+
+import com.atomlink.aoabridge.telemetry.CameraModeStatusLite
+import com.divpundir.mavlink.connection.MavConnection
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MavlinkUdpServerCameraStatusTest {
+
+    @Test
+    fun buildCameraCaptureStatusUsesTelemetryForRecordingState() {
+        val server = MavlinkUdpServer()
+        invokeSyncCameraTelemetry(
+            server,
+            CameraModeStatusLite(
+                workModeCode = 0,
+                subModeCode = 0,
+                active = true,
+                sdCardStateCode = 1,
+            ),
+        )
+
+        // Pretend recording started 1.5s ago so the local timer is testable.
+        MavlinkUdpServer::class.java.getDeclaredField("cameraRecordingStartElapsedMs").apply {
+            isAccessible = true
+            set(server, System.currentTimeMillis() - 1500L)
+        }
+
+        val status = invokeBuildCameraCaptureStatus(server)
+        assertEquals(0, u8(status, "getImageStatus-w2LRezQ"))
+        assertEquals(1, u8(status, "getVideoStatus-w2LRezQ"))
+        assertTrue(u32(status, "getRecordingTimeMs-pVg5ArA") >= 1000L)
+    }
+
+    @Test
+    fun buildCameraCaptureStatusUsesTelemetryForTimedPhotoIdle() {
+        val server = MavlinkUdpServer()
+        invokeSyncCameraTelemetry(
+            server,
+            CameraModeStatusLite(
+                workModeCode = 1,
+                subModeCode = 1,
+                active = false,
+                sdCardStateCode = 1,
+            ),
+        )
+
+        val status = invokeBuildCameraCaptureStatus(server)
+        assertEquals(2, u8(status, "getImageStatus-w2LRezQ"))
+        assertEquals(0, u8(status, "getVideoStatus-w2LRezQ"))
+    }
+
+    private fun invokeSyncCameraTelemetry(server: MavlinkUdpServer, status: CameraModeStatusLite) {
+        val method = MavlinkUdpServer::class.java.getDeclaredMethod(
+            "syncCameraTelemetryLocked",
+            CameraModeStatusLite::class.java,
+            MavConnection::class.java,
+        )
+        method.isAccessible = true
+        method.invoke(server, status, null)
+    }
+
+    private fun invokeBuildCameraCaptureStatus(server: MavlinkUdpServer): Any {
+        val method = MavlinkUdpServer::class.java.getDeclaredMethod("buildCameraCaptureStatus")
+        method.isAccessible = true
+        return requireNotNull(method.invoke(server))
+    }
+
+    private fun u8(message: Any, getterName: String): Int {
+        val value = message.javaClass.getMethod(getterName).invoke(message) as Byte
+        return value.toInt() and 0xFF
+    }
+
+    private fun u32(message: Any, getterName: String): Long {
+        val value = message.javaClass.getMethod(getterName).invoke(message) as Int
+        return value.toLong() and 0xFFFF_FFFFL
+    }
+}
