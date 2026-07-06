@@ -122,12 +122,12 @@ list_logs() {
 }
 
 pull_latest() {
-    local pattern="$1"
+    local prefix="$1"
     local label="$2"
 
-    # Get the latest file matching the pattern
+    # List all files and filter by prefix (Android shell doesn't expand globs reliably)
     local file
-    file=$(adb shell run-as "${PACKAGE}" ls -1 "${REMOTE_DIR}/${pattern}" 2>/dev/null | sort | tail -1)
+    file=$(adb shell run-as "${PACKAGE}" ls -1 "${REMOTE_DIR}" 2>/dev/null | grep "^${prefix}" | sort | tail -1)
 
     if [[ -z "$file" ]]; then
         echo "  No ${label} logs found"
@@ -136,27 +136,37 @@ pull_latest() {
 
     local dest="${OUTPUT_DIR}/${file}"
     echo "  Pulling ${file} -> ${dest}"
-    adb shell run-as "${PACKAGE}" cat "${REMOTE_DIR}/${file}" > "$dest"
+    adb shell run-as "${PACKAGE}" cat "${REMOTE_DIR}/${file}" < /dev/null > "$dest"
     echo "    $(wc -c < "$dest") bytes, $(wc -l < "$dest") lines"
 }
 
 pull_all_files() {
     echo "Pulling all JSONL files..."
     local count=0
+    local file_list
+
+    # Save file list to temp file to avoid adb consuming stdin from while loop
+    file_list=$(mktemp)
+    adb shell run-as "${PACKAGE}" ls -1 "${REMOTE_DIR}" 2>/dev/null | grep -E '\.jsonl$' > "$file_list" || true
+
+    if [[ ! -s "$file_list" ]]; then
+        echo "  No JSONL files found"
+        rm -f "$file_list"
+        return
+    fi
 
     while IFS= read -r file; do
+        [[ -z "$file" ]] && continue
         local dest="${OUTPUT_DIR}/${file}"
         echo "  Pulling ${file} -> ${dest}"
-        adb shell run-as "${PACKAGE}" cat "${REMOTE_DIR}/${file}" > "$dest"
+        # Use < /dev/null to prevent adb from consuming stdin of the while loop
+        adb shell run-as "${PACKAGE}" cat "${REMOTE_DIR}/${file}" < /dev/null > "$dest"
         echo "    $(wc -c < "$dest") bytes, $(wc -l < "$dest") lines"
         count=$((count + 1))
-    done < <(adb shell run-as "${PACKAGE}" ls -1 "${REMOTE_DIR}" 2>/dev/null | grep -E '\.jsonl$' || true)
+    done < "$file_list"
 
-    if [[ $count -eq 0 ]]; then
-        echo "  No JSONL files found"
-    else
-        echo "  Pulled ${count} files"
-    fi
+    rm -f "$file_list"
+    echo "  Pulled ${count} files"
 }
 
 main() {
@@ -177,9 +187,9 @@ main() {
     if [[ "$PULL_ALL" == true ]]; then
         pull_all_files
     else
-        [[ "$PULL_MISSION" == true ]] && pull_latest "mission-*.jsonl" "mission"
-        [[ "$PULL_MAVLINK" == true ]] && pull_latest "mavlink-*.jsonl" "MAVLink"
-        [[ "$PULL_AOA_RAW" == true ]] && pull_latest "aoa-raw-*.jsonl" "AoA raw"
+        [[ "$PULL_MISSION" == true ]] && pull_latest "mission-" "mission"
+        [[ "$PULL_MAVLINK" == true ]] && pull_latest "mavlink-" "MAVLink"
+        [[ "$PULL_AOA_RAW" == true ]] && pull_latest "aoa-raw-" "AoA raw"
     fi
 
     echo ""
