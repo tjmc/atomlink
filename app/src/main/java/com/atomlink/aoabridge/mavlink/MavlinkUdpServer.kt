@@ -143,6 +143,66 @@ class MavlinkUdpServer(
         private const val MAVFTP_ERROR_FILE_NOT_FOUND = 10
         private const val MAVFTP_FILE_NAME = "camdef.xml"
         private const val BRIDGE_SW_VERSION = 0x01030420u
+        private val SUPPORTED_SHUTTER_VALUES = setOf(
+            "1/6400", "1/5000", "1/4000", "1/3200", "1/2500", "1/2000", "1/1600", "1/1250",
+            "1/1000", "1/800", "1/640", "1/500", "1/400", "1/320", "1/240", "1/200",
+            "1/160", "1/120", "1/100", "1/80", "1/60", "1/50", "1/40", "1/30", "1/24",
+            "1/20", "1/15", "1/12.5", "1/10", "1/8", "1/6.25", "1/5", "1/4", "1/3",
+            "1/2.5", "1/2", "1/1.67", "1/1.25", "1", "1.3", "1.6", "2", "2.5", "3",
+            "3.2", "4", "5", "6", "7", "8",
+        )
+        private val LEGACY_SHUTTER_US_TO_VALUE = mapOf(
+            156 to "1/6400",
+            200 to "1/5000",
+            250 to "1/4000",
+            312 to "1/3200",
+            400 to "1/2500",
+            500 to "1/2000",
+            625 to "1/1600",
+            800 to "1/1250",
+            1000 to "1/1000",
+            1250 to "1/800",
+            1562 to "1/640",
+            2000 to "1/500",
+            2500 to "1/400",
+            3125 to "1/320",
+            4167 to "1/240",
+            5000 to "1/200",
+            6250 to "1/160",
+            8333 to "1/120",
+            10000 to "1/100",
+            12500 to "1/80",
+            16667 to "1/60",
+            20000 to "1/50",
+            25000 to "1/40",
+            33333 to "1/30",
+            41667 to "1/24",
+            50000 to "1/20",
+            66667 to "1/15",
+            80000 to "1/12.5",
+            100000 to "1/10",
+            125000 to "1/8",
+            160000 to "1/6.25",
+            200000 to "1/5",
+            250000 to "1/4",
+            333330 to "1/3",
+            400000 to "1/2.5",
+            500000 to "1/2",
+            600000 to "1/1.67",
+            800000 to "1/1.25",
+            1000000 to "1",
+            1300000 to "1.3",
+            1600000 to "1.6",
+            2000000 to "2",
+            2500000 to "2.5",
+            3000000 to "3",
+            3200000 to "3.2",
+            4000000 to "4",
+            5000000 to "5",
+            6000000 to "6",
+            7000000 to "7",
+            8000000 to "8",
+        )
     }
 
     private val lock = Any()
@@ -158,10 +218,11 @@ class MavlinkUdpServer(
     private var cameraZoomLevel = 0f
     private var cameraMode: CameraMode = CameraMode.VIDEO
     // Camera ISO / shutter speed state (populated by PARAM_EXT_SET, used by buildCameraSettings)
-    // Shutter speed is stored in microseconds so it can travel safely through
-    // MAVLink's char[128] param_value field without UTF-8 multi-byte corruption.
+    // Shutter is stored as the exact stock-app string form (e.g. "1/1000",
+    // "1/12.5", "1.3").  The Potensic serializer derives ssUp/ssDown from
+    // that string, not from microseconds.
     private var cameraIso: Int = 100
-    private var cameraShutterSpdUs: Int = 1000  // μs, default 1/1000s
+    private var cameraShutterSpdValue: String = "1/1000"
     // MAVFTP simple session state: sessionId -> file bytes
     private val mavftpOpenFiles = mutableMapOf<Byte, ByteArray>()
     private var receiverThread: Thread? = null
@@ -1765,9 +1826,9 @@ class MavlinkUdpServer(
                 }
             }
             "CAM_SHUTTERSPD" -> {
-                val us = valueStr.toIntOrNull()
-                if (us != null && us > 0) {
-                    cameraShutterSpdUs = us
+                val shutterValue = canonicalizeShutterValue(valueStr)
+                if (shutterValue != null) {
+                    cameraShutterSpdValue = shutterValue
                     dispatchWbExposure()
                 } else {
                     ackResult = ParamAck.VALUE_UNSUPPORTED
@@ -1793,7 +1854,7 @@ class MavlinkUdpServer(
     }
 
     private fun dispatchWbExposure() {
-        val (ssUp, ssDown) = microsToFraction(cameraShutterSpdUs)
+        val (ssUp, ssDown) = shutterValueToFraction(cameraShutterSpdValue) ?: Pair(1, 1000)
         val frame = WaypointProtocol.buildSetWbExposureFrame(
             iso = cameraIso,
             ssUp = ssUp,
@@ -1805,24 +1866,57 @@ class MavlinkUdpServer(
     }
 
     /**
-     * Convert shutter speed in microseconds to Potensic ssUp/ssDown fraction.
+     * Potensic's CameraWB serializer derives ssUp/ssDown from the *display
+     * string*, not from seconds/microseconds:
+     * - "1/30"   -> (1, 30)
+     * - "1/12.5" -> (100, 1250)
+     * - "1.3"    -> (130, 100)
      */
-    private fun microsToFraction(us: Int): Pair<Int, Int> {
-        if (us <= 0) return Pair(1, 1000)  // default 1/1000
-        if (us >= 1_000_000) {
-            return Pair(us / 1_000_000, 1)
+    private fun shutterValueToFraction(rawValue: String): Pair<Int, Int>? {
+        val value = canonicalizeShutterValue(rawValue) ?: return null
+        if (!value.contains('/')) {
+            return if (value.contains('.')) {
+                Pair((value.toDouble() * 100.0 + 0.5).toInt(), 100)
+            } else {
+                Pair(value.toInt(), 1)
+            }
         }
-        // For speeds faster than 1s: ssDown = 1_000_000 / us, rounded
-        val down = (1_000_000.0 / us.toDouble() + 0.5).toInt()
-        return Pair(1, down.coerceAtLeast(1))
+        val parts = value.split('/', limit = 2)
+        val numerator = parts[0]
+        val denominator = parts[1]
+        return if (denominator.contains('.')) {
+            Pair(100, (denominator.toDouble() * 100.0 + 0.5).toInt())
+        } else {
+            Pair(numerator.toInt(), denominator.toInt())
+        }
     }
+
+    /**
+     * Accept current exact string values plus legacy microsecond strings from
+     * earlier APK builds/cached camera definitions.
+     */
+    private fun canonicalizeShutterValue(rawValue: String): String? {
+        var value = rawValue.trimEnd('\u0000').trim()
+        if (value.endsWith("s", ignoreCase = true)) {
+            value = value.dropLast(1)
+        }
+        if (value in SUPPORTED_SHUTTER_VALUES) {
+            return value
+        }
+        val legacyUs = value.toIntOrNull()
+        if (legacyUs != null) {
+            return LEGACY_SHUTTER_US_TO_VALUE[legacyUs]
+        }
+        return null
+    }
+
 
     private fun sendParamExtValueLocked(connection: MavConnection, name: String, index: Int) {
         // Use CUSTOM type with decimal string values — safe UTF-8 round-trip
         // through mavlink-kotlin's String-based char[128] mapping.
         val valueStr = when (name) {
             "CAM_ISO" -> cameraIso.toString()
-            "CAM_SHUTTERSPD" -> cameraShutterSpdUs.toString()
+            "CAM_SHUTTERSPD" -> cameraShutterSpdValue
             else -> ""
         }
         sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, ParamExtValue {
