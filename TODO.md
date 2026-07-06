@@ -126,6 +126,12 @@ runtime confirmation against QGC behavior.
       — file already removed
 - [ ] Replace reflection-based peer detection in `MavlinkUdpServer.kt` if the
       library later exposes a cleaner API
+- [x] Capture-driven FE parser parity pass
+  - route FE keys seen in `atom_captures/`: `0x0502`, `0x0602/0x0702`,
+    `0x0A02`, `0x0D02`, `0x1402`, `0x1502`, `0x1517`, `0x1000`
+- [ ] Resolve remaining capture-only telemetry semantics
+  - FE `0x5c00` high-rate heartbeat-like frame
+  - AoA `0x33` repeating 64B binary stream
 - [ ] Keep Android docs in sync with actual validated behavior
 
 ---

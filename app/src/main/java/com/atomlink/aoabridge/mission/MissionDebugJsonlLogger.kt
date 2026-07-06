@@ -1,9 +1,14 @@
 package com.atomlink.aoabridge.mission
 
 import android.util.Log
+import com.atomlink.aoabridge.telemetry.EmptyMarkerLite
 import com.atomlink.aoabridge.telemetry.FlightSettingsLite
 import com.atomlink.aoabridge.telemetry.FpvFreqParamsLite
 import com.atomlink.aoabridge.telemetry.FpvLinkDebugLite
+import com.atomlink.aoabridge.telemetry.FpvStatusLite
+import com.atomlink.aoabridge.telemetry.HomePointLite
+import com.atomlink.aoabridge.telemetry.NoFlyZoneLite
+import com.atomlink.aoabridge.telemetry.RcBindResultLite
 import com.atomlink.aoabridge.telemetry.RemoteIdConfigLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.telemetry.WaypointDataAckLite
@@ -29,6 +34,11 @@ class MissionDebugJsonlLogger(baseDir: File) {
     private var lastProgress: WaypointProgressLite? = null
     private var lastFlightSettings: FlightSettingsLite? = null
     private var lastRemoteIdConfig: RemoteIdConfigLite? = null
+    private var lastHomePoint: HomePointLite? = null
+    private var lastNoFlyZone: NoFlyZoneLite? = null
+    private var lastRcBindResult: RcBindResultLite? = null
+    private var lastFpvStatus: FpvStatusLite? = null
+    private var lastEmptyMarker: EmptyMarkerLite? = null
     private var lastFpvLinkDebug: FpvLinkDebugLite? = null
     private var lastFpvFreqParams: FpvFreqParamsLite? = null
 
@@ -128,6 +138,72 @@ class MissionDebugJsonlLogger(baseDir: File) {
                 writeInboundRecord(
                     event = "remote_id_read_rx",
                     fields = remoteIdFields(it),
+                )
+            }
+        }
+        snapshot.homePoint?.let {
+            if (it != lastHomePoint) {
+                lastHomePoint = it
+                writeInboundRecord(
+                    event = "home_point",
+                    fields = linkedMapOf(
+                        "longitude_deg" to it.longitudeDeg,
+                        "latitude_deg" to it.latitudeDeg,
+                        "sync_flag" to it.syncFlag,
+                        "init_flag" to it.initFlag,
+                        "type_code" to it.typeCode,
+                        "takeoff_longitude_deg" to it.takeoffLongitudeDeg,
+                        "takeoff_latitude_deg" to it.takeoffLatitudeDeg,
+                    ),
+                )
+            }
+        }
+        snapshot.noFlyZone?.let {
+            if (it != lastNoFlyZone) {
+                lastNoFlyZone = it
+                writeInboundRecord(
+                    event = "no_fly_zone",
+                    fields = linkedMapOf(
+                        "located" to it.located,
+                        "restricted" to it.restricted,
+                        "near" to it.near,
+                        "status_code" to it.statusCode,
+                        "distance_m" to it.distanceM,
+                    ),
+                )
+            }
+        }
+        snapshot.rcBindResult?.let {
+            if (it != lastRcBindResult) {
+                lastRcBindResult = it
+                writeInboundRecord(
+                    event = "rc_bind_result",
+                    fields = linkedMapOf(
+                        "type_code" to it.typeCode,
+                        "success" to it.success,
+                        "bound" to it.bound,
+                    ),
+                )
+            }
+        }
+        snapshot.fpvStatus?.let {
+            if (it != lastFpvStatus) {
+                lastFpvStatus = it
+                writeInboundRecord(
+                    event = "fpv_status",
+                    fields = linkedMapOf(
+                        "payload_len" to it.raw.size,
+                        "payload_hex" to it.raw.toHex(),
+                    ),
+                )
+            }
+        }
+        snapshot.emptyMarker?.let {
+            if (it != lastEmptyMarker) {
+                lastEmptyMarker = it
+                writeInboundRecord(
+                    event = "empty_marker",
+                    fields = linkedMapOf("present" to it.present),
                 )
             }
         }

@@ -22,6 +22,11 @@ class TelemetryObserver(
     private var cameraModeStatus: CameraModeStatusLite? = null
     private var rcSticks: RCStickValuesLite? = null
     private var flightRevLog: FlightRevLogLite? = null
+    private var homePoint: HomePointLite? = null
+    private var noFlyZone: NoFlyZoneLite? = null
+    private var rcBindResult: RcBindResultLite? = null
+    private var fpvStatus: FpvStatusLite? = null
+    private var emptyMarker: EmptyMarkerLite? = null
     private var fpvLinkDebug: FpvLinkDebugLite? = null
     private var fpvFreqParams: FpvFreqParamsLite? = null
     private var gimbal: GimbalStateLite? = null
@@ -45,6 +50,11 @@ class TelemetryObserver(
         cameraModeStatus = null
         rcSticks = null
         flightRevLog = null
+        homePoint = null
+        noFlyZone = null
+        rcBindResult = null
+        fpvStatus = null
+        emptyMarker = null
         fpvLinkDebug = null
         fpvFreqParams = null
         gimbal = null
@@ -110,6 +120,26 @@ class TelemetryObserver(
                 flightRevLog = it
                 changed = true
             }
+            update.homePoint?.let {
+                homePoint = it
+                changed = true
+            }
+            update.noFlyZone?.let {
+                noFlyZone = it
+                changed = true
+            }
+            update.rcBindResult?.let {
+                rcBindResult = it
+                changed = true
+            }
+            update.fpvStatus?.let {
+                fpvStatus = it
+                changed = true
+            }
+            update.emptyMarker?.let {
+                emptyMarker = it
+                changed = true
+            }
             update.fpvLinkDebug?.let {
                 fpvLinkDebug = it
                 changed = true
@@ -146,6 +176,11 @@ class TelemetryObserver(
                     cameraModeStatus = cameraModeStatus,
                     rcSticks = rcSticks,
                     flightRevLog = flightRevLog,
+                    homePoint = homePoint,
+                    noFlyZone = noFlyZone,
+                    rcBindResult = rcBindResult,
+                    fpvStatus = fpvStatus,
+                    emptyMarker = emptyMarker,
                     fpvLinkDebug = fpvLinkDebug,
                     fpvFreqParams = fpvFreqParams,
                     gimbal = gimbal,

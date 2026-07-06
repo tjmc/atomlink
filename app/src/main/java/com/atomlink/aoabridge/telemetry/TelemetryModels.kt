@@ -47,6 +47,43 @@ data class FlightRevLogLite(
     val escCurrentA: List<Float> = emptyList(),
 )
 
+data class HomePointLite(
+    val longitudeDeg: Double,
+    val latitudeDeg: Double,
+    val syncFlag: Int = 0,
+    val initFlag: Int = 0,
+    val typeCode: Int = 0,
+    val takeoffLongitudeDeg: Double? = null,
+    val takeoffLatitudeDeg: Double? = null,
+)
+
+data class NoFlyZoneLite(
+    val located: Boolean,
+    val restricted: Boolean,
+    val near: Boolean,
+    val statusCode: Int,
+    val distanceM: Int,
+)
+
+data class RcBindResultLite(
+    val typeCode: Int,
+    val success: Boolean,
+    val bound: Boolean,
+)
+
+data class FpvStatusLite(
+    val raw: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is FpvStatusLite && raw.contentEquals(other.raw)
+
+    override fun hashCode(): Int = raw.contentHashCode()
+}
+
+data class EmptyMarkerLite(
+    val present: Boolean = true,
+)
+
 data class FpvLinkDebugLite(
     val isSuccess: Boolean,
     val remoterSnr: Int? = null,
@@ -260,6 +297,11 @@ data class TelemetrySnapshotLite(
     val cameraModeStatus: CameraModeStatusLite? = null,
     val rcSticks: RCStickValuesLite? = null,
     val flightRevLog: FlightRevLogLite? = null,
+    val homePoint: HomePointLite? = null,
+    val noFlyZone: NoFlyZoneLite? = null,
+    val rcBindResult: RcBindResultLite? = null,
+    val fpvStatus: FpvStatusLite? = null,
+    val emptyMarker: EmptyMarkerLite? = null,
     val fpvLinkDebug: FpvLinkDebugLite? = null,
     val fpvFreqParams: FpvFreqParamsLite? = null,
     val gimbal: GimbalStateLite? = null,
@@ -280,6 +322,10 @@ data class TelemetrySnapshotLite(
             waypointProgress == null &&
             remoteIdConfig == null &&
             cameraModeStatus == null &&
+            homePoint == null &&
+            noFlyZone == null &&
+            rcBindResult == null &&
+            fpvStatus == null &&
             fpvLinkDebug == null &&
             fpvFreqParams == null
         ) {
@@ -330,6 +376,18 @@ data class TelemetrySnapshotLite(
         remoteIdConfig?.entries?.firstOrNull()?.let {
             lines += "Remote ID: ${it.regionCode.ifBlank { "--" }} reg=${it.registryId.ifBlank { "--" }}"
             lines += "RID IDs: operator=${it.operatorId.ifBlank { "--" }} self=${it.selfId.ifBlank { "--" }}"
+        }
+        homePoint?.let {
+            lines += String.format(Locale.US, "Home: lat=%.5f lon=%.5f", it.latitudeDeg, it.longitudeDeg)
+        }
+        noFlyZone?.let {
+            lines += "No-fly: located=${it.located} restricted=${it.restricted} near=${it.near} dist=${it.distanceM}m status=${it.statusCode}"
+        }
+        rcBindResult?.let {
+            lines += "RC bind: type=${it.typeCode} success=${it.success} bound=${it.bound}"
+        }
+        fpvStatus?.let {
+            lines += "FPV status: ${it.raw.size}B"
         }
         fpvFreqParams?.let {
             lines += String.format(

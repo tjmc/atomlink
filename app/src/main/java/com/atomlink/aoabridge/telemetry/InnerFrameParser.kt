@@ -38,6 +38,11 @@ object InnerFrameParser {
         val cameraModeStatus: CameraModeStatusLite? = null,
         val rcSticks: RCStickValuesLite? = null,
         val flightRevLog: FlightRevLogLite? = null,
+        val homePoint: HomePointLite? = null,
+        val noFlyZone: NoFlyZoneLite? = null,
+        val rcBindResult: RcBindResultLite? = null,
+        val fpvStatus: FpvStatusLite? = null,
+        val emptyMarker: EmptyMarkerLite? = null,
         val fpvLinkDebug: FpvLinkDebugLite? = null,
         val fpvFreqParams: FpvFreqParamsLite? = null,
         val gimbal: GimbalStateLite? = null,
@@ -116,8 +121,21 @@ object InnerFrameParser {
             msgId == 0x1102 || msgId == 0x0211 -> parseRCStickValues(payload)?.let {
                 PartialTelemetryUpdate(rcSticks = it)
             }
-            msgId == 0x0206 || msgId == 0x0207 -> parseFlightRevLog(payload)?.let {
+            msgId == 0x0602 || msgId == 0x0702 || msgId == 0x0206 || msgId == 0x0207 -> parseFlightRevLog(payload)?.let {
                 PartialTelemetryUpdate(flightRevLog = it)
+            }
+            msgId == 0x0502 || msgId == 0x0205 -> parseHomePoint(payload)?.let {
+                PartialTelemetryUpdate(homePoint = it)
+            }
+            msgId == 0x0D02 || msgId == 0x020D -> parseNoFlyZone(payload)?.let {
+                PartialTelemetryUpdate(noFlyZone = it)
+            }
+            msgId == 0x1402 || msgId == 0x0214 -> parseRcBindResult(payload)?.let {
+                PartialTelemetryUpdate(rcBindResult = it)
+            }
+            msgId == 0x1000 || msgId == 0x0010 -> PartialTelemetryUpdate(emptyMarker = EmptyMarkerLite())
+            msgId == 0x1517 || msgId == 0x1715 -> parseFpvStatus(payload)?.let {
+                PartialTelemetryUpdate(fpvStatus = it)
             }
             msgId == 0x1717 -> parseFpvLinkDebug(payload)?.let {
                 PartialTelemetryUpdate(fpvLinkDebug = it)
@@ -141,10 +159,14 @@ object InnerFrameParser {
             0x0008 -> parseGeo(payload)?.let { PartialTelemetryUpdate(geo = it) }
             0x0200 -> parseGps(payload)?.let { PartialTelemetryUpdate(gps = it) }
             0x0202 -> parseFlightState(payload)?.let { PartialTelemetryUpdate(flightState = it) }
+            0x0205 -> parseHomePoint(payload)?.let { PartialTelemetryUpdate(homePoint = it) }
             0x020A -> parseFlightSettingsCv1(payload)
+            0x020D -> parseNoFlyZone(payload)?.let { PartialTelemetryUpdate(noFlyZone = it) }
+            0x0214 -> parseRcBindResult(payload)?.let { PartialTelemetryUpdate(rcBindResult = it) }
             0x0215 -> parseWaypointProgress(payload)?.let { PartialTelemetryUpdate(waypointProgress = it) }
             0x1200 -> routeMediaAckPayload(payload)
             0x0301 -> parseWaypointTaskAck(payload)?.let { PartialTelemetryUpdate(waypointTaskAck = it) }
+            0x1715 -> parseFpvStatus(payload)?.let { PartialTelemetryUpdate(fpvStatus = it) }
             0x1717 -> parseFpvLinkDebug(payload)?.let { PartialTelemetryUpdate(fpvLinkDebug = it) }
             0x1719, 0x1917 -> parseFpvFreqParams(payload)?.let { PartialTelemetryUpdate(fpvFreqParams = it) }
             0x020E, 0x0E02 -> parseGimbalState(payload)?.let { PartialTelemetryUpdate(gimbal = it) }
@@ -369,6 +391,59 @@ object InnerFrameParser {
             remainTimeMin = if (data.size > 24) data.u16le(23) else 0,
             remainPct = if (data.size > 26) data.u16le(25) else 0,
         )
+    }
+
+    private fun parseHomePoint(data: ByteArray): HomePointLite? {
+        if (data.size < 10) {
+            return null
+        }
+        val longitudeDeg = data.i32le(0) / 1e7
+        val latitudeDeg = data.i32le(4) / 1e7
+        val syncFlag = data[8].u8()
+        val initFlag = data[9].u8()
+        val typeCode = if (data.size > 10) data[10].u8() else 0
+        val takeoffLongitudeDeg = if (data.size >= 19) data.i32le(11) / 1e7 else null
+        val takeoffLatitudeDeg = if (data.size >= 19) data.i32le(15) / 1e7 else null
+        return HomePointLite(
+            longitudeDeg = longitudeDeg,
+            latitudeDeg = latitudeDeg,
+            syncFlag = syncFlag,
+            initFlag = initFlag,
+            typeCode = typeCode,
+            takeoffLongitudeDeg = takeoffLongitudeDeg,
+            takeoffLatitudeDeg = takeoffLatitudeDeg,
+        )
+    }
+
+    private fun parseNoFlyZone(data: ByteArray): NoFlyZoneLite? {
+        if (data.size < 6) {
+            return null
+        }
+        return NoFlyZoneLite(
+            located = data.getOrNull(0)?.u8() == 1,
+            restricted = data.getOrNull(1)?.u8() == 1,
+            near = data.getOrNull(2)?.u8() == 1,
+            statusCode = data.getOrNull(3)?.u8() ?: 0,
+            distanceM = data.u16le(4),
+        )
+    }
+
+    private fun parseRcBindResult(data: ByteArray): RcBindResultLite? {
+        if (data.size < 3) {
+            return null
+        }
+        return RcBindResultLite(
+            typeCode = data[0].u8(),
+            success = data[1].u8() != 0,
+            bound = data[2].u8() != 0,
+        )
+    }
+
+    private fun parseFpvStatus(data: ByteArray): FpvStatusLite? {
+        if (data.isEmpty()) {
+            return null
+        }
+        return FpvStatusLite(raw = data.copyOf())
     }
 
     private fun parseRCStickValues(data: ByteArray): RCStickValuesLite? {
