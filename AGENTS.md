@@ -210,7 +210,9 @@ The current policy is:
 - `ACTION_REMOTE_ID_READ` remains as a debug hook
 
 ### Current RID flow
-- service startup automatically sends Potensic RID READ
+- service startup automatically sends Potensic RID READ (`cmd=0x1200`, `sub=0x73`)
+- if no RID config is known, RID READ is retried when media-channel RX (`FE msg_id=0x0012`) first appears after startup
+- RID READ does not require the official-app-adjacent media probes (`0xEC`, `0x26`, `0x7D`); session `143214` validated media-ready timing alone
 - readback is parsed from `cmd=0x1200`, `sub=0x73`
 - readback becomes the baseline Potensic config
 - QGC-provided identity updates are overlaid onto that baseline

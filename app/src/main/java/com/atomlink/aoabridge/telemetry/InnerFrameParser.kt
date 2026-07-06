@@ -735,7 +735,7 @@ object InnerFrameParser {
             ?.getOrNull(1)
             ?: return null
 
-        val objectRegex = Regex("\\{[^{}]*}")
+        val objectRegex = Regex("\\{[^{}]*\\}")
         val entries = objectRegex.findAll(regionList).mapNotNull { match ->
             val item = match.value
             val regionCode = jsonStringField(item, "region_code")

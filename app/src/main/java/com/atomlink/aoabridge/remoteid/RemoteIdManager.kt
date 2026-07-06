@@ -23,6 +23,7 @@ class RemoteIdManager(
     private var operatorId: String = ""
     private var lastBasicIdType: String? = null
     private var pendingWrite: Boolean = false
+    private var lastReadRequestMs: Long = 0L
 
     fun onFrame(frame: MavFrame<out MavMessage<*>>) {
         when (val message = frame.message) {
@@ -99,26 +100,49 @@ class RemoteIdManager(
         }
     }
 
-    fun requestRead(): Boolean {
+    fun requestRead(): Boolean = sendReadRequest(reason = "startup")
+
+    fun requestReadIfStale(reason: String, minIntervalMs: Long = 3_000L): Boolean {
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            if (config != null) {
+                return false
+            }
+            if (now - lastReadRequestMs < minIntervalMs) {
+                return false
+            }
+        }
+        return sendReadRequest(reason = reason)
+    }
+
+    private fun sendReadRequest(reason: String): Boolean {
         val frame = RemoteIdProtocol.buildRemoteIdReadFrame()
-        val ok = sendFrame(frame)
-        if (ok) {
-            debugLogger?.logTx(frame, source = "remote_id")
-            debugLogger?.logInternalEvent(
-                event = "remote_id_read_requested",
-                source = "remote_id",
-                fields = emptyMap(),
-            )
-            onStatus("RID READ queued")
-        } else {
+        if (!sendFrame(frame)) {
             debugLogger?.logInternalEvent(
                 event = "remote_id_read_failed",
                 source = "remote_id",
-                fields = linkedMapOf("reason" to "send_failed"),
+                fields = linkedMapOf(
+                    "reason" to "send_failed",
+                    "request_reason" to reason,
+                    "failed_sub" to RemoteIdProtocol.SUB_REMOTE_ID_READ,
+                ),
             )
             onStatus("RID READ failed: outbound queue unavailable")
+            return false
         }
-        return ok
+        debugLogger?.logTx(frame, source = "remote_id")
+        synchronized(lock) {
+            lastReadRequestMs = System.currentTimeMillis()
+        }
+        debugLogger?.logInternalEvent(
+            event = "remote_id_read_requested",
+            source = "remote_id",
+            fields = linkedMapOf(
+                "request_reason" to reason,
+            ),
+        )
+        onStatus("RID READ queued ($reason)")
+        return true
     }
 
     fun onBasicId(
@@ -219,19 +243,6 @@ class RemoteIdManager(
             onStatus("RID WRITE skipped: no identity fields available")
             return
         }
-        if (requiresRegistryId(config) && config.registryId.isBlank()) {
-            debugLogger?.logInternalEvent(
-                event = "remote_id_write_skipped",
-                source = "remote_id",
-                fields = linkedMapOf(
-                    "reason" to "missing_registry_id",
-                    "update_source" to source,
-                    "region_code" to config.regionCode,
-                ),
-            )
-            onStatus("RID WRITE skipped: registry_id required for ${config.regionCode}")
-            return
-        }
 
         val frame = RemoteIdProtocol.buildRemoteIdWriteFrame(
             config = config,
@@ -273,9 +284,6 @@ class RemoteIdManager(
             onStatus("RID WRITE failed: outbound queue unavailable")
         }
     }
-
-    private fun requiresRegistryId(config: RemoteIdProtocol.Config): Boolean =
-        config.regionCode.uppercase(Locale.US) == "US"
 
     private fun acceptsTarget(targetSystem: UByte, targetComponent: UByte): Boolean {
         if (targetSystem != 0.toUByte() && targetSystem != localSystemId) {

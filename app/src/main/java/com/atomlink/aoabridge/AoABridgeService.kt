@@ -356,6 +356,9 @@ class AoABridgeService : Service(), UsbSessionListener {
                         } else {
                             aoaRawLogger?.logRx(frame.type, frame.payload)
                             telemetryObserver?.onAoAFrame(frame.type, frame.payload)
+                            if (isMediaChannelAckFrame(frame.payload)) {
+                                remoteIdManager?.requestReadIfStale("media_rx_ready")
+                            }
                             // Control/telemetry — forward to companion as before.
                             server.broadcastAoAFrame(frame.rawFrame)
                         }
@@ -653,6 +656,13 @@ class AoABridgeService : Service(), UsbSessionListener {
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(channel)
         }
+    }
+
+    private fun isMediaChannelAckFrame(payload: ByteArray): Boolean {
+        if (payload.size < 7) return false
+        if ((payload[0].toInt() and 0xFF) != 0xFF || (payload[1].toInt() and 0xFF) != 0xFE) return false
+        val msgId = ((payload[4].toInt() and 0xFF) shl 8) or (payload[5].toInt() and 0xFF)
+        return msgId == 0x0012 || msgId == 0x1200
     }
 
     private fun bridgeStatusText(clientCount: Int): String {

@@ -130,6 +130,39 @@ class RemoteIdManagerTest {
     }
 
     @Test
+    fun staleReadRetryStopsAfterReadbackArrives() {
+        val frames = mutableListOf<ByteArray>()
+        val manager = RemoteIdManager(
+            sendFrame = {
+                frames += it.copyOf()
+                true
+            },
+        )
+
+        assertTrue(manager.requestRead())
+        assertTrue(manager.requestReadIfStale("media_rx_ready", minIntervalMs = 0L))
+        assertEquals(2, frames.size)
+        assertEquals(RemoteIdProtocol.SUB_REMOTE_ID_READ, frames[0][6].toInt() and 0xFF)
+        assertEquals(RemoteIdProtocol.SUB_REMOTE_ID_READ, frames[1][6].toInt() and 0xFF)
+
+        manager.onRemoteIdConfig(
+            RemoteIdConfigLite(
+                entries = listOf(
+                    RemoteIdEntryLite(
+                        regionCode = "US",
+                        registryId = "REG123",
+                        operatorId = "",
+                        selfId = "",
+                        ridType = 2,
+                    )
+                )
+            )
+        )
+        assertEquals(false, manager.requestReadIfStale("media_rx_ready", minIntervalMs = 0L))
+        assertEquals(2, frames.size)
+    }
+
+    @Test
     fun pendingWriteFlushesWhenReadbackArrives() {
         val frames = mutableListOf<ByteArray>()
         val manager = RemoteIdManager(
