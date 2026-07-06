@@ -47,6 +47,43 @@ data class FlightRevLogLite(
     val escCurrentA: List<Float> = emptyList(),
 )
 
+data class HomePointLite(
+    val longitudeDeg: Double,
+    val latitudeDeg: Double,
+    val syncFlag: Int = 0,
+    val initFlag: Int = 0,
+    val typeCode: Int = 0,
+    val takeoffLongitudeDeg: Double? = null,
+    val takeoffLatitudeDeg: Double? = null,
+)
+
+data class NoFlyZoneLite(
+    val located: Boolean,
+    val restricted: Boolean,
+    val near: Boolean,
+    val statusCode: Int,
+    val distanceM: Int,
+)
+
+data class RcBindResultLite(
+    val typeCode: Int,
+    val success: Boolean,
+    val bound: Boolean,
+)
+
+data class FpvStatusLite(
+    val raw: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is FpvStatusLite && raw.contentEquals(other.raw)
+
+    override fun hashCode(): Int = raw.contentHashCode()
+}
+
+data class EmptyMarkerLite(
+    val present: Boolean = true,
+)
+
 data class FpvLinkDebugLite(
     val isSuccess: Boolean,
     val remoterSnr: Int? = null,
@@ -191,6 +228,61 @@ data class RemoteIdConfigLite(
     val entries: List<RemoteIdEntryLite>,
 )
 
+data class CameraModeStatusLite(
+    val workModeCode: Int,
+    val subModeCode: Int,
+    val active: Boolean,
+    val operationCounter: Int = 0,
+    val sdCardStateCode: Int = 0,
+) {
+    fun workModeLabel(): String = when (workModeCode) {
+        0 -> "record"
+        1 -> "photo"
+        2 -> "panorama"
+        3 -> "delay"
+        else -> "unknown($workModeCode)"
+    }
+
+    fun captureStateLabel(): String = when (workModeCode) {
+        0 -> when (subModeCode) {
+            0 -> if (active) "recording" else "video_idle"
+            1 -> if (active) "ai_night_recording" else "ai_night_idle"
+            2 -> if (active) "slow_motion_recording" else "slow_motion_idle"
+            3 -> if (active) "weightlessness_recording" else "weightlessness_idle"
+            16 -> if (active) "delay_video_free" else "delay_video_free_idle"
+            17 -> if (active) "delay_video_surround" else "delay_video_surround_idle"
+            18 -> if (active) "delay_video_orientation" else "delay_video_orientation_idle"
+            19 -> if (active) "delay_video_orbit" else "delay_video_orbit_idle"
+            else -> if (active) "video_active" else "video_idle"
+        }
+        1 -> when (subModeCode) {
+            0 -> if (active) "taking_photo" else "photo_idle"
+            1 -> if (active) "timed_photo_active" else "timed_photo_idle"
+            2 -> if (active) "bkt_active" else "bkt_idle"
+            3 -> if (active) "continuous_active" else "continuous_idle"
+            4 -> if (active) "take_8k_active" else "take_8k_idle"
+            16 -> if (active) "horizontal_180_active" else "horizontal_180_idle"
+            17 -> if (active) "vertical_180_active" else "vertical_180_idle"
+            18 -> if (active) "super_wide_active" else "super_wide_idle"
+            19 -> if (active) "spherical_active" else "spherical_idle"
+            else -> if (active) "photo_active" else "photo_idle"
+        }
+        2 -> if (active) "panorama_active" else "panorama_idle"
+        3 -> if (active) "delay_active" else "delay_idle"
+        else -> if (active) "active" else "idle"
+    }
+
+    fun isVideoMode(): Boolean = workModeCode == 0
+
+    fun isVideoCaptureRunning(): Boolean = isVideoMode() && active
+
+    fun isPhotoIntervalMode(): Boolean = workModeCode == 1 && subModeCode == 1
+
+    fun isPhotoModeLike(): Boolean = !isVideoMode()
+
+    fun isPhotoCaptureActive(): Boolean = isPhotoModeLike() && active
+}
+
 data class TelemetrySnapshotLite(
     val gps: GpsTelemetryLite?,
     val geo: GeoTelemetryLite? = null,
@@ -202,8 +294,15 @@ data class TelemetrySnapshotLite(
     val waypointTaskAck: WaypointTaskAckLite?,
     val waypointProgress: WaypointProgressLite?,
     val remoteIdConfig: RemoteIdConfigLite? = null,
+    val cameraModeStatus: CameraModeStatusLite? = null,
+    val cameraRecordState: Boolean? = null,
     val rcSticks: RCStickValuesLite? = null,
     val flightRevLog: FlightRevLogLite? = null,
+    val homePoint: HomePointLite? = null,
+    val noFlyZone: NoFlyZoneLite? = null,
+    val rcBindResult: RcBindResultLite? = null,
+    val fpvStatus: FpvStatusLite? = null,
+    val emptyMarker: EmptyMarkerLite? = null,
     val fpvLinkDebug: FpvLinkDebugLite? = null,
     val fpvFreqParams: FpvFreqParamsLite? = null,
     val gimbal: GimbalStateLite? = null,
@@ -223,6 +322,12 @@ data class TelemetrySnapshotLite(
             waypointTaskAck == null &&
             waypointProgress == null &&
             remoteIdConfig == null &&
+            cameraModeStatus == null &&
+            cameraRecordState == null &&
+            homePoint == null &&
+            noFlyZone == null &&
+            rcBindResult == null &&
+            fpvStatus == null &&
             fpvLinkDebug == null &&
             fpvFreqParams == null
         ) {
@@ -257,6 +362,9 @@ data class TelemetrySnapshotLite(
             lines += "Beginner: ${if (it.beginnerMode) "on" else "off"}"
             lines += "Limits: ${it.limitHeightM}m alt / ${it.limitDistanceM}m dist / ${it.returnHeightM}m RTH"
         }
+        cameraModeStatus?.let {
+            lines += "Camera: ${it.workModeLabel()} sub=${it.subModeCode} state=${it.captureStateLabel()}"
+        }
         waypointProgress?.let {
             lines += "Mission progress: wp ${it.wpIndex + 1}/${it.wpSum} ${it.wpProgress}%"
         } ?: waypointTaskAck?.let {
@@ -270,6 +378,18 @@ data class TelemetrySnapshotLite(
         remoteIdConfig?.entries?.firstOrNull()?.let {
             lines += "Remote ID: ${it.regionCode.ifBlank { "--" }} reg=${it.registryId.ifBlank { "--" }}"
             lines += "RID IDs: operator=${it.operatorId.ifBlank { "--" }} self=${it.selfId.ifBlank { "--" }}"
+        }
+        homePoint?.let {
+            lines += String.format(Locale.US, "Home: lat=%.5f lon=%.5f", it.latitudeDeg, it.longitudeDeg)
+        }
+        noFlyZone?.let {
+            lines += "No-fly: located=${it.located} restricted=${it.restricted} near=${it.near} dist=${it.distanceM}m status=${it.statusCode}"
+        }
+        rcBindResult?.let {
+            lines += "RC bind: type=${it.typeCode} success=${it.success} bound=${it.bound}"
+        }
+        fpvStatus?.let {
+            lines += "FPV status: ${it.raw.size}B"
         }
         fpvFreqParams?.let {
             lines += String.format(

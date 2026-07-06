@@ -6,6 +6,7 @@ import com.atomlink.aoabridge.mission.MissionItemIntLite
 import com.atomlink.aoabridge.mission.MissionMavlinkResponder
 import com.atomlink.aoabridge.mission.WaypointProtocol
 import com.atomlink.aoabridge.telemetry.BatteryDataLite
+import com.atomlink.aoabridge.telemetry.CameraModeStatusLite
 import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.GeoTelemetryLite
 import com.atomlink.aoabridge.telemetry.GimbalStateLite
@@ -81,6 +82,13 @@ import com.divpundir.mavlink.definitions.common.MissionRequest
 import com.divpundir.mavlink.definitions.common.MissionRequestInt
 import com.divpundir.mavlink.definitions.common.MissionState
 import com.divpundir.mavlink.definitions.common.OpenDroneIdArmStatus
+import com.divpundir.mavlink.definitions.common.ParamExtAck
+import com.divpundir.mavlink.definitions.common.ParamExtRequestList
+import com.divpundir.mavlink.definitions.common.ParamExtRequestRead
+import com.divpundir.mavlink.definitions.common.ParamExtSet
+import com.divpundir.mavlink.definitions.common.ParamExtValue
+import com.divpundir.mavlink.definitions.common.MavParamExtType
+import com.divpundir.mavlink.definitions.common.ParamAck
 import com.divpundir.mavlink.definitions.common.ParamRequestList
 import com.divpundir.mavlink.definitions.common.ParamRequestRead
 import com.divpundir.mavlink.definitions.common.ParamSet
@@ -126,11 +134,120 @@ class MavlinkUdpServer(
         private const val HEARTBEAT_MS = 1000L
         private const val CLIENT_TIMEOUT_MS = 10000L
         private const val MAVFTP_OPCODE_OPEN_FILE_RO = 4
+        private const val MAVFTP_OPCODE_READ = 5
+        private const val MAVFTP_OPCODE_BURST_READ = 9
+        private const val MAVFTP_OPCODE_TERMINATE_SESSION = 7
+        private const val MAVFTP_OPCODE_ACK = 128
         private const val MAVFTP_OPCODE_NAK = 129
+        private const val MAVFTP_ERROR_EOF = 6
         private const val MAVFTP_ERROR_UNKNOWN_COMMAND = 7
         private const val MAVFTP_ERROR_FILE_NOT_FOUND = 10
+        private const val MAVFTP_FILE_NAME = "camdef.xml"
         private const val BRIDGE_SW_VERSION = 0x01030420u
+        private const val CAMERA_MODE_PENDING_GRACE_MS = 30_000L
+        private const val CAMERA_RECORD_STATE_PENDING_GRACE_MS = 2000L
+        private const val CAMERA_RECORD_ACK_PROGRESS_MS = 1000L
+        private const val CAMERA_RECORD_ACK_TIMEOUT_MS = 5000L
+        private const val CAMERA_VIDEO_RESTART_COOLDOWN_MS = 1500L
+        private const val VIDEO_CAPTURE_STATUS_STOPPED = 0
+        private const val VIDEO_CAPTURE_STATUS_RUNNING = 1
+        private const val PHOTO_CAPTURE_IDLE = 0
+        private const val PHOTO_CAPTURE_IN_PROGRESS = 1
+        private const val PHOTO_CAPTURE_INTERVAL_IDLE = 2
+        private const val PHOTO_CAPTURE_INTERVAL_IN_PROGRESS = 3
+        private val SUPPORTED_PHOTO_RATIO_VALUES = linkedSetOf("16:9", "4:3", "9:16")
+        private val PHOTO_RATIO_TO_RESOLUTION_CODE = mapOf(
+            "16:9" to 0,
+            "4:3" to 1,
+            "9:16" to 7,
+        )
+        private val SUPPORTED_VIDEO_RES_VALUES = linkedSetOf(
+            "4K 30fps", "2.7K 30fps", "1080p 60fps", "1080p 30fps",
+            "1080p 30fps 9:16", "1440p 30fps 4:3",
+        )
+        private val VIDEO_RES_TO_CODE = mapOf(
+            "4K 30fps" to 0,
+            "2.7K 30fps" to 1,
+            "1080p 60fps" to 3,
+            "1080p 30fps" to 5,
+            "1080p 30fps 9:16" to 14,
+            "1440p 30fps 4:3" to 15,
+        )
+        private val SUPPORTED_SHUTTER_VALUES = setOf(
+            "1/6400", "1/5000", "1/4000", "1/3200", "1/2500", "1/2000", "1/1600", "1/1250",
+            "1/1000", "1/800", "1/640", "1/500", "1/400", "1/320", "1/240", "1/200",
+            "1/160", "1/120", "1/100", "1/80", "1/60", "1/50", "1/40", "1/30", "1/24",
+            "1/20", "1/15", "1/12.5", "1/10", "1/8", "1/6.25", "1/5", "1/4", "1/3",
+            "1/2.5", "1/2", "1/1.67", "1/1.25", "1", "1.3", "1.6", "2", "2.5", "3",
+            "3.2", "4", "5", "6", "7", "8",
+        )
+        private val SUPPORTED_RECORD_SHUTTER_VALUES = linkedSetOf(
+            "1/6400", "1/5000", "1/4000", "1/3200", "1/2500", "1/2000", "1/1600", "1/1250",
+            "1/1000", "1/800", "1/640", "1/500", "1/400", "1/320", "1/240", "1/200",
+            "1/160", "1/120", "1/100", "1/80", "1/60", "1/50", "1/40", "1/30", "1/24",
+        )
+        private val LEGACY_SHUTTER_US_TO_VALUE = mapOf(
+            156 to "1/6400",
+            200 to "1/5000",
+            250 to "1/4000",
+            312 to "1/3200",
+            400 to "1/2500",
+            500 to "1/2000",
+            625 to "1/1600",
+            800 to "1/1250",
+            1000 to "1/1000",
+            1250 to "1/800",
+            1562 to "1/640",
+            2000 to "1/500",
+            2500 to "1/400",
+            3125 to "1/320",
+            4167 to "1/240",
+            5000 to "1/200",
+            6250 to "1/160",
+            8333 to "1/120",
+            10000 to "1/100",
+            12500 to "1/80",
+            16667 to "1/60",
+            20000 to "1/50",
+            25000 to "1/40",
+            33333 to "1/30",
+            41667 to "1/24",
+            50000 to "1/20",
+            66667 to "1/15",
+            80000 to "1/12.5",
+            100000 to "1/10",
+            125000 to "1/8",
+            160000 to "1/6.25",
+            200000 to "1/5",
+            250000 to "1/4",
+            333330 to "1/3",
+            400000 to "1/2.5",
+            500000 to "1/2",
+            600000 to "1/1.67",
+            800000 to "1/1.25",
+            1000000 to "1",
+            1300000 to "1.3",
+            1600000 to "1.6",
+            2000000 to "2",
+            2500000 to "2.5",
+            3000000 to "3",
+            3200000 to "3.2",
+            4000000 to "4",
+            5000000 to "5",
+            6000000 to "6",
+            7000000 to "7",
+            8000000 to "8",
+        )
     }
+
+    private data class PendingVideoCommand(
+        val command: MavCmd,
+        val targetSystem: UByte,
+        val targetComponent: UByte,
+        val desiredRunning: Boolean,
+        val deadlineElapsedMs: Long,
+        var nextProgressAtMs: Long,
+    )
 
     private val lock = Any()
     @Volatile private var running = false
@@ -143,7 +260,28 @@ class MavlinkUdpServer(
     @Volatile private var activeMissionInProgress = false
     // Camera state (mutable, guarded by lock)
     private var cameraZoomLevel = 0f
-    private var cameraMode: CameraMode = CameraMode.VIDEO
+    private var cameraMode: CameraMode = CameraMode.IMAGE
+    // Camera ISO / shutter speed state (populated by PARAM_EXT_SET, used by buildCameraSettings)
+    // Shutter is stored as the exact stock-app string form (e.g. "1/1000",
+    // "1/12.5", "1.3").  The Potensic serializer derives ssUp/ssDown from
+    // that string, not from microseconds.
+    private var cameraIso: Int = 100
+    private var cameraShutterSpdValue: String = "1/1000"
+    private var cameraPhotoRatioValue: String = "16:9"
+    private var cameraVideoResValue: String = "4K 30fps"
+    private var cameraImageStatus: Int = PHOTO_CAPTURE_IDLE
+    private var cameraVideoStatus: Int = VIDEO_CAPTURE_STATUS_STOPPED
+    private var cameraSdCardStateCode: Int = 0
+    private var cameraImageCount: Int = 0
+    private var cameraRecordingStartElapsedMs: Long? = null
+    private var pendingCameraMode: CameraMode? = null
+    private var pendingCameraModeExpiresAtMs: Long = 0L
+    private var pendingVideoStateRunning: Boolean? = null
+    private var pendingVideoStateExpiresAtMs: Long = 0L
+    private var pendingVideoCommand: PendingVideoCommand? = null
+    private var videoRestartBlockedUntilMs: Long = 0L
+    // MAVFTP simple session state: sessionId -> file bytes
+    private val mavftpOpenFiles = mutableMapOf<Byte, ByteArray>()
     private var receiverThread: Thread? = null
     private var heartbeatThread: Thread? = null
     private var openingConnection: MavConnection? = null
@@ -186,7 +324,12 @@ class MavlinkUdpServer(
                 }
             }
 
-            val connection = activeConnection ?: return
+            val connection = activeConnection
+            syncCameraTelemetryLocked(snapshot.cameraModeStatus, connection)
+            syncCameraRecordStateLocked(snapshot.cameraRecordState, connection)
+            if (connection == null) {
+                return
+            }
             try {
                 missionEvent?.let { sendMissionProgressEventLocked(connection, it) }
                 // Rate-limited telemetry emission at the (high) telemetry-snapshot rate,
@@ -227,6 +370,18 @@ class MavlinkUdpServer(
         homePosition = null
         homePositionCaptured = false
         activeMissionInProgress = false
+        cameraImageStatus = PHOTO_CAPTURE_IDLE
+        cameraVideoStatus = VIDEO_CAPTURE_STATUS_STOPPED
+        cameraSdCardStateCode = 0
+        cameraImageCount = 0
+        cameraRecordingStartElapsedMs = null
+        pendingCameraMode = null
+        pendingCameraModeExpiresAtMs = 0L
+        pendingVideoStateRunning = null
+        pendingVideoStateExpiresAtMs = 0L
+        pendingVideoCommand = null
+        videoRestartBlockedUntilMs = 0L
+        mavftpOpenFiles.clear()
         closeActiveConnectionLocked()
         openingConnection?.let {
             try {
@@ -363,6 +518,7 @@ class MavlinkUdpServer(
                     } else {
                         try {
                             sendHeartbeatLocked(connection, latestSnapshot)
+                            processPendingVideoCommandLocked(connection)
                             tickEvent?.let { sendMissionProgressEventLocked(connection, it) }
                             // Check for state transitions and emit STATUSTEXT
                             val transitions = stateTransitionTracker.checkTransitions(latestSnapshot?.flightState)
@@ -717,6 +873,9 @@ class MavlinkUdpServer(
             is ParamRequestList -> handleParamRequestListLocked(connection, message)
             is ParamRequestRead -> handleParamRequestReadLocked(connection, message)
             is ParamSet -> handleParamSetLocked(connection, message)
+            is ParamExtRequestList -> handleParamExtRequestListLocked(connection, frame, message)
+            is ParamExtRequestRead -> handleParamExtRequestReadLocked(connection, frame, message)
+            is ParamExtSet -> handleParamExtSetLocked(connection, frame, message)
             is FileTransferProtocol -> handleFileTransferProtocolLocked(connection, frame, message)
             else -> false
         }
@@ -783,6 +942,100 @@ class MavlinkUdpServer(
                 sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
                 true
             }
+            MavCmd.IMAGE_START_CAPTURE -> {
+                val intervalS = param2
+                val totalImages = param3.toInt()
+                // Atom2 only supports single-photo capture (no burst/lapse)
+                if (intervalS > 0f || totalImages > 1) {
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.IMAGE_START_CAPTURE, MavResult.UNSUPPORTED, CAMERA_COMPONENT_ID)
+                    true
+                } else if (!isStorageReadyForCapture()) {
+                    // Refuse capture when the SD card is missing / unformatted so QGC
+                    // surfaces a real error instead of silently swallowing the shot.
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.IMAGE_START_CAPTURE, MavResult.DENIED, CAMERA_COMPONENT_ID)
+                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                    true
+                } else {
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.IMAGE_START_CAPTURE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                    sendPotensicFrame?.invoke(WaypointProtocol.buildTakePhotoFrame(), "TAKE_PHOTO")
+                    cameraImageCount++
+                    // Single photo completes instantly — emit idle status
+                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                    true
+                }
+            }
+            MavCmd.IMAGE_STOP_CAPTURE -> {
+                sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.IMAGE_STOP_CAPTURE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                true
+            }
+            MavCmd.VIDEO_START_CAPTURE -> {
+                val nowElapsedMs = elapsedRealtimeMs()
+                if (cameraVideoStatus == VIDEO_CAPTURE_STATUS_RUNNING) {
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_CAPTURE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                    true
+                } else if (!isStorageReadyForCapture()) {
+                    // No usable SD card — refuse and let QGC surface the error.
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_CAPTURE, MavResult.DENIED, CAMERA_COMPONENT_ID)
+                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                    true
+                } else if (nowElapsedMs < videoRestartBlockedUntilMs) {
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_CAPTURE, MavResult.TEMPORARILY_REJECTED, CAMERA_COMPONENT_ID)
+                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                    true
+                } else {
+                    if (cameraMode != CameraMode.VIDEO) {
+                        val modeFrame = buildPotensicCameraModeFrame(CameraMode.VIDEO)
+                        val modeSent = sendPotensicFrame?.invoke(modeFrame, "CAMERA_MODE") == true
+                        if (!modeSent) {
+                            sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_CAPTURE, MavResult.FAILED, CAMERA_COMPONENT_ID)
+                            return true
+                        }
+                        cameraMode = CameraMode.VIDEO
+                        markPendingCameraModeLocked(cameraMode)
+                        cameraShutterSpdValue = coerceShutterValueForMode(cameraShutterSpdValue, cameraMode)
+                        publishLocalCameraModeLocked(connection)
+                        dispatchWbExposure()
+                    }
+                    val sent = sendPotensicFrame?.invoke(WaypointProtocol.buildRecordVideoFrame(start = true), "VIDEO_START_CAPTURE") == true
+                    if (!sent) {
+                        sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_CAPTURE, MavResult.FAILED, CAMERA_COMPONENT_ID)
+                    } else {
+                        beginPendingVideoCommandLocked(
+                            command = MavCmd.VIDEO_START_CAPTURE,
+                            targetSystem = frame.systemId,
+                            targetComponent = frame.componentId,
+                            desiredRunning = true,
+                            connection = connection,
+                        )
+                        setLocalVideoCaptureStatusLocked(running = true, connection = connection)
+                    }
+                    true
+                }
+            }
+            MavCmd.VIDEO_STOP_CAPTURE -> {
+                if (cameraVideoStatus != VIDEO_CAPTURE_STATUS_RUNNING) {
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_STOP_CAPTURE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                    true
+                } else {
+                    val sent = sendPotensicFrame?.invoke(WaypointProtocol.buildRecordVideoFrame(start = false), "VIDEO_STOP_CAPTURE") == true
+                    if (!sent) {
+                        sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_STOP_CAPTURE, MavResult.FAILED, CAMERA_COMPONENT_ID)
+                    } else {
+                        videoRestartBlockedUntilMs = elapsedRealtimeMs() + CAMERA_VIDEO_RESTART_COOLDOWN_MS
+                        beginPendingVideoCommandLocked(
+                            command = MavCmd.VIDEO_STOP_CAPTURE,
+                            targetSystem = frame.systemId,
+                            targetComponent = frame.componentId,
+                            desiredRunning = false,
+                            connection = connection,
+                        )
+                        setLocalVideoCaptureStatusLocked(running = false, connection = connection)
+                    }
+                    true
+                }
+            }
             MavCmd.SET_CAMERA_ZOOM -> {
                 val zoomType = param1.toInt()
                 val zoomValue = param2
@@ -801,9 +1054,18 @@ class MavlinkUdpServer(
                     sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.UNSUPPORTED, CAMERA_COMPONENT_ID)
                     true
                 } else {
-                    cameraMode = modeEntry
-                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
-                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+                    val modeFrame = buildPotensicCameraModeFrame(modeEntry)
+                    val sent = sendPotensicFrame?.invoke(modeFrame, "CAMERA_MODE") == true
+                    if (!sent) {
+                        sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.FAILED, CAMERA_COMPONENT_ID)
+                    } else {
+                        cameraMode = modeEntry
+                        markPendingCameraModeLocked(cameraMode)
+                        cameraShutterSpdValue = coerceShutterValueForMode(cameraShutterSpdValue, cameraMode)
+                        sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                        publishLocalCameraModeLocked(connection)
+                        dispatchWbExposure()
+                    }
                     true
                 }
             }
@@ -1085,11 +1347,11 @@ class MavlinkUdpServer(
             vendorName = "Potensic".toByteArray().map { it.toUByte() }
             modelName = "Atom2 Camera".toByteArray().map { it.toUByte() }
             firmwareVersion = 0.toUInt()
-            focalLength = 0f
-            sensorSizeH = 0f
-            sensorSizeV = 0f
-            resolutionH = 1920.toUShort()
-            resolutionV = 1080.toUShort()
+            focalLength = 4.2f
+            sensorSizeH = 6.17f
+            sensorSizeV = 4.55f
+            resolutionH = 4000.toUShort()
+            resolutionV = 3000.toUShort()
             lensId = 0.toUByte()
             flags = listOf(
                 CameraCapFlags.HAS_VIDEO_STREAM,
@@ -1097,8 +1359,8 @@ class MavlinkUdpServer(
                 CameraCapFlags.CAPTURE_IMAGE,
                 CameraCapFlags.CAPTURE_VIDEO,
             ).wrap()
-            camDefinitionVersion = 0.toUShort()
-            camDefinitionUri = ""
+            camDefinitionVersion = CameraDefinition.DEFINITION_VERSION.toUShort()
+            camDefinitionUri = CameraDefinition.MAVFTP_URI
             gimbalDeviceId = 1.toUByte()
         }
     }
@@ -1115,14 +1377,25 @@ class MavlinkUdpServer(
 
     // -- CAMERA_CAPTURE_STATUS --
     private fun buildCameraCaptureStatus(): CameraCaptureStatus {
+        val nowElapsedMs = elapsedRealtimeMs()
+        val recordingTimeMs = if (cameraVideoStatus == VIDEO_CAPTURE_STATUS_RUNNING) {
+            val startedAt = cameraRecordingStartElapsedMs ?: nowElapsedMs
+            (nowElapsedMs - startedAt).coerceAtLeast(0L).toUInt()
+        } else {
+            0u
+        }
+        // MAVLink spec: available_capacity is MiB, NaN when unknown.  With no
+        // usable SD card the capacity is a real 0; with a ready card the drone
+        // does not report MiB to us, so surface NaN instead of a magic sentinel.
+        val availableCapacity = if (isStorageReadyForCapture()) Float.NaN else 0f
         return CameraCaptureStatus {
             timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
-            imageStatus = 0.toUByte()
-            videoStatus = 0.toUByte()
+            imageStatus = cameraImageStatus.toUByte()
+            videoStatus = cameraVideoStatus.toUByte()
             imageInterval = 0f
-            recordingTimeMs = 0.toUInt()
-            availableCapacity = -1f
-            imageCount = 0
+            this.recordingTimeMs = recordingTimeMs
+            this.availableCapacity = availableCapacity
+            imageCount = cameraImageCount
         }
     }
 
@@ -1132,7 +1405,7 @@ class MavlinkUdpServer(
             timeBootMs = (System.currentTimeMillis() and 0xFFFFFFFFL).toUInt()
             storageId = 1.toUByte()
             storageCount = 1.toUByte()
-            status = StorageStatus.READY.wrap()
+            status = storageStatusForSdState(cameraSdCardStateCode).wrap()
             totalCapacity = 0f
             usedCapacity = 0f
             availableCapacity = 0f
@@ -1508,35 +1781,668 @@ class MavlinkUdpServer(
         frame: MavFrame<out MavMessage<*>>,
         message: FileTransferProtocol,
     ): Boolean {
-        if (!isForLocalTarget(message.targetSystem, message.targetComponent)) {
+        if (!isForOwnedComponent(message.targetSystem, message.targetComponent)) {
             return false
         }
         val payload = message.payload.map { it.toByte() }.toByteArray()
         if (payload.size < 12) {
             return true
         }
+        val session = payload[2]
         val opcode = payload[3].toInt() and 0xFF
-        val errorCode = if (opcode == MAVFTP_OPCODE_OPEN_FILE_RO) MAVFTP_ERROR_FILE_NOT_FOUND else MAVFTP_ERROR_UNKNOWN_COMMAND
-        val reply = ByteArray(251)
-        reply[0] = payload.getOrElse(0) { 0 }
-        reply[1] = payload.getOrElse(1) { 0 }
-        reply[2] = payload.getOrElse(2) { 0 }
-        reply[3] = MAVFTP_OPCODE_NAK.toByte()
-        reply[4] = 1
-        reply[5] = opcode.toByte()
-        reply[6] = 0
-        reply[7] = 0
-        if (payload.size >= 12) {
-            payload.copyInto(reply, destinationOffset = 8, startIndex = 8, endIndex = 12)
+        val size = payload[4].toInt() and 0xFF
+        // MAVFTP: reply sequence number must be request seq + 1.
+        // QGC discards replies with a stale seq as "old packets".
+        val reqSeq = (payload[0].toInt() and 0xFF) or ((payload[1].toInt() and 0xFF) shl 8)
+        val replySeq = (reqSeq + 1) and 0xFFFF
+        val replySeqLo = (replySeq and 0xFF).toByte()
+        val replySeqHi = ((replySeq ushr 8) and 0xFF).toByte()
+
+        when {
+            opcode == MAVFTP_OPCODE_OPEN_FILE_RO -> {
+                // Path is a C string starting at offset 12, length = size
+                val pathBytes = payload.copyOfRange(12, minOf(12 + size, payload.size))
+                val path = pathBytes.takeWhile { it != 0.toByte() }.toByteArray().toString(Charsets.UTF_8).trimStart('/')
+                if (path == MAVFTP_FILE_NAME) {
+                    val fileData = CameraDefinition.XML_BYTES
+                    mavftpOpenFiles[session] = fileData
+                    // ACK: size=4, data = file size (uint32 LE)
+                    val reply = ByteArray(251)
+                    reply[0] = replySeqLo; reply[1] = replySeqHi
+                    reply[2] = session
+                    reply[3] = MAVFTP_OPCODE_ACK.toByte()
+                    reply[4] = 4  // size of data payload (4 bytes = uint32 file size)
+                    reply[5] = opcode.toByte()  // req_opcode
+                    reply[6] = 0; reply[7] = 0
+                    // Offset field (8-11) = 0
+                    // File size goes in DATA field (offset 12-15), not offset field
+                    val fileSize = fileData.size
+                    reply[12] = (fileSize and 0xFF).toByte()
+                    reply[13] = ((fileSize ushr 8) and 0xFF).toByte()
+                    reply[14] = ((fileSize ushr 16) and 0xFF).toByte()
+                    reply[15] = ((fileSize ushr 24) and 0xFF).toByte()
+                    sendMavftpReply(connection, frame, message, reply)
+                } else {
+                    sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_FILE_NOT_FOUND)
+                }
+            }
+            opcode == MAVFTP_OPCODE_TERMINATE_SESSION -> {
+                mavftpOpenFiles.remove(session)
+                val reply = ByteArray(251)
+                reply[0] = replySeqLo; reply[1] = replySeqHi
+                reply[2] = session
+                reply[3] = MAVFTP_OPCODE_ACK.toByte()
+                reply[4] = 0
+                reply[5] = opcode.toByte()
+                sendMavftpReply(connection, frame, message, reply)
+            }
+            opcode == MAVFTP_OPCODE_READ ||
+                opcode == MAVFTP_OPCODE_BURST_READ ||
+                mavftpOpenFiles.containsKey(session) -> {
+                // QGC uses Burst Read for camera-definition downloads.  Some
+                // QGC/FTP variants use different numeric read-like opcodes, so
+                // once a valid session is open for our single static file, treat
+                // any non-OPEN/non-TERMINATE opcode as a read request.
+                val fileData = mavftpOpenFiles[session]
+                if (fileData == null) {
+                    sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_FILE_NOT_FOUND)
+                } else {
+                    val offset = ((payload[8].toInt() and 0xFF)) or
+                        ((payload[9].toInt() and 0xFF) shl 8) or
+                        ((payload[10].toInt() and 0xFF) shl 16) or
+                        ((payload[11].toInt() and 0xFF) shl 24)
+                    if (offset >= fileData.size) {
+                        // QGC keeps issuing Burst Read at exactly EOF until the
+                        // server returns NAK/EOF. A zero-length ACK causes an
+                        // infinite read loop.
+                        sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_EOF)
+                    } else {
+                        val maxRead = 239  // max data bytes in FTP payload
+                        val end = minOf(offset + maxRead, fileData.size)
+                        val chunk = fileData.copyOfRange(offset, end)
+                        val reply = ByteArray(251)
+                        reply[0] = replySeqLo; reply[1] = replySeqHi
+                        reply[2] = session
+                        reply[3] = MAVFTP_OPCODE_ACK.toByte()
+                        reply[4] = chunk.size.toByte()  // size = bytes read
+                        reply[5] = opcode.toByte()  // req_opcode
+                        // We send a single chunk per request, so mark every burst
+                        // response complete. QGC will request the next offset.
+                        reply[6] = 1  // burstComplete
+                        reply[7] = 0
+                        // Echo offset
+                        reply[8] = (offset and 0xFF).toByte()
+                        reply[9] = ((offset ushr 8) and 0xFF).toByte()
+                        reply[10] = ((offset ushr 16) and 0xFF).toByte()
+                        reply[11] = ((offset ushr 24) and 0xFF).toByte()
+                        chunk.copyInto(reply, 12)
+                        sendMavftpReply(connection, frame, message, reply)
+                    }
+                }
+            }
+            else -> {
+                sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_UNKNOWN_COMMAND)
+            }
         }
-        reply[12] = errorCode.toByte()
-        sendUnsignedV2Locked(connection, FileTransferProtocol {
+        return true
+    }
+
+    private fun sendMavftpReply(
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+        message: FileTransferProtocol,
+        reply: ByteArray,
+    ) {
+        // Reply from the component QGC addressed the request to (e.g. 100 for
+        // camera MAVFTP). QGC's FTPManager matches ACKs by source component.
+        val replyComponentId = if (message.targetComponent == 0.toUByte()) {
+            COMPONENT_ID
+        } else {
+            message.targetComponent
+        }
+        sendUnsignedV2Locked(connection, SYSTEM_ID, replyComponentId, FileTransferProtocol {
             targetNetwork = message.targetNetwork
             targetSystem = frame.systemId
             targetComponent = frame.componentId
             this.payload = reply.map { it.toUByte() }
         })
+    }
+
+    private fun sendMavftpNak(
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+        message: FileTransferProtocol,
+        requestPayload: ByteArray,
+        reqOpcode: Int,
+        errorCode: Int,
+    ) {
+        val reqSeq = (requestPayload.getOrElse(0) { 0 }.toInt() and 0xFF) or
+            ((requestPayload.getOrElse(1) { 0 }.toInt() and 0xFF) shl 8)
+        val replySeq = (reqSeq + 1) and 0xFFFF
+        val reply = ByteArray(251)
+        reply[0] = (replySeq and 0xFF).toByte()
+        reply[1] = ((replySeq ushr 8) and 0xFF).toByte()
+        reply[2] = requestPayload.getOrElse(2) { 0 }
+        reply[3] = MAVFTP_OPCODE_NAK.toByte()
+        reply[4] = 1
+        reply[5] = reqOpcode.toByte()
+        reply[6] = 0; reply[7] = 0
+        if (requestPayload.size >= 12) {
+            requestPayload.copyInto(reply, destinationOffset = 8, startIndex = 8, endIndex = 12)
+        }
+        reply[12] = errorCode.toByte()
+        sendMavftpReply(connection, frame, message, reply)
+    }
+
+    // ── PARAM_EXT handlers (camera definition parameters) ──────────────
+
+    private fun handleParamExtRequestListLocked(
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+        message: ParamExtRequestList,
+    ): Boolean {
+        // QGC sends this to the camera component (100) after downloading camdef.xml.
+        if (!isForOwnedComponent(message.targetSystem, message.targetComponent)) {
+            return false
+        }
+        for ((index, name) in CameraDefinition.PARAM_NAMES.withIndex()) {
+            sendParamExtValueLocked(connection, name, index)
+        }
         return true
+    }
+
+    private fun handleParamExtRequestReadLocked(
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+        message: ParamExtRequestRead,
+    ): Boolean {
+        if (!isForOwnedComponent(message.targetSystem, message.targetComponent)) {
+            return false
+        }
+        val index = message.paramIndex.toInt()
+        val name = if (index >= 0 && index < CameraDefinition.PARAM_NAMES.size) {
+            CameraDefinition.PARAM_NAMES[index]
+        } else {
+            message.paramId
+        }
+        val paramIndex = CameraDefinition.PARAM_INDEX_BY_NAME[name]
+        if (paramIndex != null) {
+            sendParamExtValueLocked(connection, name, paramIndex)
+        }
+        return true
+    }
+
+    private fun handleParamExtSetLocked(
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+        message: ParamExtSet,
+    ): Boolean {
+        if (!isForOwnedComponent(message.targetSystem, message.targetComponent)) {
+            return false
+        }
+        val name = message.paramId
+        // QGC sends CUSTOM type (string) because the XML type is "string".
+        val valueStr = message.paramValue.trimEnd('\u0000')
+        var ackResult = ParamAck.ACCEPTED
+        when (name) {
+            "CAM_ISO" -> {
+                val iso = valueStr.toIntOrNull()
+                if (iso != null && iso in listOf(100, 200, 400, 800, 1600, 3200, 6400)) {
+                    cameraIso = iso
+                    dispatchWbExposure()
+                } else {
+                    ackResult = ParamAck.VALUE_UNSUPPORTED
+                }
+            }
+            "CAM_SHUTTERSPD" -> {
+                val shutterValue = canonicalizeShutterValue(valueStr)
+                if (shutterValue != null && isShutterSupportedForMode(shutterValue, cameraMode)) {
+                    cameraShutterSpdValue = shutterValue
+                    dispatchWbExposure()
+                } else {
+                    ackResult = ParamAck.VALUE_UNSUPPORTED
+                }
+            }
+            "CAM_PHOTORATIO" -> {
+                val photoRatioValue = canonicalizePhotoRatioValue(valueStr)
+                if (photoRatioValue != null) {
+                    cameraPhotoRatioValue = photoRatioValue
+                    dispatchPhotoResolution()
+                } else {
+                    ackResult = ParamAck.VALUE_UNSUPPORTED
+                }
+            }
+            "CAM_VIDEORES" -> {
+                val videoResValue = canonicalizeVideoResValue(valueStr)
+                if (videoResValue != null) {
+                    cameraVideoResValue = videoResValue
+                    dispatchRecordResolution()
+                } else {
+                    ackResult = ParamAck.VALUE_UNSUPPORTED
+                }
+            }
+            else -> {
+                ackResult = ParamAck.VALUE_UNSUPPORTED
+            }
+        }
+        // ACK from camera component
+        sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, ParamExtAck {
+            paramId = name
+            paramValue = message.paramValue
+            paramType = message.paramType
+            paramResult = ackResult.wrap()
+        })
+        // Echo updated value
+        val paramIndex = CameraDefinition.PARAM_INDEX_BY_NAME[name]
+        if (paramIndex != null && ackResult == ParamAck.ACCEPTED) {
+            sendParamExtValueLocked(connection, name, paramIndex)
+        }
+        return true
+    }
+
+    private fun markPendingCameraModeLocked(mode: CameraMode) {
+        pendingCameraMode = mode
+        pendingCameraModeExpiresAtMs = elapsedRealtimeMs() + CAMERA_MODE_PENDING_GRACE_MS
+    }
+
+    private fun markPendingVideoStateLocked(running: Boolean) {
+        pendingVideoStateRunning = running
+        pendingVideoStateExpiresAtMs = elapsedRealtimeMs() + CAMERA_RECORD_STATE_PENDING_GRACE_MS
+    }
+
+    private fun clearPendingVideoStateLocked() {
+        pendingVideoStateRunning = null
+        pendingVideoStateExpiresAtMs = 0L
+    }
+
+    private fun beginPendingVideoCommandLocked(
+        command: MavCmd,
+        targetSystem: UByte,
+        targetComponent: UByte,
+        desiredRunning: Boolean,
+        connection: MavConnection?,
+    ) {
+        val nowElapsedMs = elapsedRealtimeMs()
+        pendingVideoCommand = PendingVideoCommand(
+            command = command,
+            targetSystem = targetSystem,
+            targetComponent = targetComponent,
+            desiredRunning = desiredRunning,
+            deadlineElapsedMs = nowElapsedMs + CAMERA_RECORD_ACK_TIMEOUT_MS,
+            nextProgressAtMs = nowElapsedMs + CAMERA_RECORD_ACK_PROGRESS_MS,
+        )
+        markPendingVideoStateLocked(desiredRunning)
+        if (connection != null) {
+            sendCommandAckLocked(connection, targetSystem, targetComponent, command, MavResult.IN_PROGRESS, CAMERA_COMPONENT_ID)
+        }
+    }
+
+    private fun completePendingVideoCommandLocked(connection: MavConnection?) {
+        val pending = pendingVideoCommand ?: return
+        pendingVideoCommand = null
+        clearPendingVideoStateLocked()
+        if (!pending.desiredRunning) {
+            videoRestartBlockedUntilMs = maxOf(videoRestartBlockedUntilMs, elapsedRealtimeMs() + CAMERA_VIDEO_RESTART_COOLDOWN_MS)
+        }
+        if (connection != null) {
+            sendCommandAckLocked(connection, pending.targetSystem, pending.targetComponent, pending.command, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+        }
+    }
+
+    private fun failPendingVideoCommandLocked(connection: MavConnection?) {
+        val pending = pendingVideoCommand ?: return
+        pendingVideoCommand = null
+        clearPendingVideoStateLocked()
+        if (connection != null) {
+            sendCommandAckLocked(connection, pending.targetSystem, pending.targetComponent, pending.command, MavResult.FAILED, CAMERA_COMPONENT_ID)
+        }
+    }
+
+    private fun processPendingVideoCommandLocked(connection: MavConnection?) {
+        val pending = pendingVideoCommand ?: return
+        val nowElapsedMs = elapsedRealtimeMs()
+        if (nowElapsedMs >= pending.deadlineElapsedMs) {
+            failPendingVideoCommandLocked(connection)
+            return
+        }
+        if (connection != null && nowElapsedMs >= pending.nextProgressAtMs) {
+            pending.nextProgressAtMs = nowElapsedMs + CAMERA_RECORD_ACK_PROGRESS_MS
+            sendCommandAckLocked(connection, pending.targetSystem, pending.targetComponent, pending.command, MavResult.IN_PROGRESS, CAMERA_COMPONENT_ID)
+        }
+    }
+
+    private fun publishLocalCameraModeLocked(connection: MavConnection?) {
+        if (connection != null) {
+            sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+            val shutterParamIndex = CameraDefinition.PARAM_INDEX_BY_NAME["CAM_SHUTTERSPD"]
+            if (shutterParamIndex != null) {
+                sendParamExtValueLocked(connection, "CAM_SHUTTERSPD", shutterParamIndex)
+            }
+        }
+    }
+
+    private fun dispatchWbExposure() {
+        val (ssUp, ssDown) = shutterValueToFraction(cameraShutterSpdValue) ?: Pair(1, 1000)
+        val frame = WaypointProtocol.buildSetWbExposureFrame(
+            iso = cameraIso,
+            ssUp = ssUp,
+            ssDown = ssDown,
+            manualExp = true,
+            autoWb = true,
+        )
+        sendPotensicFrame?.invoke(frame, "CAM_WB_EXPOSURE")
+    }
+
+    private fun dispatchPhotoResolution() {
+        val resolutionCode = PHOTO_RATIO_TO_RESOLUTION_CODE[cameraPhotoRatioValue] ?: return
+        val frame = WaypointProtocol.buildSetPhotoResolutionFrame(resolutionCode)
+        sendPotensicFrame?.invoke(frame, "CAM_PHOTORATIO")
+    }
+
+    private fun dispatchRecordResolution() {
+        val resolutionCode = VIDEO_RES_TO_CODE[cameraVideoResValue] ?: return
+        val frame = WaypointProtocol.buildSetRecordResolutionFrame(resolutionCode)
+        sendPotensicFrame?.invoke(frame, "CAM_VIDEORES")
+    }
+
+    /**
+     * Potensic's CameraWB serializer derives ssUp/ssDown from the *display
+     * string*, not from seconds/microseconds:
+     * - "1/30"   -> (1, 30)
+     * - "1/12.5" -> (100, 1250)
+     * - "1.3"    -> (130, 100)
+     */
+    private fun shutterValueToFraction(rawValue: String): Pair<Int, Int>? {
+        val value = canonicalizeShutterValue(rawValue) ?: return null
+        if (!value.contains('/')) {
+            return if (value.contains('.')) {
+                Pair((value.toDouble() * 100.0 + 0.5).toInt(), 100)
+            } else {
+                Pair(value.toInt(), 1)
+            }
+        }
+        val parts = value.split('/', limit = 2)
+        val numerator = parts[0]
+        val denominator = parts[1]
+        return if (denominator.contains('.')) {
+            Pair(100, (denominator.toDouble() * 100.0 + 0.5).toInt())
+        } else {
+            Pair(numerator.toInt(), denominator.toInt())
+        }
+    }
+
+    /**
+     * Accept current exact string values plus legacy microsecond strings from
+     * earlier APK builds/cached camera definitions.
+     */
+    private fun canonicalizeShutterValue(rawValue: String): String? {
+        var value = rawValue.trimEnd('\u0000').trim()
+        if (value.endsWith("s", ignoreCase = true)) {
+            value = value.dropLast(1)
+        }
+        if (value in SUPPORTED_SHUTTER_VALUES) {
+            return value
+        }
+        val legacyUs = value.toIntOrNull()
+        if (legacyUs != null) {
+            return LEGACY_SHUTTER_US_TO_VALUE[legacyUs]
+        }
+        return null
+    }
+
+    private fun canonicalizePhotoRatioValue(rawValue: String): String? {
+        val value = rawValue.trimEnd('\u0000').trim()
+        return if (value in SUPPORTED_PHOTO_RATIO_VALUES) value else null
+    }
+
+    private fun canonicalizeVideoResValue(rawValue: String): String? {
+        val value = rawValue.trimEnd('\u0000').trim()
+        return if (value in SUPPORTED_VIDEO_RES_VALUES) value else null
+    }
+
+    private fun isShutterSupportedForMode(shutterValue: String, mode: CameraMode): Boolean {
+        return if (mode == CameraMode.VIDEO) {
+            shutterValue in SUPPORTED_RECORD_SHUTTER_VALUES
+        } else {
+            shutterValue in SUPPORTED_SHUTTER_VALUES
+        }
+    }
+
+    private fun coerceShutterValueForMode(shutterValue: String, mode: CameraMode): String {
+        val canonical = canonicalizeShutterValue(shutterValue) ?: return "1/1000"
+        if (isShutterSupportedForMode(canonical, mode)) {
+            return canonical
+        }
+        val candidates = if (mode == CameraMode.VIDEO) SUPPORTED_RECORD_SHUTTER_VALUES else SUPPORTED_SHUTTER_VALUES
+        val currentValue = shutterDownValue(canonical)
+        return candidates.minByOrNull { kotlin.math.abs(shutterDownValue(it) - currentValue) } ?: "1/1000"
+    }
+
+    private fun shutterDownValue(value: String): Double {
+        val parts = value.split('/', limit = 2)
+        return if (parts.size == 1) {
+            1.0 / parts[0].toDouble()
+        } else {
+            parts[1].toDouble()
+        }
+    }
+
+    private fun potensicModeForCameraMode(mode: CameraMode): Pair<Int, Int> = when (mode) {
+        CameraMode.VIDEO -> Pair(WaypointProtocol.CAML_MODE_RECORD, WaypointProtocol.CAML_SUB_SINGLE)
+        CameraMode.IMAGE, CameraMode.IMAGE_SURVEY -> Pair(WaypointProtocol.CAML_MODE_PHOTO, WaypointProtocol.CAML_SUB_SINGLE)
+    }
+
+    private fun buildPotensicCameraModeFrame(mode: CameraMode): ByteArray {
+        val potensicMode = potensicModeForCameraMode(mode)
+        return WaypointProtocol.buildCameraProFrame(
+            mode = potensicMode.first,
+            subMode = potensicMode.second,
+            intervalMs = 0,
+        )
+    }
+
+    private fun cameraModeFromTelemetry(status: CameraModeStatusLite): CameraMode = when (status.workModeCode) {
+        WaypointProtocol.CAML_MODE_RECORD -> CameraMode.VIDEO
+        else -> CameraMode.IMAGE
+    }
+
+    private fun captureStatusesFromTelemetry(status: CameraModeStatusLite): Pair<Int, Int> {
+        val imageStatus = when {
+            status.isPhotoIntervalMode() && status.active -> PHOTO_CAPTURE_INTERVAL_IN_PROGRESS
+            status.isPhotoIntervalMode() -> PHOTO_CAPTURE_INTERVAL_IDLE
+            status.isPhotoCaptureActive() -> PHOTO_CAPTURE_IN_PROGRESS
+            else -> PHOTO_CAPTURE_IDLE
+        }
+        val videoStatus = if (status.isVideoCaptureRunning()) {
+            VIDEO_CAPTURE_STATUS_RUNNING
+        } else {
+            VIDEO_CAPTURE_STATUS_STOPPED
+        }
+        return Pair(imageStatus, videoStatus)
+    }
+
+    private fun storageStatusForSdState(sdStateCode: Int): StorageStatus = when (sdStateCode) {
+        1 -> StorageStatus.READY
+        4 -> StorageStatus.UNFORMATTED
+        0, 2, 10, 255 -> StorageStatus.EMPTY
+        else -> StorageStatus.NOT_SUPPORTED
+    }
+
+    /** True only when the drone reports the SD card as READY for capture. */
+    private fun isStorageReadyForCapture(): Boolean =
+        storageStatusForSdState(cameraSdCardStateCode) == StorageStatus.READY
+
+    private fun setLocalVideoCaptureStatusLocked(running: Boolean, connection: MavConnection?) {
+        val previousMode = cameraMode
+        val previousVideoStatus = cameraVideoStatus
+        if (running) {
+            cameraMode = CameraMode.VIDEO
+            cameraVideoStatus = VIDEO_CAPTURE_STATUS_RUNNING
+            if (cameraRecordingStartElapsedMs == null) {
+                cameraRecordingStartElapsedMs = elapsedRealtimeMs()
+            }
+        } else {
+            cameraVideoStatus = VIDEO_CAPTURE_STATUS_STOPPED
+            cameraRecordingStartElapsedMs = null
+        }
+        if (connection != null) {
+            if (cameraMode != previousMode) {
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+            }
+            if (cameraVideoStatus != previousVideoStatus) {
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+            }
+        }
+    }
+
+    private fun syncCameraRecordStateLocked(isStart: Boolean?, connection: MavConnection?) {
+        if (isStart == null) {
+            return
+        }
+        val pending = pendingVideoCommand
+        if (pending != null) {
+            if (isStart == pending.desiredRunning) {
+                completePendingVideoCommandLocked(connection)
+            } else {
+                failPendingVideoCommandLocked(connection)
+            }
+        }
+        clearPendingVideoStateLocked()
+        setLocalVideoCaptureStatusLocked(running = isStart, connection = connection)
+    }
+
+    private fun syncCameraTelemetryLocked(status: CameraModeStatusLite?, connection: MavConnection?) {
+        if (status == null) {
+            return
+        }
+        val telemetryMode = cameraModeFromTelemetry(status)
+        val previousShutter = cameraShutterSpdValue
+        val previousImageStatus = cameraImageStatus
+        val previousVideoStatus = cameraVideoStatus
+        val previousSdState = cameraSdCardStateCode
+
+        var modeChanged = false
+        val pendingMode = pendingCameraMode
+        val nowElapsedMs = elapsedRealtimeMs()
+        val allowTelemetryModeUpdate = when {
+            pendingMode == null -> true
+            telemetryMode == pendingMode -> {
+                // Drone confirms our requested mode — clear pending.
+                pendingCameraMode = null
+                pendingCameraModeExpiresAtMs = 0L
+                true
+            }
+            nowElapsedMs >= pendingCameraModeExpiresAtMs -> {
+                // Pending mode grace period expired without drone confirmation.
+                // Stop pinning MAVLink state and let telemetry re-sync so QGC
+                // does not stay stuck on a mode the drone never adopted.
+                pendingCameraMode = null
+                pendingCameraModeExpiresAtMs = 0L
+                true
+            }
+            else -> {
+                // Ignore contradictory telemetry.  The user explicitly chose a mode
+                // via QGC; do not let heartbeat flap it back.  The pending mode stays
+                // until the drone confirms it, the grace period expires, or the next
+                // user-triggered mode change overwrites it.
+                false
+            }
+        }
+
+        if (allowTelemetryModeUpdate && telemetryMode != cameraMode) {
+            cameraMode = telemetryMode
+            modeChanged = true
+        }
+        cameraShutterSpdValue = coerceShutterValueForMode(cameraShutterSpdValue, cameraMode)
+        val shutterChanged = cameraShutterSpdValue != previousShutter
+
+        val (telemetryImageStatus, telemetryVideoStatus) = captureStatusesFromTelemetry(status)
+        var imageStatus = telemetryImageStatus
+        var videoStatus = telemetryVideoStatus
+        val pendingVideoState = pendingVideoStateRunning
+        val telemetryRunning = telemetryVideoStatus == VIDEO_CAPTURE_STATUS_RUNNING
+        val allowTelemetryVideoUpdate = when {
+            pendingVideoState == null -> true
+            telemetryRunning == pendingVideoState -> {
+                clearPendingVideoStateLocked()
+                true
+            }
+            nowElapsedMs < pendingVideoStateExpiresAtMs -> false
+            else -> {
+                clearPendingVideoStateLocked()
+                true
+            }
+        }
+        if (!allowTelemetryVideoUpdate) {
+            imageStatus = previousImageStatus
+            videoStatus = previousVideoStatus
+        }
+
+        cameraImageStatus = imageStatus
+        cameraVideoStatus = videoStatus
+        cameraSdCardStateCode = status.sdCardStateCode
+
+        if (previousVideoStatus != VIDEO_CAPTURE_STATUS_RUNNING && videoStatus == VIDEO_CAPTURE_STATUS_RUNNING) {
+            cameraRecordingStartElapsedMs = elapsedRealtimeMs()
+        } else if (previousVideoStatus == VIDEO_CAPTURE_STATUS_RUNNING && videoStatus != VIDEO_CAPTURE_STATUS_RUNNING) {
+            cameraRecordingStartElapsedMs = null
+        }
+
+        val pending = pendingVideoCommand
+        if (allowTelemetryVideoUpdate && pending != null && telemetryRunning == pending.desiredRunning) {
+            completePendingVideoCommandLocked(connection)
+        }
+
+        val captureStatusChanged = previousImageStatus != imageStatus || previousVideoStatus != videoStatus
+        val storageStatusChanged = previousSdState != cameraSdCardStateCode
+
+        if (!modeChanged && !shutterChanged && !captureStatusChanged && !storageStatusChanged) {
+            return
+        }
+        if (connection != null) {
+            if (modeChanged || shutterChanged) {
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+                if (shutterChanged) {
+                    val shutterParamIndex = CameraDefinition.PARAM_INDEX_BY_NAME["CAM_SHUTTERSPD"]
+                    if (shutterParamIndex != null) {
+                        sendParamExtValueLocked(connection, "CAM_SHUTTERSPD", shutterParamIndex)
+                    }
+                }
+            }
+            if (captureStatusChanged) {
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+            }
+            if (storageStatusChanged) {
+                sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildStorageInformation())
+            }
+        }
+    }
+
+    private fun elapsedRealtimeMs(): Long {
+        return try {
+            SystemClock.elapsedRealtime()
+        } catch (_: RuntimeException) {
+            System.currentTimeMillis()
+        }
+    }
+
+    private fun sendParamExtValueLocked(connection: MavConnection, name: String, index: Int) {
+        // Use CUSTOM type with decimal string values — safe UTF-8 round-trip
+        // through mavlink-kotlin's String-based char[128] mapping.
+        val valueStr = when (name) {
+            "CAM_ISO" -> cameraIso.toString()
+            "CAM_SHUTTERSPD" -> cameraShutterSpdValue
+            "CAM_PHOTORATIO" -> cameraPhotoRatioValue
+            "CAM_VIDEORES" -> cameraVideoResValue
+            else -> ""
+        }
+        sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, ParamExtValue {
+            paramId = name
+            paramValue = valueStr
+            paramType = MavParamExtType.CUSTOM.wrap()
+            paramCount = CameraDefinition.PARAM_NAMES.size.toUShort()
+            paramIndex = index.toUShort()
+        })
     }
 
     private fun sendParamValueLocked(connection: MavConnection, param: CompatibilityParam, valueOverride: Float? = null) {

@@ -19,8 +19,15 @@ class TelemetryObserver(
     private var waypointProgress: WaypointProgressLite? = null
     private var waypointProgressUpdatedAtMs: Long = 0L
     private var remoteIdConfig: RemoteIdConfigLite? = null
+    private var cameraModeStatus: CameraModeStatusLite? = null
+    private var pendingCameraRecordState: Boolean? = null
     private var rcSticks: RCStickValuesLite? = null
     private var flightRevLog: FlightRevLogLite? = null
+    private var homePoint: HomePointLite? = null
+    private var noFlyZone: NoFlyZoneLite? = null
+    private var rcBindResult: RcBindResultLite? = null
+    private var fpvStatus: FpvStatusLite? = null
+    private var emptyMarker: EmptyMarkerLite? = null
     private var fpvLinkDebug: FpvLinkDebugLite? = null
     private var fpvFreqParams: FpvFreqParamsLite? = null
     private var gimbal: GimbalStateLite? = null
@@ -41,8 +48,15 @@ class TelemetryObserver(
         waypointProgress = null
         waypointProgressUpdatedAtMs = 0L
         remoteIdConfig = null
+        cameraModeStatus = null
+        pendingCameraRecordState = null
         rcSticks = null
         flightRevLog = null
+        homePoint = null
+        noFlyZone = null
+        rcBindResult = null
+        fpvStatus = null
+        emptyMarker = null
         fpvLinkDebug = null
         fpvFreqParams = null
         gimbal = null
@@ -96,12 +110,40 @@ class TelemetryObserver(
                 remoteIdConfig = it
                 changed = true
             }
+            update.cameraModeStatus?.let {
+                cameraModeStatus = it
+                changed = true
+            }
+            update.cameraRecordState?.let {
+                pendingCameraRecordState = it
+                changed = true
+            }
             update.rcSticks?.let {
                 rcSticks = it
                 changed = true
             }
             update.flightRevLog?.let {
                 flightRevLog = it
+                changed = true
+            }
+            update.homePoint?.let {
+                homePoint = it
+                changed = true
+            }
+            update.noFlyZone?.let {
+                noFlyZone = it
+                changed = true
+            }
+            update.rcBindResult?.let {
+                rcBindResult = it
+                changed = true
+            }
+            update.fpvStatus?.let {
+                fpvStatus = it
+                changed = true
+            }
+            update.emptyMarker?.let {
+                emptyMarker = it
                 changed = true
             }
             update.fpvLinkDebug?.let {
@@ -137,8 +179,15 @@ class TelemetryObserver(
                     waypointTaskAck = waypointTaskAck,
                     waypointProgress = waypointProgress,
                     remoteIdConfig = remoteIdConfig,
+                    cameraModeStatus = cameraModeStatus,
+                    cameraRecordState = pendingCameraRecordState,
                     rcSticks = rcSticks,
                     flightRevLog = flightRevLog,
+                    homePoint = homePoint,
+                    noFlyZone = noFlyZone,
+                    rcBindResult = rcBindResult,
+                    fpvStatus = fpvStatus,
+                    emptyMarker = emptyMarker,
                     fpvLinkDebug = fpvLinkDebug,
                     fpvFreqParams = fpvFreqParams,
                     gimbal = gimbal,
@@ -148,6 +197,7 @@ class TelemetryObserver(
                     lastUpdatedAtMs = now,
                 )
             )
+            pendingCameraRecordState = null
         }
     }
 }

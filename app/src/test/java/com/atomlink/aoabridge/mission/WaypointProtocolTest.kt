@@ -129,11 +129,42 @@ class WaypointProtocolTest {
         val disable = WaypointProtocol.buildCameraTriggerDisableFrame()
         assertEquals("fffd0c0000121a010000000000000005", disable.toHex())
 
+        val plainRecord = WaypointProtocol.buildCameraProFrame(
+            WaypointProtocol.CAML_MODE_RECORD,
+            WaypointProtocol.CAML_SUB_SINGLE,
+            0,
+        )
+        assertEquals("fffd0c0000121a000000000000000004", plainRecord.toHex())
+
         val takePhoto = WaypointProtocol.buildTakePhotoFrame()
         assertEquals("fffd040000125147", takePhoto.toHex())
 
+        val photoRes43 = WaypointProtocol.buildSetPhotoResolutionFrame(1)
+        assertEquals("fffd0500001209011f", photoRes43.toHex())
+
+        val videoRes4k = WaypointProtocol.buildSetRecordResolutionFrame(0)
+        assertEquals("fffd05000012070010", videoRes4k.toHex())
+
+        val recordToggle = WaypointProtocol.buildToggleRecordVideoFrame()
+        assertEquals("fffd040000125046", recordToggle.toHex())
+
         val recordStart = WaypointProtocol.buildRecordVideoFrame(true)
         assertEquals("fffd05000012500146", recordStart.toHex())
+    }
+
+    @Test
+    fun setCameraModeFrameMatchesStockSerializer() {
+        val photo = WaypointProtocol.buildSetCameraModeFrame(
+            WaypointProtocol.CAML_MODE_PHOTO,
+            WaypointProtocol.CAML_SUB_SINGLE,
+        )
+        val video = WaypointProtocol.buildSetCameraModeFrame(
+            WaypointProtocol.CAML_MODE_RECORD,
+            WaypointProtocol.CAML_SUB_SINGLE,
+        )
+
+        assertEquals("fffd0600001203010016", photo.toHex())
+        assertEquals("fffd0600001203000017", video.toHex())
     }
 
     @Test
@@ -151,6 +182,50 @@ class WaypointProtocolTest {
     fun missionClearFrameUsesMediaChannelSubcommand() {
         val clear = WaypointProtocol.buildMissionClearFrame()
         assertEquals("fffd040000128492", clear.toHex())
+    }
+
+    @Test
+    fun setWbExposureFrameManualExp() {
+        // iso=400, 1/1000s shutter, 5500K wb, manual exposure, auto wb
+        val frame = WaypointProtocol.buildSetWbExposureFrame(
+            iso = 400,
+            ssUp = 1,
+            ssDown = 1000,
+            wbKelvin = 5500,
+            manualExp = true,
+            autoWb = true,
+        )
+        assertEquals("fffd0f0000121c010100e8039001007c150012", frame.toHex())
+    }
+
+    @Test
+    fun setWbExposureFrameAutoExp() {
+        // auto exposure → byte[10] = 0x01 (inverted isManualExp)
+        val frame = WaypointProtocol.buildSetWbExposureFrame(
+            iso = 400,
+            ssUp = 1,
+            ssDown = 1000,
+            wbKelvin = 5500,
+            manualExp = false,
+            autoWb = true,
+        )
+        assertEquals("fffd0f0000121c010100e8039001007c150113", frame.toHex())
+    }
+
+    @Test
+    fun setWbExposureFrameManualWb() {
+        // manual WB → byte[7] = 0x01, wb values take effect
+        val frame = WaypointProtocol.buildSetWbExposureFrame(
+            iso = 800,
+            ssUp = 1,
+            ssDown = 500,
+            wbKelvin = 3200,
+            manualExp = true,
+            autoWb = false,
+        )
+        // iso=800=0x320, ssUp=1, ssDown=500=0x1F4, wbKelvin=3200=0x0C80, manualExp=true→byte[10]=0
+        // manualWb=true→byte[7]=0x01
+        assertEquals("fffd0f0000121c010100f401200301800c005a", frame.toHex())
     }
 
     @Test

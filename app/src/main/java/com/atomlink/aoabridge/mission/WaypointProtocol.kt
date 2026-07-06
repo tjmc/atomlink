@@ -13,13 +13,21 @@ object WaypointProtocol {
     // Stock app reads current flight config with cmd=0x0301 sub=0x02 ("获取当前配置",
     // GET current configuration) carrying a 2-byte LE request token (mv5 counter).
     const val SUB_FLIGHT_SETTINGS_GET = 0x02
+    const val SUB_GET_CAMERA_MODE_STATUS = 0x02
+    const val SUB_SET_CAMERA_MODE = 0x03
     const val SUB_WAYPOINT_HEAD = 0x80
     const val SUB_WAYPOINT_DATA = 0x81
     const val SUB_WAYPOINT_CLEAR = 0x84
     const val SUB_WAYPOINT_TASK = 0x1A
     const val SUB_PRO_PARAMS = 0x1A
+    const val SUB_GET_RECORD_RES = 0x06
+    const val SUB_SET_RECORD_RES = 0x07
+    const val SUB_GET_PHOTO_RES = 0x08
+    const val SUB_SET_PHOTO_RES = 0x09
     const val SUB_RECORD_VIDEO = 0x50
     const val SUB_TAKE_PHOTO = 0x51
+    const val SUB_GET_WB_EXPOSURE = 0x1B
+    const val SUB_SET_WB_EXPOSURE = 0x1C
 
     const val CAML_MODE_RECORD = 0
     const val CAML_MODE_PHOTO = 1
@@ -171,6 +179,16 @@ object WaypointProtocol {
     fun buildCameraTriggerDisableFrame(): ByteArray =
         buildCameraSingleShotFrame()
 
+    /**
+     * Build a set_camera_mode Slink frame (cmd=0x1200, sub=0x03).
+     *
+     * Stock app serializer (`pm5`) sends a 2-byte payload:
+     * - [0] work mode (`x20`): 0=record, 1=photo
+     * - [1] sub mode (`z70` byte): 0=plain record/single photo
+     */
+    fun buildSetCameraModeFrame(mode: Int, subMode: Int): ByteArray =
+        buildKFrameWithSub(CMD_MEDIA, SUB_SET_CAMERA_MODE, byteArrayOf(mode.toByte(), subMode.toByte()))
+
     fun buildMissionClearFrame(): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_WAYPOINT_CLEAR, byteArrayOf())
 
@@ -267,6 +285,34 @@ object WaypointProtocol {
     fun buildTakePhotoFrame(): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_TAKE_PHOTO, byteArrayOf())
 
+    /**
+     * Stock app set_photo_res path (cmd=0x1200, sub=0x09) sends a single-byte
+     * photo-resolution code. The app maps aspect-ratio picks to representative
+     * photo-resolution codes: 16:9->0, 4:3->1, 9:16->7.
+     */
+    fun buildSetPhotoResolutionFrame(resolutionCode: Int): ByteArray =
+        buildKFrameWithSub(CMD_MEDIA, SUB_SET_PHOTO_RES, byteArrayOf((resolutionCode and 0xFF).toByte()))
+
+    /**
+     * Stock app set_record_res path (cmd=0x1200, sub=0x07). Uses the same
+     * single-byte code serializer (kp2) as sub=0x09. Codes come from the
+     * u10 CamVideoSupportSize enum.
+     */
+    fun buildSetRecordResolutionFrame(resolutionCode: Int): ByteArray =
+        buildKFrameWithSub(CMD_MEDIA, SUB_SET_RECORD_RES, byteArrayOf((resolutionCode and 0xFF).toByte()))
+
+    /**
+     * Stock app direct camera UI path for record-video (u20.a.Q / sub=0x50)
+     * sends an empty payload and relies on camera state/heartbeat to report
+     * whether recording started or stopped.
+     */
+    fun buildToggleRecordVideoFrame(): ByteArray =
+        buildKFrameWithSub(CMD_MEDIA, SUB_RECORD_VIDEO, byteArrayOf())
+
+    /**
+     * Legacy explicit start/stop payload path retained for waypoint/mission
+     * camera actions already used elsewhere in the bridge.
+     */
     fun buildRecordVideoFrame(start: Boolean): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_RECORD_VIDEO, byteArrayOf(if (start) 0x01.toByte() else 0x00.toByte()))
 
@@ -283,6 +329,45 @@ object WaypointProtocol {
         payload.putShort(clampedInterval.toShort())
         payload.putInt(0)
         return payload.array()
+    }
+
+    /**
+     * Build a set_wb_exposure Slink frame (cmd=0x1200, sub=0x1C).
+     *
+     * Mirrors the stock app's CameraWB serializer (b70/d80 smali): 11-byte LE payload.
+     *
+     * @param iso  ISO value (e.g. 100, 200, 400, …, 6400).
+     * @param ssUp  Shutter-speed numerator (typically 1 for fractional speeds).
+     * @param ssDown  Shutter-speed denominator (e.g. 1000 for 1/1000s).
+     * @param wbKelvin  White-balance Kelvin value (e.g. 5500). Ignored when [autoWb] is true.
+     * @param manualExp  When true the drone uses the provided iso/ss values.
+     *                   When false (auto) the drone manages exposure itself.
+     * @param autoWb  When true white balance stays in auto mode and [wbKelvin] is ignored.
+     */
+    fun buildSetWbExposureFrame(
+        iso: Int,
+        ssUp: Int,
+        ssDown: Int,
+        wbKelvin: Int = 5500,
+        manualExp: Boolean = true,
+        autoWb: Boolean = true,
+    ): ByteArray {
+        val payload = ByteBuffer.allocate(11).order(ByteOrder.LITTLE_ENDIAN)
+        // [0] isManualMode — set true to permit manual values
+        payload.put(0x01.toByte())
+        // [1-2] ssUp (int16 LE)
+        payload.putShort(ssUp.toShort())
+        // [3-4] ssDown (int16 LE)
+        payload.putShort(ssDown.toShort())
+        // [5-6] isoValue (int16 LE)
+        payload.putShort(iso.toShort())
+        // [7] isMwbMode — 1 = manual white balance
+        payload.put((if (autoWb) 0 else 1).toByte())
+        // [8-9] wbValue — Kelvin
+        payload.putShort(wbKelvin.toShort())
+        // [10] !isManualExp — inverted: 0 = manual exposure ON, 1 = auto
+        payload.put((if (manualExp) 0 else 1).toByte())
+        return buildKFrameWithSub(CMD_MEDIA, SUB_SET_WB_EXPOSURE, payload.array())
     }
 
     fun mavCmdToAction(cmd: Int): Int = when (cmd) {

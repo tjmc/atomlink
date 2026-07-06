@@ -125,6 +125,16 @@ Do not assume a UI action maps to the obvious MAVLink command. Always confirm in
 - `app/src/main/java/com/atomlink/aoabridge/telemetry/TelemetryModels.kt`
 - `app/src/main/java/com/atomlink/aoabridge/telemetry/TelemetryObserver.kt`
 
+Capture-driven parser notes (2026-07):
+- Android now routes the common FE-wire keys seen in `atom_captures/`, including
+  `0x0502` (home point), `0x0602/0x0702` (flight log / flight record path),
+  `0x0A02` (cv1 flight settings), `0x0D02` (no-fly zone), `0x1402`
+  (RC bind result), `0x1502` (waypoint progress), `0x1517` (FPV status),
+  and `0x1000` (empty marker).
+- `0x5c00` is still only classified structurally as a high-rate heartbeat-like
+  FE frame; semantics are not yet decoded.
+- AoA `0x33` remains an unresolved 64-byte binary stream.
+
 ---
 
 ## Potensic command frames currently mirrored from Python
@@ -326,11 +336,16 @@ These are the most likely follow-ups:
    - `MissionProgressTracker` already knows completion source
    - optional: wire that through to explicit mission completion log records everywhere
 
-4. **Broader MAVLink status coverage**
+4. **Telemetry semantic gaps from captures**
+   - FE `0x5c00` is still unresolved beyond “heartbeat-like / high-rate”
+   - AoA `0x33` is still unresolved beyond “repeating 64B binary stream”
+   - keep Android naming/status claims aligned with capture evidence (`confirmed` vs `inferred`)
+
+5. **Broader MAVLink status coverage**
    - richer status for QGC where runtime logs show it still helps
    - fill any remaining small/status-only parity gaps driven by real QGC behavior
 
-5. **Network/UI polish**
+6. **Network/UI polish**
    - optional phone IP display
    - connected QGC endpoint display
 

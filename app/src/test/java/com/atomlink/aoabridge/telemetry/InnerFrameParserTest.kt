@@ -122,6 +122,125 @@ class InnerFrameParserTest {
     }
 
     @Test
+    fun parseWaypointProgressFromFeFrame() {
+        val payload = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(8888L)
+            .put(0x03.toByte())
+            .put(0x64.toByte())
+            .put(0x00.toByte())
+            .put(0x0C.toByte())
+            .putInt(111)
+            .putInt(222)
+            .putInt(333)
+            .putInt(444)
+            .putInt(0)
+            .array()
+
+        val update = parseSingle(buildFeFrame(0x1502, payload), outerType = 0x21)
+        val progress = requireNotNull(update.waypointProgress)
+        assertEquals(8888L, progress.routeId)
+        assertEquals(3, progress.wpIndex)
+        assertEquals(100, progress.wpProgress)
+        assertEquals(12, progress.wpSum)
+        assertEquals(444, progress.totalDistanceM)
+    }
+
+    @Test
+    fun parseHomePointFromFeFrame() {
+        val payload = ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt((-829262617).toInt())
+            .putInt(399602887)
+            .put(1)
+            .put(1)
+            .put(2)
+            .putInt((-829262600).toInt())
+            .putInt(399602900)
+            .array()
+
+        val update = parseSingle(buildFeFrame(0x0502, payload), outerType = 0x21)
+        val home = requireNotNull(update.homePoint)
+        assertEquals(39.9602887, home.latitudeDeg, 0.000001)
+        assertEquals(-82.9262617, home.longitudeDeg, 0.000001)
+        assertEquals(1, home.syncFlag)
+        assertEquals(1, home.initFlag)
+        assertEquals(2, home.typeCode)
+        assertEquals(39.96029, home.takeoffLatitudeDeg!!, 0.00001)
+        assertEquals(-82.92626, home.takeoffLongitudeDeg!!, 0.00001)
+    }
+
+    @Test
+    fun parseNoFlyZoneFromFeFrame() {
+        val payload = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .put(1)
+            .put(0)
+            .put(1)
+            .put(7)
+            .putShort(800)
+            .putInt(0)
+            .putShort(0)
+            .array()
+
+        val update = parseSingle(buildFeFrame(0x0D02, payload), outerType = 0x21)
+        val noFly = requireNotNull(update.noFlyZone)
+        assertTrue(noFly.located)
+        assertFalse(noFly.restricted)
+        assertTrue(noFly.near)
+        assertEquals(7, noFly.statusCode)
+        assertEquals(800, noFly.distanceM)
+    }
+
+    @Test
+    fun parseRcBindResultFromFeFrame() {
+        val update = parseSingle(buildFeFrame(0x1402, byteArrayOf(2, 1, 1)), outerType = 0x21)
+        val bind = requireNotNull(update.rcBindResult)
+        assertEquals(2, bind.typeCode)
+        assertTrue(bind.success)
+        assertTrue(bind.bound)
+    }
+
+    @Test
+    fun parseEmptyMarkerFromFeFrame() {
+        val update = parseSingle(buildFeFrame(0x1000, byteArrayOf(0x00)), outerType = 0x21)
+        assertNotNull(update.emptyMarker)
+    }
+
+    @Test
+    fun parseFpvStatusFromFeFrame() {
+        val payload = byteArrayOf(0x00, 0x0F, 0x5F, 0x6F, 0x09, 0x58, 0x00, 0x04, 0x02, 0x0D, 0x00)
+        val update = parseSingle(buildFeFrame(0x1517, payload), outerType = 0x31)
+        val fpv = requireNotNull(update.fpvStatus)
+        assertEquals(11, fpv.raw.size)
+        assertEquals(0x5F, fpv.raw[2].toInt() and 0xFF)
+    }
+
+    @Test
+    fun parseFlightRevLogFromFeWireKey() {
+        val payload = ByteArray(503)
+        payload[0x1D5] = 0xE8.toByte()
+        payload[0x1D5 + 1] = 0x03
+        payload[0x1D5 + 2] = 0xD0.toByte()
+        payload[0x1D5 + 3] = 0x07
+        payload[0x1D5 + 4] = 0xB8.toByte()
+        payload[0x1D5 + 5] = 0x0B
+        payload[0x1D5 + 6] = 0xA0.toByte()
+        payload[0x1D5 + 7] = 0x0F
+        payload[0x1EB] = 0xE8.toByte()
+        payload[0x1EB + 1] = 0x03
+        payload[0x1EB + 2] = 0xD0.toByte()
+        payload[0x1EB + 3] = 0x07
+        payload[0x1EB + 4] = 0xB8.toByte()
+        payload[0x1EB + 5] = 0x0B
+        payload[0x1EB + 6] = 0xA0.toByte()
+        payload[0x1EB + 7] = 0x0F
+
+        val update = parseSingle(buildFeFrame(0x0602, payload), outerType = 0x21)
+        val log = requireNotNull(update.flightRevLog)
+        assertEquals(listOf(1000, 2000, 3000, 4000), log.escRpm)
+        assertEquals(1.0f, log.escCurrentA[0], 0.001f)
+        assertEquals(4.0f, log.escCurrentA[3], 0.001f)
+    }
+
+    @Test
     fun parseRemoteIdReadFromMediaFrame() {
         val json = "{\"region_list\":[{\"region_code\":\"US\",\"registry_id\":\"REG123\",\"operator_id\":\"OP456\",\"self_id\":\"SN789\",\"rid_type\":2}]}"
         val payload = byteArrayOf(0x00) + json.toByteArray(Charsets.UTF_8)
@@ -137,6 +256,39 @@ class InnerFrameParserTest {
         assertEquals("OP456", remoteId.entries[0].operatorId)
         assertEquals("SN789", remoteId.entries[0].selfId)
         assertEquals(2, remoteId.entries[0].ridType)
+    }
+
+    @Test
+    fun parseCameraRecordResultFromMediaFrame() {
+        val update = parseSingle(
+            buildFeFrame(0x0012, byteArrayOf(0x50, 0x00, 0x01)),
+            outerType = 0x15,
+        )
+
+        assertEquals(true, update.cameraRecordState)
+    }
+
+    @Test
+    fun parseCameraHeartbeatFromMediaFrame() {
+        val payload = cameraHeartbeatPayload(
+            workMode = 0,
+            subMode = 0,
+            active = true,
+            operationCounter = 321,
+            sdCardState = 2,
+        )
+        val update = parseSingle(
+            buildFeFrame(0x0012, byteArrayOf(0xC0.toByte()) + payload),
+            outerType = 0x15,
+        )
+
+        val camera = requireNotNull(update.cameraModeStatus)
+        assertEquals(0, camera.workModeCode)
+        assertEquals(0, camera.subModeCode)
+        assertTrue(camera.active)
+        assertEquals("recording", camera.captureStateLabel())
+        assertEquals(321, camera.operationCounter)
+        assertEquals(2, camera.sdCardStateCode)
     }
 
     @Test
@@ -199,6 +351,27 @@ class InnerFrameParserTest {
 
         assertTrue(text.contains("Remote ID: US reg=REG123"))
         assertTrue(text.contains("RID IDs: operator=OP456 self=SN789"))
+    }
+
+    @Test
+    fun cameraSnapshotDisplaysModeStatusText() {
+        val text = TelemetrySnapshotLite(
+            gps = null,
+            flightState = null,
+            flightSettings = null,
+            waypointHeadAck = null,
+            waypointDataAck = null,
+            waypointTaskAck = null,
+            waypointProgress = null,
+            cameraModeStatus = CameraModeStatusLite(
+                workModeCode = 0,
+                subModeCode = 0,
+                active = true,
+            ),
+            lastUpdatedAtMs = 1L,
+        ).toDisplayText()
+
+        assertTrue(text.contains("Camera: record sub=0 state=recording"))
     }
 
     @Test
@@ -377,6 +550,22 @@ class InnerFrameParserTest {
             .putShort(6, rightLr.toShort())
             .putShort(8, leftWheel.toShort())
             .putShort(10, rightWheel.toShort())
+            .array()
+
+    private fun cameraHeartbeatPayload(
+        workMode: Int,
+        subMode: Int,
+        active: Boolean,
+        operationCounter: Int,
+        sdCardState: Int,
+    ): ByteArray =
+        ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
+            .put(0, 0x00)
+            .put(1, workMode.toByte())
+            .put(2, subMode.toByte())
+            .put(9, if (active) 1 else 0)
+            .putShort(10, operationCounter.toShort())
+            .put(12, sdCardState.toByte())
             .array()
 
     private fun parseUpdates(frame: ByteArray, outerType: Int): List<InnerFrameParser.PartialTelemetryUpdate> {
