@@ -81,6 +81,13 @@ import com.divpundir.mavlink.definitions.common.MissionRequest
 import com.divpundir.mavlink.definitions.common.MissionRequestInt
 import com.divpundir.mavlink.definitions.common.MissionState
 import com.divpundir.mavlink.definitions.common.OpenDroneIdArmStatus
+import com.divpundir.mavlink.definitions.common.ParamExtAck
+import com.divpundir.mavlink.definitions.common.ParamExtRequestList
+import com.divpundir.mavlink.definitions.common.ParamExtRequestRead
+import com.divpundir.mavlink.definitions.common.ParamExtSet
+import com.divpundir.mavlink.definitions.common.ParamExtValue
+import com.divpundir.mavlink.definitions.common.MavParamExtType
+import com.divpundir.mavlink.definitions.common.ParamAck
 import com.divpundir.mavlink.definitions.common.ParamRequestList
 import com.divpundir.mavlink.definitions.common.ParamRequestRead
 import com.divpundir.mavlink.definitions.common.ParamSet
@@ -126,9 +133,13 @@ class MavlinkUdpServer(
         private const val HEARTBEAT_MS = 1000L
         private const val CLIENT_TIMEOUT_MS = 10000L
         private const val MAVFTP_OPCODE_OPEN_FILE_RO = 4
+        private const val MAVFTP_OPCODE_READ = 5
+        private const val MAVFTP_OPCODE_TERMINATE_SESSION = 7
+        private const val MAVFTP_OPCODE_ACK = 0
         private const val MAVFTP_OPCODE_NAK = 129
         private const val MAVFTP_ERROR_UNKNOWN_COMMAND = 7
         private const val MAVFTP_ERROR_FILE_NOT_FOUND = 10
+        private const val MAVFTP_FILE_NAME = "camdef.xml"
         private const val BRIDGE_SW_VERSION = 0x01030420u
     }
 
@@ -144,6 +155,12 @@ class MavlinkUdpServer(
     // Camera state (mutable, guarded by lock)
     private var cameraZoomLevel = 0f
     private var cameraMode: CameraMode = CameraMode.VIDEO
+    // Camera ISO / shutter speed state (populated by PARAM_EXT_SET, used by buildCameraSettings)
+    private var cameraIso: Int = 100
+    private var cameraShutterSpdUp: Int = 1
+    private var cameraShutterSpdDown: Int = 1000
+    // MAVFTP simple session state: sessionId -> file bytes
+    private val mavftpOpenFiles = mutableMapOf<Byte, ByteArray>()
     private var receiverThread: Thread? = null
     private var heartbeatThread: Thread? = null
     private var openingConnection: MavConnection? = null
@@ -227,6 +244,7 @@ class MavlinkUdpServer(
         homePosition = null
         homePositionCaptured = false
         activeMissionInProgress = false
+        mavftpOpenFiles.clear()
         closeActiveConnectionLocked()
         openingConnection?.let {
             try {
@@ -717,6 +735,9 @@ class MavlinkUdpServer(
             is ParamRequestList -> handleParamRequestListLocked(connection, message)
             is ParamRequestRead -> handleParamRequestReadLocked(connection, message)
             is ParamSet -> handleParamSetLocked(connection, message)
+            is ParamExtRequestList -> handleParamExtRequestListLocked(connection, frame, message)
+            is ParamExtRequestRead -> handleParamExtRequestReadLocked(connection, frame, message)
+            is ParamExtSet -> handleParamExtSetLocked(connection, frame, message)
             is FileTransferProtocol -> handleFileTransferProtocolLocked(connection, frame, message)
             else -> false
         }
@@ -1097,8 +1118,8 @@ class MavlinkUdpServer(
                 CameraCapFlags.CAPTURE_IMAGE,
                 CameraCapFlags.CAPTURE_VIDEO,
             ).wrap()
-            camDefinitionVersion = 0.toUShort()
-            camDefinitionUri = ""
+            camDefinitionVersion = 1.toUShort()
+            camDefinitionUri = CameraDefinition.MAVFTP_URI
             gimbalDeviceId = 1.toUByte()
         }
     }
@@ -1515,28 +1536,253 @@ class MavlinkUdpServer(
         if (payload.size < 12) {
             return true
         }
+        val seqNumber = payload.copyOfRange(0, 2)
+        val session = payload[2]
         val opcode = payload[3].toInt() and 0xFF
-        val errorCode = if (opcode == MAVFTP_OPCODE_OPEN_FILE_RO) MAVFTP_ERROR_FILE_NOT_FOUND else MAVFTP_ERROR_UNKNOWN_COMMAND
-        val reply = ByteArray(251)
-        reply[0] = payload.getOrElse(0) { 0 }
-        reply[1] = payload.getOrElse(1) { 0 }
-        reply[2] = payload.getOrElse(2) { 0 }
-        reply[3] = MAVFTP_OPCODE_NAK.toByte()
-        reply[4] = 1
-        reply[5] = opcode.toByte()
-        reply[6] = 0
-        reply[7] = 0
-        if (payload.size >= 12) {
-            payload.copyInto(reply, destinationOffset = 8, startIndex = 8, endIndex = 12)
+        val size = payload[4].toInt() and 0xFF
+
+        when (opcode) {
+            MAVFTP_OPCODE_OPEN_FILE_RO -> {
+                // Path is a C string starting at offset 12, length = size
+                val pathBytes = payload.copyOfRange(12, minOf(12 + size, payload.size))
+                val path = pathBytes.takeWhile { it != 0.toByte() }.toByteArray().toString(Charsets.UTF_8).trimStart('/')
+                if (path == MAVFTP_FILE_NAME) {
+                    val fileData = CameraDefinition.XML_BYTES
+                    mavftpOpenFiles[session] = fileData
+                    // ACK: size=4, data = file size (uint32 LE)
+                    val reply = ByteArray(251)
+                    reply[0] = seqNumber[0]; reply[1] = seqNumber[1]
+                    reply[2] = session
+                    reply[3] = MAVFTP_OPCODE_ACK.toByte()
+                    reply[4] = 4  // size of payload
+                    reply[5] = opcode.toByte()  // req_opcode
+                    reply[6] = 0; reply[7] = 0
+                    val fileSize = fileData.size
+                    reply[8] = (fileSize and 0xFF).toByte()
+                    reply[9] = ((fileSize ushr 8) and 0xFF).toByte()
+                    reply[10] = ((fileSize ushr 16) and 0xFF).toByte()
+                    reply[11] = ((fileSize ushr 24) and 0xFF).toByte()
+                    sendMavftpReply(connection, frame, message, reply)
+                } else {
+                    sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_FILE_NOT_FOUND)
+                }
+            }
+            MAVFTP_OPCODE_READ -> {
+                val fileData = mavftpOpenFiles[session]
+                if (fileData == null) {
+                    sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_FILE_NOT_FOUND)
+                } else {
+                    val offset = ((payload[8].toInt() and 0xFF)) or
+                        ((payload[9].toInt() and 0xFF) shl 8) or
+                        ((payload[10].toInt() and 0xFF) shl 16) or
+                        ((payload[11].toInt() and 0xFF) shl 24)
+                    val maxRead = 239  // max data bytes in FTP payload
+                    val end = minOf(offset + maxRead, fileData.size)
+                    val chunk = if (offset < fileData.size) fileData.copyOfRange(offset, end) else ByteArray(0)
+                    val reply = ByteArray(251)
+                    reply[0] = seqNumber[0]; reply[1] = seqNumber[1]
+                    reply[2] = session
+                    reply[3] = MAVFTP_OPCODE_ACK.toByte()
+                    reply[4] = chunk.size.toByte()  // size = bytes read
+                    reply[5] = opcode.toByte()  // req_opcode
+                    reply[6] = 0; reply[7] = 0
+                    // Echo offset
+                    reply[8] = (offset and 0xFF).toByte()
+                    reply[9] = ((offset ushr 8) and 0xFF).toByte()
+                    reply[10] = ((offset ushr 16) and 0xFF).toByte()
+                    reply[11] = ((offset ushr 24) and 0xFF).toByte()
+                    chunk.copyInto(reply, 12)
+                    sendMavftpReply(connection, frame, message, reply)
+                }
+            }
+            MAVFTP_OPCODE_TERMINATE_SESSION -> {
+                mavftpOpenFiles.remove(session)
+                val reply = ByteArray(251)
+                reply[0] = seqNumber[0]; reply[1] = seqNumber[1]
+                reply[2] = session
+                reply[3] = MAVFTP_OPCODE_ACK.toByte()
+                reply[4] = 0
+                reply[5] = opcode.toByte()
+                sendMavftpReply(connection, frame, message, reply)
+            }
+            else -> {
+                sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_UNKNOWN_COMMAND)
+            }
         }
-        reply[12] = errorCode.toByte()
+        return true
+    }
+
+    private fun sendMavftpReply(
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+        message: FileTransferProtocol,
+        reply: ByteArray,
+    ) {
         sendUnsignedV2Locked(connection, FileTransferProtocol {
             targetNetwork = message.targetNetwork
             targetSystem = frame.systemId
             targetComponent = frame.componentId
             this.payload = reply.map { it.toUByte() }
         })
+    }
+
+    private fun sendMavftpNak(
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+        message: FileTransferProtocol,
+        requestPayload: ByteArray,
+        reqOpcode: Int,
+        errorCode: Int,
+    ) {
+        val reply = ByteArray(251)
+        reply[0] = requestPayload.getOrElse(0) { 0 }
+        reply[1] = requestPayload.getOrElse(1) { 0 }
+        reply[2] = requestPayload.getOrElse(2) { 0 }
+        reply[3] = MAVFTP_OPCODE_NAK.toByte()
+        reply[4] = 1
+        reply[5] = reqOpcode.toByte()
+        reply[6] = 0; reply[7] = 0
+        if (requestPayload.size >= 12) {
+            requestPayload.copyInto(reply, destinationOffset = 8, startIndex = 8, endIndex = 12)
+        }
+        reply[12] = errorCode.toByte()
+        sendMavftpReply(connection, frame, message, reply)
+    }
+
+    // ── PARAM_EXT handlers (camera definition parameters) ──────────────
+
+    private fun handleParamExtRequestListLocked(
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+        message: ParamExtRequestList,
+    ): Boolean {
+        // QGC sends this to the camera component (100) after downloading camdef.xml.
+        if (!isForOwnedComponent(message.targetSystem, message.targetComponent)) {
+            return false
+        }
+        for ((index, name) in CameraDefinition.PARAM_NAMES.withIndex()) {
+            sendParamExtValueLocked(connection, name, index)
+        }
         return true
+    }
+
+    private fun handleParamExtRequestReadLocked(
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+        message: ParamExtRequestRead,
+    ): Boolean {
+        if (!isForOwnedComponent(message.targetSystem, message.targetComponent)) {
+            return false
+        }
+        val index = message.paramIndex.toInt()
+        val name = if (index >= 0 && index < CameraDefinition.PARAM_NAMES.size) {
+            CameraDefinition.PARAM_NAMES[index]
+        } else {
+            message.paramId
+        }
+        val paramIndex = CameraDefinition.PARAM_INDEX_BY_NAME[name]
+        if (paramIndex != null) {
+            sendParamExtValueLocked(connection, name, paramIndex)
+        }
+        return true
+    }
+
+    private fun handleParamExtSetLocked(
+        connection: MavConnection,
+        frame: MavFrame<out MavMessage<*>>,
+        message: ParamExtSet,
+    ): Boolean {
+        if (!isForOwnedComponent(message.targetSystem, message.targetComponent)) {
+            return false
+        }
+        val name = message.paramId
+        val valueStr = message.paramValue.trimEnd('\u0000').trim()
+        var ackResult = ParamAck.ACCEPTED
+        when (name) {
+            "CAM_ISO" -> {
+                val iso = valueStr.toIntOrNull()
+                if (iso != null && iso in listOf(100, 200, 400, 800, 1600, 3200, 6400)) {
+                    cameraIso = iso
+                    dispatchWbExposure()
+                } else {
+                    ackResult = ParamAck.VALUE_UNSUPPORTED
+                }
+            }
+            "CAM_SHUTTERSPD" -> {
+                val spd = valueStr.toFloatOrNull()
+                if (spd != null && spd > 0f) {
+                    // Convert seconds → ssUp/ssDown fraction
+                    val (up, down) = shutterSpeedToFraction(spd)
+                    cameraShutterSpdUp = up
+                    cameraShutterSpdDown = down
+                    dispatchWbExposure()
+                } else {
+                    ackResult = ParamAck.VALUE_UNSUPPORTED
+                }
+            }
+            else -> {
+                ackResult = ParamAck.VALUE_UNSUPPORTED
+            }
+        }
+        // ACK from camera component
+        sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, ParamExtAck {
+            paramId = name
+            paramValue = message.paramValue
+            paramType = message.paramType
+            paramResult = ackResult.wrap()
+        })
+        // Echo updated value
+        val paramIndex = CameraDefinition.PARAM_INDEX_BY_NAME[name]
+        if (paramIndex != null && ackResult == ParamAck.ACCEPTED) {
+            sendParamExtValueLocked(connection, name, paramIndex)
+        }
+        return true
+    }
+
+    private fun dispatchWbExposure() {
+        val frame = WaypointProtocol.buildSetWbExposureFrame(
+            iso = cameraIso,
+            ssUp = cameraShutterSpdUp,
+            ssDown = cameraShutterSpdDown,
+            manualExp = true,
+            autoWb = true,
+        )
+        sendPotensicFrame?.invoke(frame, "CAM_WB_EXPOSURE")
+    }
+
+    /**
+     * Convert a shutter speed in seconds to the Potensic ssUp/ssDown fraction.
+     *
+     * For speeds ≤ 1s: ssUp=1, ssDown=denominator (e.g. 0.001 → 1/1000).
+     * For speeds > 1s: ssUp=numerator, ssDown=1 (e.g. 8.0 → 8/1).
+     */
+    private fun shutterSpeedToFraction(seconds: Float): Pair<Int, Int> {
+        if (seconds >= 1f) {
+            return Pair(seconds.toInt(), 1)
+        }
+        // Find the denominator: 1/seconds, rounded to nearest integer
+        val down = (1f / seconds).roundToInt()
+        return Pair(1, down)
+    }
+
+    private fun sendParamExtValueLocked(connection: MavConnection, name: String, index: Int) {
+        val (valueStr, type) = when (name) {
+            "CAM_ISO" -> Pair(cameraIso.toString(), MavParamExtType.UINT32)
+            "CAM_SHUTTERSPD" -> Pair(formatShutterSpeed(cameraShutterSpdUp, cameraShutterSpdDown), MavParamExtType.REAL32)
+            else -> Pair("", MavParamExtType.CUSTOM)
+        }
+        sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, ParamExtValue {
+            paramId = name
+            paramValue = valueStr
+            paramType = type.wrap()
+            paramCount = CameraDefinition.PARAM_NAMES.size.toUShort()
+            paramIndex = index.toUShort()
+        })
+    }
+
+    private fun formatShutterSpeed(ssUp: Int, ssDown: Int): String {
+        // Encode as seconds: ssUp / ssDown
+        return (ssUp.toFloat() / ssDown.toFloat()).toString()
     }
 
     private fun sendParamValueLocked(connection: MavConnection, param: CompatibilityParam, valueOverride: Float? = null) {

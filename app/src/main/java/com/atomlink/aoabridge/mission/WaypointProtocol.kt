@@ -20,6 +20,8 @@ object WaypointProtocol {
     const val SUB_PRO_PARAMS = 0x1A
     const val SUB_RECORD_VIDEO = 0x50
     const val SUB_TAKE_PHOTO = 0x51
+    const val SUB_GET_WB_EXPOSURE = 0x1B
+    const val SUB_SET_WB_EXPOSURE = 0x1C
 
     const val CAML_MODE_RECORD = 0
     const val CAML_MODE_PHOTO = 1
@@ -283,6 +285,45 @@ object WaypointProtocol {
         payload.putShort(clampedInterval.toShort())
         payload.putInt(0)
         return payload.array()
+    }
+
+    /**
+     * Build a set_wb_exposure Slink frame (cmd=0x1200, sub=0x1C).
+     *
+     * Mirrors the stock app's CameraWB serializer (b70/d80 smali): 11-byte LE payload.
+     *
+     * @param iso  ISO value (e.g. 100, 200, 400, …, 6400).
+     * @param ssUp  Shutter-speed numerator (typically 1 for fractional speeds).
+     * @param ssDown  Shutter-speed denominator (e.g. 1000 for 1/1000s).
+     * @param wbKelvin  White-balance Kelvin value (e.g. 5500). Ignored when [autoWb] is true.
+     * @param manualExp  When true the drone uses the provided iso/ss values.
+     *                   When false (auto) the drone manages exposure itself.
+     * @param autoWb  When true white balance stays in auto mode and [wbKelvin] is ignored.
+     */
+    fun buildSetWbExposureFrame(
+        iso: Int,
+        ssUp: Int,
+        ssDown: Int,
+        wbKelvin: Int = 5500,
+        manualExp: Boolean = true,
+        autoWb: Boolean = true,
+    ): ByteArray {
+        val payload = ByteBuffer.allocate(11).order(ByteOrder.LITTLE_ENDIAN)
+        // [0] isManualMode — set true to permit manual values
+        payload.put(0x01.toByte())
+        // [1-2] ssUp (int16 LE)
+        payload.putShort(ssUp.toShort())
+        // [3-4] ssDown (int16 LE)
+        payload.putShort(ssDown.toShort())
+        // [5-6] isoValue (int16 LE)
+        payload.putShort(iso.toShort())
+        // [7] isMwbMode — 1 = manual white balance
+        payload.put((if (autoWb) 0 else 1).toByte())
+        // [8-9] wbValue — Kelvin
+        payload.putShort(wbKelvin.toShort())
+        // [10] !isManualExp — inverted: 0 = manual exposure ON, 1 = auto
+        payload.put((if (manualExp) 0 else 1).toByte())
+        return buildKFrameWithSub(CMD_MEDIA, SUB_SET_WB_EXPOSURE, payload.array())
     }
 
     fun mavCmdToAction(cmd: Int): Int = when (cmd) {
