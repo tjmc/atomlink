@@ -144,7 +144,7 @@ class MavlinkUdpServer(
         private const val MAVFTP_ERROR_FILE_NOT_FOUND = 10
         private const val MAVFTP_FILE_NAME = "camdef.xml"
         private const val BRIDGE_SW_VERSION = 0x01030420u
-        private const val CAMERA_MODE_PENDING_GRACE_MS = 2000L
+        private const val CAMERA_MODE_PENDING_GRACE_MS = 30_000L
         private const val CAMERA_RECORD_STATE_PENDING_GRACE_MS = 2000L
         private const val CAMERA_RECORD_ACK_PROGRESS_MS = 1000L
         private const val CAMERA_RECORD_ACK_TIMEOUT_MS = 5000L
@@ -2309,15 +2309,17 @@ class MavlinkUdpServer(
         val allowTelemetryModeUpdate = when {
             pendingMode == null -> true
             telemetryMode == pendingMode -> {
+                // Drone confirms our requested mode — clear pending.
                 pendingCameraMode = null
                 pendingCameraModeExpiresAtMs = 0L
                 true
             }
-            nowElapsedMs < pendingCameraModeExpiresAtMs -> false
             else -> {
-                pendingCameraMode = null
-                pendingCameraModeExpiresAtMs = 0L
-                true
+                // Ignore contradictory telemetry.  The user explicitly chose a mode
+                // via QGC; do not let heartbeat flap it back.  The pending mode stays
+                // until the drone confirms it or the next user-triggered mode change
+                // overwrites it.
+                false
             }
         }
 
