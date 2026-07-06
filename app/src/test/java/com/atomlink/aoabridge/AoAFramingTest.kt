@@ -1,5 +1,6 @@
 package com.atomlink.aoabridge
 
+import com.atomlink.aoabridge.mission.WaypointProtocol
 import org.junit.Test
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -148,6 +149,21 @@ class AoAFramingTest {
             0x00.toByte(), 0x12.toByte(), 0x16.toByte(), 0xa6.toByte(), 0x00.toByte(), 0x01.toByte()
         )
         assertEquals(0x15, framing.inferAoAType(inner))
+    }
+
+    @Test
+    fun testCameraSettingFramesUseMediaType() {
+        val frames = listOf(
+            WaypointProtocol.buildSetCameraModeFrame(WaypointProtocol.CAML_MODE_RECORD, WaypointProtocol.CAML_SUB_SINGLE),
+            WaypointProtocol.buildSetPhotoResolutionFrame(0),
+            WaypointProtocol.buildSetRecordResolutionFrame(0),
+            WaypointProtocol.buildSetWbExposureFrame(iso = 100, ssUp = 1, ssDown = 1000),
+        )
+
+        frames.forEach { inner ->
+            assertEquals(0x15, framing.inferAoAType(inner))
+            assertEquals(0x15, framing.wrapAoA(inner)[7].toInt() and 0xFF)
+        }
     }
 
     @Test
