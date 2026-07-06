@@ -272,6 +272,7 @@ class MavlinkUdpServer(
     private var cameraImageStatus: Int = PHOTO_CAPTURE_IDLE
     private var cameraVideoStatus: Int = VIDEO_CAPTURE_STATUS_STOPPED
     private var cameraSdCardStateCode: Int = 0
+    private var cameraImageCount: Int = 0
     private var cameraRecordingStartElapsedMs: Long? = null
     private var pendingCameraMode: CameraMode? = null
     private var pendingCameraModeExpiresAtMs: Long = 0L
@@ -372,6 +373,7 @@ class MavlinkUdpServer(
         cameraImageStatus = PHOTO_CAPTURE_IDLE
         cameraVideoStatus = VIDEO_CAPTURE_STATUS_STOPPED
         cameraSdCardStateCode = 0
+        cameraImageCount = 0
         cameraRecordingStartElapsedMs = null
         pendingCameraMode = null
         pendingCameraModeExpiresAtMs = 0L
@@ -950,6 +952,7 @@ class MavlinkUdpServer(
                 } else {
                     sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.IMAGE_START_CAPTURE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                     sendPotensicFrame?.invoke(WaypointProtocol.buildTakePhotoFrame(), "TAKE_PHOTO")
+                    cameraImageCount++
                     // Single photo completes instantly — emit idle status
                     sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
                     true
@@ -1378,7 +1381,7 @@ class MavlinkUdpServer(
             imageInterval = 0f
             this.recordingTimeMs = recordingTimeMs
             this.availableCapacity = availableCapacity
-            imageCount = 0
+            imageCount = cameraImageCount
         }
     }
 
