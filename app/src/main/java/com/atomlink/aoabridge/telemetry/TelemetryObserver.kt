@@ -19,6 +19,7 @@ class TelemetryObserver(
     private var waypointProgress: WaypointProgressLite? = null
     private var waypointProgressUpdatedAtMs: Long = 0L
     private var remoteIdConfig: RemoteIdConfigLite? = null
+    private var cameraModeStatus: CameraModeStatusLite? = null
     private var rcSticks: RCStickValuesLite? = null
     private var flightRevLog: FlightRevLogLite? = null
     private var fpvLinkDebug: FpvLinkDebugLite? = null
@@ -41,6 +42,7 @@ class TelemetryObserver(
         waypointProgress = null
         waypointProgressUpdatedAtMs = 0L
         remoteIdConfig = null
+        cameraModeStatus = null
         rcSticks = null
         flightRevLog = null
         fpvLinkDebug = null
@@ -96,6 +98,10 @@ class TelemetryObserver(
                 remoteIdConfig = it
                 changed = true
             }
+            update.cameraModeStatus?.let {
+                cameraModeStatus = it
+                changed = true
+            }
             update.rcSticks?.let {
                 rcSticks = it
                 changed = true
@@ -137,6 +143,7 @@ class TelemetryObserver(
                     waypointTaskAck = waypointTaskAck,
                     waypointProgress = waypointProgress,
                     remoteIdConfig = remoteIdConfig,
+                    cameraModeStatus = cameraModeStatus,
                     rcSticks = rcSticks,
                     flightRevLog = flightRevLog,
                     fpvLinkDebug = fpvLinkDebug,

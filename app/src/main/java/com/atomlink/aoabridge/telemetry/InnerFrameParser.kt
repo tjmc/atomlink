@@ -35,6 +35,7 @@ object InnerFrameParser {
         val waypointTaskAck: WaypointTaskAckLite? = null,
         val waypointProgress: WaypointProgressLite? = null,
         val remoteIdConfig: RemoteIdConfigLite? = null,
+        val cameraModeStatus: CameraModeStatusLite? = null,
         val rcSticks: RCStickValuesLite? = null,
         val flightRevLog: FlightRevLogLite? = null,
         val fpvLinkDebug: FpvLinkDebugLite? = null,
@@ -233,6 +234,9 @@ object InnerFrameParser {
             0x82 -> parseWaypointDataAck(payload.copyOfRange(1, payload.size))?.let {
                 PartialTelemetryUpdate(waypointDataAck = it)
             }
+            0xC0 -> parseCameraHeartbeat(payload.copyOfRange(1, payload.size))?.let {
+                PartialTelemetryUpdate(cameraModeStatus = it)
+            }
             else -> null
         }
     }
@@ -251,6 +255,26 @@ object InnerFrameParser {
             return null
         }
         return parseFlightSettingsResponse(payload)?.let { PartialTelemetryUpdate(flightSettings = it) }
+    }
+
+    private fun parseCameraHeartbeat(data: ByteArray): CameraModeStatusLite? {
+        // Stock app parser: gz (CamHeartbeat), media sub=0xC0.
+        // Layout begins with a result byte (0=success), then:
+        //   [1] work mode (x20)
+        //   [2] sub mode (z70 raw byte)
+        //   [9] active/in-progress flag
+        //   [10..11] operation counter
+        //   [12] SD-card state
+        if (data.size < 13 || data[0].u8() != 0) {
+            return null
+        }
+        return CameraModeStatusLite(
+            workModeCode = data[1].u8(),
+            subModeCode = data[2].u8(),
+            active = data[9].u8() == 1,
+            operationCounter = data.u16le(10),
+            sdCardStateCode = data[12].u8(),
+        )
     }
 
     private fun parseGps(data: ByteArray): GpsTelemetryLite? {

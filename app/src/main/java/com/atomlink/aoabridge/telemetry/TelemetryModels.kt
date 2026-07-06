@@ -191,6 +191,22 @@ data class RemoteIdConfigLite(
     val entries: List<RemoteIdEntryLite>,
 )
 
+data class CameraModeStatusLite(
+    val workModeCode: Int,
+    val subModeCode: Int,
+    val active: Boolean,
+    val operationCounter: Int = 0,
+    val sdCardStateCode: Int = 0,
+) {
+    fun workModeLabel(): String = when (workModeCode) {
+        0 -> "record"
+        1 -> "photo"
+        2 -> "panorama"
+        3 -> "delay"
+        else -> "unknown($workModeCode)"
+    }
+}
+
 data class TelemetrySnapshotLite(
     val gps: GpsTelemetryLite?,
     val geo: GeoTelemetryLite? = null,
@@ -202,6 +218,7 @@ data class TelemetrySnapshotLite(
     val waypointTaskAck: WaypointTaskAckLite?,
     val waypointProgress: WaypointProgressLite?,
     val remoteIdConfig: RemoteIdConfigLite? = null,
+    val cameraModeStatus: CameraModeStatusLite? = null,
     val rcSticks: RCStickValuesLite? = null,
     val flightRevLog: FlightRevLogLite? = null,
     val fpvLinkDebug: FpvLinkDebugLite? = null,
@@ -223,6 +240,7 @@ data class TelemetrySnapshotLite(
             waypointTaskAck == null &&
             waypointProgress == null &&
             remoteIdConfig == null &&
+            cameraModeStatus == null &&
             fpvLinkDebug == null &&
             fpvFreqParams == null
         ) {
@@ -256,6 +274,9 @@ data class TelemetrySnapshotLite(
         flightSettings?.let {
             lines += "Beginner: ${if (it.beginnerMode) "on" else "off"}"
             lines += "Limits: ${it.limitHeightM}m alt / ${it.limitDistanceM}m dist / ${it.returnHeightM}m RTH"
+        }
+        cameraModeStatus?.let {
+            lines += "Camera: ${it.workModeLabel()} sub=${it.subModeCode} active=${if (it.active) "yes" else "no"}"
         }
         waypointProgress?.let {
             lines += "Mission progress: wp ${it.wpIndex + 1}/${it.wpSum} ${it.wpProgress}%"

@@ -6,6 +6,7 @@ import com.atomlink.aoabridge.mission.MissionItemIntLite
 import com.atomlink.aoabridge.mission.MissionMavlinkResponder
 import com.atomlink.aoabridge.mission.WaypointProtocol
 import com.atomlink.aoabridge.telemetry.BatteryDataLite
+import com.atomlink.aoabridge.telemetry.CameraModeStatusLite
 import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.GeoTelemetryLite
 import com.atomlink.aoabridge.telemetry.GimbalStateLite
@@ -272,7 +273,11 @@ class MavlinkUdpServer(
                 }
             }
 
-            val connection = activeConnection ?: return
+            val connection = activeConnection
+            syncCameraModeFromTelemetryLocked(snapshot.cameraModeStatus, connection)
+            if (connection == null) {
+                return
+            }
             try {
                 missionEvent?.let { sendMissionProgressEventLocked(connection, it) }
                 // Rate-limited telemetry emission at the (high) telemetry-snapshot rate,
@@ -1961,6 +1966,37 @@ class MavlinkUdpServer(
     private fun potensicModeForCameraMode(mode: CameraMode): Pair<Int, Int> = when (mode) {
         CameraMode.VIDEO -> Pair(WaypointProtocol.CAML_MODE_RECORD, WaypointProtocol.CAML_SUB_SINGLE)
         CameraMode.IMAGE, CameraMode.IMAGE_SURVEY -> Pair(WaypointProtocol.CAML_MODE_PHOTO, WaypointProtocol.CAML_SUB_SINGLE)
+    }
+
+    private fun cameraModeFromTelemetry(status: CameraModeStatusLite): CameraMode = when (status.workModeCode) {
+        WaypointProtocol.CAML_MODE_RECORD -> CameraMode.VIDEO
+        else -> CameraMode.IMAGE
+    }
+
+    private fun syncCameraModeFromTelemetryLocked(status: CameraModeStatusLite?, connection: MavConnection?) {
+        if (status == null) {
+            return
+        }
+        val telemetryMode = cameraModeFromTelemetry(status)
+        val modeChanged = telemetryMode != cameraMode
+        val previousShutter = cameraShutterSpdValue
+        if (modeChanged) {
+            cameraMode = telemetryMode
+        }
+        cameraShutterSpdValue = coerceShutterValueForMode(cameraShutterSpdValue, cameraMode)
+        val shutterChanged = cameraShutterSpdValue != previousShutter
+        if (!modeChanged && !shutterChanged) {
+            return
+        }
+        if (connection != null) {
+            sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+            if (shutterChanged) {
+                val shutterParamIndex = CameraDefinition.PARAM_INDEX_BY_NAME["CAM_SHUTTERSPD"]
+                if (shutterParamIndex != null) {
+                    sendParamExtValueLocked(connection, "CAM_SHUTTERSPD", shutterParamIndex)
+                }
+            }
+        }
     }
 
     private fun sendParamExtValueLocked(connection: MavConnection, name: String, index: Int) {

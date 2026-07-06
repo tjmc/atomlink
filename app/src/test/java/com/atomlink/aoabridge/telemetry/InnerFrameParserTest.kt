@@ -140,6 +140,28 @@ class InnerFrameParserTest {
     }
 
     @Test
+    fun parseCameraHeartbeatFromMediaFrame() {
+        val payload = cameraHeartbeatPayload(
+            workMode = 0,
+            subMode = 0,
+            active = true,
+            operationCounter = 321,
+            sdCardState = 2,
+        )
+        val update = parseSingle(
+            buildFeFrame(0x0012, byteArrayOf(0xC0.toByte()) + payload),
+            outerType = 0x15,
+        )
+
+        val camera = requireNotNull(update.cameraModeStatus)
+        assertEquals(0, camera.workModeCode)
+        assertEquals(0, camera.subModeCode)
+        assertTrue(camera.active)
+        assertEquals(321, camera.operationCounter)
+        assertEquals(2, camera.sdCardStateCode)
+    }
+
+    @Test
     fun geoSnapshotDisplaysTofHeight() {
         val text = TelemetrySnapshotLite(
             gps = null,
@@ -199,6 +221,27 @@ class InnerFrameParserTest {
 
         assertTrue(text.contains("Remote ID: US reg=REG123"))
         assertTrue(text.contains("RID IDs: operator=OP456 self=SN789"))
+    }
+
+    @Test
+    fun cameraSnapshotDisplaysModeStatusText() {
+        val text = TelemetrySnapshotLite(
+            gps = null,
+            flightState = null,
+            flightSettings = null,
+            waypointHeadAck = null,
+            waypointDataAck = null,
+            waypointTaskAck = null,
+            waypointProgress = null,
+            cameraModeStatus = CameraModeStatusLite(
+                workModeCode = 0,
+                subModeCode = 0,
+                active = true,
+            ),
+            lastUpdatedAtMs = 1L,
+        ).toDisplayText()
+
+        assertTrue(text.contains("Camera: record sub=0 active=yes"))
     }
 
     @Test
@@ -377,6 +420,22 @@ class InnerFrameParserTest {
             .putShort(6, rightLr.toShort())
             .putShort(8, leftWheel.toShort())
             .putShort(10, rightWheel.toShort())
+            .array()
+
+    private fun cameraHeartbeatPayload(
+        workMode: Int,
+        subMode: Int,
+        active: Boolean,
+        operationCounter: Int,
+        sdCardState: Int,
+    ): ByteArray =
+        ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
+            .put(0, 0x00)
+            .put(1, workMode.toByte())
+            .put(2, subMode.toByte())
+            .put(9, if (active) 1 else 0)
+            .putShort(10, operationCounter.toShort())
+            .put(12, sdCardState.toByte())
             .array()
 
     private fun parseUpdates(frame: ByteArray, outerType: Int): List<InnerFrameParser.PartialTelemetryUpdate> {
