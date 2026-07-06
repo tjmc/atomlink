@@ -158,9 +158,10 @@ class MavlinkUdpServer(
     private var cameraZoomLevel = 0f
     private var cameraMode: CameraMode = CameraMode.VIDEO
     // Camera ISO / shutter speed state (populated by PARAM_EXT_SET, used by buildCameraSettings)
+    // Shutter speed is stored in microseconds so it can travel safely through
+    // MAVLink's char[128] param_value field without UTF-8 multi-byte corruption.
     private var cameraIso: Int = 100
-    private var cameraShutterSpdUp: Int = 1
-    private var cameraShutterSpdDown: Int = 1000
+    private var cameraShutterSpdUs: Int = 1000  // μs, default 1/1000s
     // MAVFTP simple session state: sessionId -> file bytes
     private val mavftpOpenFiles = mutableMapOf<Byte, ByteArray>()
     private var receiverThread: Thread? = null
@@ -1731,25 +1732,20 @@ class MavlinkUdpServer(
             return false
         }
         val name = message.paramId
-        val valueStr = message.paramValue.trimEnd('\u0000').trim()
+        val rawVal = paramValueToUint32(message.paramValue)
         var ackResult = ParamAck.ACCEPTED
         when (name) {
             "CAM_ISO" -> {
-                val iso = valueStr.toIntOrNull()
-                if (iso != null && iso in listOf(100, 200, 400, 800, 1600, 3200, 6400)) {
-                    cameraIso = iso
+                if (rawVal in listOf(100, 200, 400, 800, 1600, 3200, 6400)) {
+                    cameraIso = rawVal
                     dispatchWbExposure()
                 } else {
                     ackResult = ParamAck.VALUE_UNSUPPORTED
                 }
             }
             "CAM_SHUTTERSPD" -> {
-                val spd = valueStr.toFloatOrNull()
-                if (spd != null && spd > 0f) {
-                    // Convert seconds → ssUp/ssDown fraction
-                    val (up, down) = shutterSpeedToFraction(spd)
-                    cameraShutterSpdUp = up
-                    cameraShutterSpdDown = down
+                if (rawVal > 0) {
+                    cameraShutterSpdUs = rawVal
                     dispatchWbExposure()
                 } else {
                     ackResult = ParamAck.VALUE_UNSUPPORTED
@@ -1775,10 +1771,11 @@ class MavlinkUdpServer(
     }
 
     private fun dispatchWbExposure() {
+        val (ssUp, ssDown) = microsToFraction(cameraShutterSpdUs)
         val frame = WaypointProtocol.buildSetWbExposureFrame(
             iso = cameraIso,
-            ssUp = cameraShutterSpdUp,
-            ssDown = cameraShutterSpdDown,
+            ssUp = ssUp,
+            ssDown = ssDown,
             manualExp = true,
             autoWb = true,
         )
@@ -1786,38 +1783,62 @@ class MavlinkUdpServer(
     }
 
     /**
-     * Convert a shutter speed in seconds to the Potensic ssUp/ssDown fraction.
-     *
-     * For speeds ≤ 1s: ssUp=1, ssDown=denominator (e.g. 0.001 → 1/1000).
-     * For speeds > 1s: ssUp=numerator, ssDown=1 (e.g. 8.0 → 8/1).
+     * Convert shutter speed in microseconds to Potensic ssUp/ssDown fraction.
      */
-    private fun shutterSpeedToFraction(seconds: Float): Pair<Int, Int> {
-        if (seconds >= 1f) {
-            return Pair(seconds.toInt(), 1)
+    private fun microsToFraction(us: Int): Pair<Int, Int> {
+        if (us <= 0) return Pair(1, 1000)  // default 1/1000
+        if (us >= 1_000_000) {
+            return Pair(us / 1_000_000, 1)
         }
-        // Find the denominator: 1/seconds, rounded to nearest integer
-        val down = (1f / seconds).roundToInt()
-        return Pair(1, down)
+        // For speeds faster than 1s: ssDown = 1_000_000 / us, rounded
+        val down = (1_000_000.0 / us.toDouble() + 0.5).toInt()
+        return Pair(1, down.coerceAtLeast(1))
     }
 
     private fun sendParamExtValueLocked(connection: MavConnection, name: String, index: Int) {
-        val (valueStr, type) = when (name) {
-            "CAM_ISO" -> Pair(cameraIso.toString(), MavParamExtType.UINT32)
-            "CAM_SHUTTERSPD" -> Pair(formatShutterSpeed(cameraShutterSpdUp, cameraShutterSpdDown), MavParamExtType.REAL32)
-            else -> Pair("", MavParamExtType.CUSTOM)
+        val rawValue = when (name) {
+            "CAM_ISO" -> uint32ToParamValue(cameraIso)
+            "CAM_SHUTTERSPD" -> uint32ToParamValue(cameraShutterSpdUs)
+            else -> ""
         }
         sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, ParamExtValue {
             paramId = name
-            paramValue = valueStr
-            paramType = type.wrap()
+            paramValue = rawValue
+            paramType = MavParamExtType.UINT32.wrap()
             paramCount = CameraDefinition.PARAM_NAMES.size.toUShort()
             paramIndex = index.toUShort()
         })
     }
 
-    private fun formatShutterSpeed(ssUp: Int, ssDown: Int): String {
-        // Encode as seconds: ssUp / ssDown
-        return (ssUp.toFloat() / ssDown.toFloat()).toString()
+    // ── uint32 ↔ param_value helpers ────────────────────────────────────
+    // QGC reads the 128-byte param_value as raw binary bytes, casting them
+    // according to param_type. The mavlink-kotlin library maps char[128] to a
+    // String encoded via UTF-8.  Bytes 0x00–0x7F survive UTF-8 round-tripping;
+    // bytes ≥ 0x80 are re-encoded as multi-byte sequences and corrupt the value.
+    // All current ISO/shutter-speed uint32 values use only the lower 7 bits per
+    // byte (max 8 000 000 µs = 0x7A1200), so they are safe.
+
+    /** Pack a uint32 into a String whose UTF-8 bytes are the LE representation. */
+    private fun uint32ToParamValue(value: Int): String {
+        // ISO-8859-1 preserves every 0x00-0xFF value as a single char.
+        // Subsequent UTF-8 encoding is identity for bytes < 0x80 (our range).
+        val b = ByteArray(4)
+        b[0] = (value and 0xFF).toByte()
+        b[1] = ((value shr 8) and 0xFF).toByte()
+        b[2] = ((value shr 16) and 0xFF).toByte()
+        b[3] = ((value shr 24) and 0xFF).toByte()
+        return String(b, Charsets.ISO_8859_1)
+    }
+
+    /** Decode a uint32 from the raw bytes of the param_value string. */
+    private fun paramValueToUint32(raw: String): Int {
+        // Char values < 256 in ISO-8859-1 map directly to their byte values.
+        val bytes = raw.toByteArray(Charsets.ISO_8859_1)
+        var result = 0
+        for (i in 0 until minOf(bytes.size, 4)) {
+            result = result or ((bytes[i].toInt() and 0xFF) shl (i * 8))
+        }
+        return result
     }
 
     private fun sendParamValueLocked(connection: MavConnection, param: CompatibilityParam, valueOverride: Float? = null) {
