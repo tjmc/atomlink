@@ -266,7 +266,11 @@ class MissionDebugJsonlLogger(baseDir: File) {
         frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == 0x6E -> "remote_id_write_tx"
         frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == 0x73 -> "remote_id_read_tx"
         frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == WaypointProtocol.SUB_PRO_PARAMS -> describeCameraProEvent(frame.payloadBytes)
-        frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == WaypointProtocol.SUB_RECORD_VIDEO -> if (frame.payloadBytes.firstOrNull() == 0x01.toByte()) "record_start_tx" else "record_stop_tx"
+        frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == WaypointProtocol.SUB_RECORD_VIDEO -> when (frame.payloadBytes.firstOrNull()) {
+            null -> "record_toggle_tx"
+            0x01.toByte() -> "record_start_tx"
+            else -> "record_stop_tx"
+        }
         frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == WaypointProtocol.SUB_TAKE_PHOTO -> "take_photo_tx"
         else -> "kframe_tx"
     }

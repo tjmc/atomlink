@@ -281,6 +281,18 @@ object WaypointProtocol {
     fun buildTakePhotoFrame(): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_TAKE_PHOTO, byteArrayOf())
 
+    /**
+     * Stock app direct camera UI path for record-video (u20.a.Q / sub=0x50)
+     * sends an empty payload and relies on camera state/heartbeat to report
+     * whether recording started or stopped.
+     */
+    fun buildToggleRecordVideoFrame(): ByteArray =
+        buildKFrameWithSub(CMD_MEDIA, SUB_RECORD_VIDEO, byteArrayOf())
+
+    /**
+     * Legacy explicit start/stop payload path retained for waypoint/mission
+     * camera actions already used elsewhere in the bridge.
+     */
     fun buildRecordVideoFrame(start: Boolean): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_RECORD_VIDEO, byteArrayOf(if (start) 0x01.toByte() else 0x00.toByte()))
 

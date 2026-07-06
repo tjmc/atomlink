@@ -911,6 +911,58 @@ class MavlinkUdpServer(
                 sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.IMAGE_STOP_CAPTURE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
                 true
             }
+            MavCmd.VIDEO_START_CAPTURE -> {
+                if (cameraMode != CameraMode.VIDEO) {
+                    val potensicMode = potensicModeForCameraMode(CameraMode.VIDEO)
+                    val modeFrame = WaypointProtocol.buildSetCameraModeFrame(
+                        mode = potensicMode.first,
+                        subMode = potensicMode.second,
+                    )
+                    val modeSent = sendPotensicFrame?.invoke(modeFrame, "CAMERA_MODE") == true
+                    if (!modeSent) {
+                        sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_CAPTURE, MavResult.FAILED, CAMERA_COMPONENT_ID)
+                        return true
+                    }
+                    cameraMode = CameraMode.VIDEO
+                    cameraShutterSpdValue = coerceShutterValueForMode(cameraShutterSpdValue, cameraMode)
+                    publishLocalCameraModeLocked(connection)
+                    dispatchWbExposure()
+                }
+                if (cameraVideoStatus == VIDEO_CAPTURE_STATUS_RUNNING) {
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_START_CAPTURE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                    true
+                } else {
+                    val sent = sendPotensicFrame?.invoke(WaypointProtocol.buildToggleRecordVideoFrame(), "VIDEO_START_CAPTURE") == true
+                    sendCommandAckLocked(
+                        connection,
+                        frame.systemId,
+                        frame.componentId,
+                        MavCmd.VIDEO_START_CAPTURE,
+                        if (sent) MavResult.ACCEPTED else MavResult.FAILED,
+                        CAMERA_COMPONENT_ID,
+                    )
+                    true
+                }
+            }
+            MavCmd.VIDEO_STOP_CAPTURE -> {
+                if (cameraVideoStatus != VIDEO_CAPTURE_STATUS_RUNNING) {
+                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.VIDEO_STOP_CAPTURE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraCaptureStatus())
+                    true
+                } else {
+                    val sent = sendPotensicFrame?.invoke(WaypointProtocol.buildToggleRecordVideoFrame(), "VIDEO_STOP_CAPTURE") == true
+                    sendCommandAckLocked(
+                        connection,
+                        frame.systemId,
+                        frame.componentId,
+                        MavCmd.VIDEO_STOP_CAPTURE,
+                        if (sent) MavResult.ACCEPTED else MavResult.FAILED,
+                        CAMERA_COMPONENT_ID,
+                    )
+                    true
+                }
+            }
             MavCmd.SET_CAMERA_ZOOM -> {
                 val zoomType = param1.toInt()
                 val zoomValue = param2
@@ -941,11 +993,7 @@ class MavlinkUdpServer(
                         cameraMode = modeEntry
                         cameraShutterSpdValue = coerceShutterValueForMode(cameraShutterSpdValue, cameraMode)
                         sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
-                        sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
-                        val shutterParamIndex = CameraDefinition.PARAM_INDEX_BY_NAME["CAM_SHUTTERSPD"]
-                        if (shutterParamIndex != null) {
-                            sendParamExtValueLocked(connection, "CAM_SHUTTERSPD", shutterParamIndex)
-                        }
+                        publishLocalCameraModeLocked(connection)
                         dispatchWbExposure()
                     }
                     true
@@ -1899,6 +1947,16 @@ class MavlinkUdpServer(
             sendParamExtValueLocked(connection, name, paramIndex)
         }
         return true
+    }
+
+    private fun publishLocalCameraModeLocked(connection: MavConnection?) {
+        if (connection != null) {
+            sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+            val shutterParamIndex = CameraDefinition.PARAM_INDEX_BY_NAME["CAM_SHUTTERSPD"]
+            if (shutterParamIndex != null) {
+                sendParamExtValueLocked(connection, "CAM_SHUTTERSPD", shutterParamIndex)
+            }
+        }
     }
 
     private fun dispatchWbExposure() {
