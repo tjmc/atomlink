@@ -135,7 +135,7 @@ class MavlinkUdpServer(
         private const val MAVFTP_OPCODE_OPEN_FILE_RO = 4
         private const val MAVFTP_OPCODE_READ = 5
         private const val MAVFTP_OPCODE_TERMINATE_SESSION = 7
-        private const val MAVFTP_OPCODE_ACK = 0
+        private const val MAVFTP_OPCODE_ACK = 128
         private const val MAVFTP_OPCODE_NAK = 129
         private const val MAVFTP_ERROR_UNKNOWN_COMMAND = 7
         private const val MAVFTP_ERROR_FILE_NOT_FOUND = 10
