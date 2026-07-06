@@ -67,7 +67,8 @@ class AoARawFrameJsonlLogger(baseDir: File) {
      */
     fun logTx(rawFrame: ByteArray) {
         // TX frames are already small (commands, heartbeats), log all.
-        writeRecord(direction = "tx", aoaType = null, rawFrame = rawFrame)
+        val aoaType = if (rawFrame.size >= 8) rawFrame[7].toInt() and 0xFF else null
+        writeRecord(direction = "tx", aoaType = aoaType, rawFrame = rawFrame)
     }
 
     fun close() {
