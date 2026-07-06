@@ -7,6 +7,21 @@ just code ideas.
 
 ---
 
+## Closed exploration: live arbitrary gimbal pitch on stock RC
+
+- [x] Bench-probed direct gimbal `0x0306` `pitchControl` values
+  - only `1/2/3` worked (known presets `0 / -90 / -45`)
+  - `4..250` had no observed effect
+- [x] Bench-probed `0x0306` `gimbalReset` sweep
+  - no hidden live arbitrary-pitch action found
+- [x] Bench-tested forced `ch5` injection on stock RC / Mode 2
+  - partial one-way authority only; not reliable bidirectional arbitrary-angle control
+- [x] Decision
+  - keep Android live gimbal support **preset-only** on stock RC
+  - do **not** implement arbitrary-angle live pitch on Android for stock RC unless a new direct command path or RC-suppressed mode is validated
+
+---
+
 ## Highest priority
 
 ### 1. Validate QGC control actions on real hardware
