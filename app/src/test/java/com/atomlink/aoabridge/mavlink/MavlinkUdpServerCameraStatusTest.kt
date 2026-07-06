@@ -83,6 +83,29 @@ class MavlinkUdpServerCameraStatusTest {
     }
 
     @Test
+    fun expiredPendingCameraModeAllowsTelemetryToResync() {
+        val server = MavlinkUdpServer()
+        setField(server, "cameraMode", CameraMode.VIDEO)
+        setField(server, "pendingCameraMode", CameraMode.VIDEO)
+        // Grace period already elapsed — telemetry must be allowed to take over.
+        setField(server, "pendingCameraModeExpiresAtMs", 0L)
+
+        invokeSyncCameraTelemetry(
+            server,
+            CameraModeStatusLite(
+                workModeCode = 1,
+                subModeCode = 0,
+                active = false,
+                sdCardStateCode = 1,
+            ),
+        )
+
+        assertEquals(CameraMode.IMAGE, getField(server, "cameraMode"))
+        assertNull(getField(server, "pendingCameraMode"))
+        assertEquals(0L, getField(server, "pendingCameraModeExpiresAtMs"))
+    }
+
+    @Test
     fun directRecordReplyMarksVideoRunning() {
         val server = MavlinkUdpServer()
 

@@ -2314,11 +2314,19 @@ class MavlinkUdpServer(
                 pendingCameraModeExpiresAtMs = 0L
                 true
             }
+            nowElapsedMs >= pendingCameraModeExpiresAtMs -> {
+                // Pending mode grace period expired without drone confirmation.
+                // Stop pinning MAVLink state and let telemetry re-sync so QGC
+                // does not stay stuck on a mode the drone never adopted.
+                pendingCameraMode = null
+                pendingCameraModeExpiresAtMs = 0L
+                true
+            }
             else -> {
                 // Ignore contradictory telemetry.  The user explicitly chose a mode
                 // via QGC; do not let heartbeat flap it back.  The pending mode stays
-                // until the drone confirms it or the next user-triggered mode change
-                // overwrites it.
+                // until the drone confirms it, the grace period expires, or the next
+                // user-triggered mode change overwrites it.
                 false
             }
         }

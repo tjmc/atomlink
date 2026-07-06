@@ -42,7 +42,7 @@ object CameraDefinition {
 
     private const val XML_STRING = """<?xml version="1.0" encoding="UTF-8"?>
 <mavlinkcamera>
-  <definition version="1">
+  <definition version="2">
     <model>Atom2 Camera</model>
     <vendor>Potensic</vendor>
   </definition>
