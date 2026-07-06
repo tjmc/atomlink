@@ -151,6 +151,11 @@ class MavlinkUdpServer(
             "1/2.5", "1/2", "1/1.67", "1/1.25", "1", "1.3", "1.6", "2", "2.5", "3",
             "3.2", "4", "5", "6", "7", "8",
         )
+        private val SUPPORTED_RECORD_SHUTTER_VALUES = linkedSetOf(
+            "1/6400", "1/5000", "1/4000", "1/3200", "1/2500", "1/2000", "1/1600", "1/1250",
+            "1/1000", "1/800", "1/640", "1/500", "1/400", "1/320", "1/240", "1/200",
+            "1/160", "1/120", "1/100", "1/80", "1/60", "1/50", "1/40", "1/30", "1/24",
+        )
         private val LEGACY_SHUTTER_US_TO_VALUE = mapOf(
             156 to "1/6400",
             200 to "1/5000",
@@ -905,9 +910,25 @@ class MavlinkUdpServer(
                     sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.UNSUPPORTED, CAMERA_COMPONENT_ID)
                     true
                 } else {
-                    cameraMode = modeEntry
-                    sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
-                    sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+                    val potensicMode = potensicModeForCameraMode(modeEntry)
+                    val modeFrame = WaypointProtocol.buildSetCameraModeFrame(
+                        mode = potensicMode.first,
+                        subMode = potensicMode.second,
+                    )
+                    val sent = sendPotensicFrame?.invoke(modeFrame, "CAMERA_MODE") == true
+                    if (!sent) {
+                        sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.FAILED, CAMERA_COMPONENT_ID)
+                    } else {
+                        cameraMode = modeEntry
+                        cameraShutterSpdValue = coerceShutterValueForMode(cameraShutterSpdValue, cameraMode)
+                        sendCommandAckLocked(connection, frame.systemId, frame.componentId, MavCmd.SET_CAMERA_MODE, MavResult.ACCEPTED, CAMERA_COMPONENT_ID)
+                        sendUnsignedV2Locked(connection, SYSTEM_ID, CAMERA_COMPONENT_ID, buildCameraSettings())
+                        val shutterParamIndex = CameraDefinition.PARAM_INDEX_BY_NAME["CAM_SHUTTERSPD"]
+                        if (shutterParamIndex != null) {
+                            sendParamExtValueLocked(connection, "CAM_SHUTTERSPD", shutterParamIndex)
+                        }
+                        dispatchWbExposure()
+                    }
                     true
                 }
             }
@@ -1827,7 +1848,7 @@ class MavlinkUdpServer(
             }
             "CAM_SHUTTERSPD" -> {
                 val shutterValue = canonicalizeShutterValue(valueStr)
-                if (shutterValue != null) {
+                if (shutterValue != null && isShutterSupportedForMode(shutterValue, cameraMode)) {
                     cameraShutterSpdValue = shutterValue
                     dispatchWbExposure()
                 } else {
@@ -1910,6 +1931,37 @@ class MavlinkUdpServer(
         return null
     }
 
+    private fun isShutterSupportedForMode(shutterValue: String, mode: CameraMode): Boolean {
+        return if (mode == CameraMode.VIDEO) {
+            shutterValue in SUPPORTED_RECORD_SHUTTER_VALUES
+        } else {
+            shutterValue in SUPPORTED_SHUTTER_VALUES
+        }
+    }
+
+    private fun coerceShutterValueForMode(shutterValue: String, mode: CameraMode): String {
+        val canonical = canonicalizeShutterValue(shutterValue) ?: return "1/1000"
+        if (isShutterSupportedForMode(canonical, mode)) {
+            return canonical
+        }
+        val candidates = if (mode == CameraMode.VIDEO) SUPPORTED_RECORD_SHUTTER_VALUES else SUPPORTED_SHUTTER_VALUES
+        val currentValue = shutterDownValue(canonical)
+        return candidates.minByOrNull { kotlin.math.abs(shutterDownValue(it) - currentValue) } ?: "1/1000"
+    }
+
+    private fun shutterDownValue(value: String): Double {
+        val parts = value.split('/', limit = 2)
+        return if (parts.size == 1) {
+            1.0 / parts[0].toDouble()
+        } else {
+            parts[1].toDouble()
+        }
+    }
+
+    private fun potensicModeForCameraMode(mode: CameraMode): Pair<Int, Int> = when (mode) {
+        CameraMode.VIDEO -> Pair(WaypointProtocol.CAML_MODE_RECORD, WaypointProtocol.CAML_SUB_SINGLE)
+        CameraMode.IMAGE, CameraMode.IMAGE_SURVEY -> Pair(WaypointProtocol.CAML_MODE_PHOTO, WaypointProtocol.CAML_SUB_SINGLE)
+    }
 
     private fun sendParamExtValueLocked(connection: MavConnection, name: String, index: Int) {
         // Use CUSTOM type with decimal string values — safe UTF-8 round-trip

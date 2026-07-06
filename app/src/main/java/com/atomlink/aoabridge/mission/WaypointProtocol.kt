@@ -13,6 +13,8 @@ object WaypointProtocol {
     // Stock app reads current flight config with cmd=0x0301 sub=0x02 ("获取当前配置",
     // GET current configuration) carrying a 2-byte LE request token (mv5 counter).
     const val SUB_FLIGHT_SETTINGS_GET = 0x02
+    const val SUB_GET_CAMERA_MODE_STATUS = 0x02
+    const val SUB_SET_CAMERA_MODE = 0x03
     const val SUB_WAYPOINT_HEAD = 0x80
     const val SUB_WAYPOINT_DATA = 0x81
     const val SUB_WAYPOINT_CLEAR = 0x84
@@ -172,6 +174,16 @@ object WaypointProtocol {
 
     fun buildCameraTriggerDisableFrame(): ByteArray =
         buildCameraSingleShotFrame()
+
+    /**
+     * Build a set_camera_mode Slink frame (cmd=0x1200, sub=0x03).
+     *
+     * Stock app serializer (`pm5`) sends a 2-byte payload:
+     * - [0] work mode (`x20`): 0=record, 1=photo
+     * - [1] sub mode (`z70` byte): 0=plain record/single photo
+     */
+    fun buildSetCameraModeFrame(mode: Int, subMode: Int): ByteArray =
+        buildKFrameWithSub(CMD_MEDIA, SUB_SET_CAMERA_MODE, byteArrayOf(mode.toByte(), subMode.toByte()))
 
     fun buildMissionClearFrame(): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_WAYPOINT_CLEAR, byteArrayOf())

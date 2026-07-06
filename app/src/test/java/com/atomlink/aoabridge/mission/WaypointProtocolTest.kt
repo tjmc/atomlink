@@ -137,6 +137,21 @@ class WaypointProtocolTest {
     }
 
     @Test
+    fun setCameraModeFrameMatchesStockSerializer() {
+        val photo = WaypointProtocol.buildSetCameraModeFrame(
+            WaypointProtocol.CAML_MODE_PHOTO,
+            WaypointProtocol.CAML_SUB_SINGLE,
+        )
+        val video = WaypointProtocol.buildSetCameraModeFrame(
+            WaypointProtocol.CAML_MODE_RECORD,
+            WaypointProtocol.CAML_SUB_SINGLE,
+        )
+
+        assertEquals("fffd0600001203010016", photo.toHex())
+        assertEquals("fffd0600001203000017", video.toHex())
+    }
+
+    @Test
     fun gimbalPresetFrameMatchesPythonFallbackWireFormat() {
         val level = WaypointProtocol.buildGimbalPresetFrame(1)
         val down90 = WaypointProtocol.buildGimbalPresetFrame(2)
