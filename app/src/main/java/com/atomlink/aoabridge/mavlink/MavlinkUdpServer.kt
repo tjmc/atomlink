@@ -134,6 +134,7 @@ class MavlinkUdpServer(
         private const val CLIENT_TIMEOUT_MS = 10000L
         private const val MAVFTP_OPCODE_OPEN_FILE_RO = 4
         private const val MAVFTP_OPCODE_READ = 5
+        private const val MAVFTP_OPCODE_BURST_READ = 9
         private const val MAVFTP_OPCODE_TERMINATE_SESSION = 7
         private const val MAVFTP_OPCODE_ACK = 128
         private const val MAVFTP_OPCODE_NAK = 129
@@ -1560,20 +1561,22 @@ class MavlinkUdpServer(
                     reply[0] = replySeqLo; reply[1] = replySeqHi
                     reply[2] = session
                     reply[3] = MAVFTP_OPCODE_ACK.toByte()
-                    reply[4] = 4  // size of payload
+                    reply[4] = 4  // size of data payload (4 bytes = uint32 file size)
                     reply[5] = opcode.toByte()  // req_opcode
                     reply[6] = 0; reply[7] = 0
+                    // Offset field (8-11) = 0
+                    // File size goes in DATA field (offset 12-15), not offset field
                     val fileSize = fileData.size
-                    reply[8] = (fileSize and 0xFF).toByte()
-                    reply[9] = ((fileSize ushr 8) and 0xFF).toByte()
-                    reply[10] = ((fileSize ushr 16) and 0xFF).toByte()
-                    reply[11] = ((fileSize ushr 24) and 0xFF).toByte()
+                    reply[12] = (fileSize and 0xFF).toByte()
+                    reply[13] = ((fileSize ushr 8) and 0xFF).toByte()
+                    reply[14] = ((fileSize ushr 16) and 0xFF).toByte()
+                    reply[15] = ((fileSize ushr 24) and 0xFF).toByte()
                     sendMavftpReply(connection, frame, message, reply)
                 } else {
                     sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_FILE_NOT_FOUND)
                 }
             }
-            MAVFTP_OPCODE_READ -> {
+            MAVFTP_OPCODE_READ, MAVFTP_OPCODE_BURST_READ -> {
                 val fileData = mavftpOpenFiles[session]
                 if (fileData == null) {
                     sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_FILE_NOT_FOUND)
