@@ -23,6 +23,7 @@ import com.atomlink.aoabridge.mission.MissionTelemetryLatch
 import com.atomlink.aoabridge.mission.WaypointProtocol
 import com.atomlink.aoabridge.mission.WaypointUploader
 import com.atomlink.aoabridge.remoteid.RemoteIdManager
+import com.atomlink.aoabridge.AoARawFrameJsonlLogger
 import com.atomlink.aoabridge.telemetry.TelemetryObserver
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.video.PhoneVideoController
@@ -87,6 +88,7 @@ class AoABridgeService : Service(), UsbSessionListener {
     private var mavlinkServer: MavlinkUdpServer? = null
     private var mavlinkJsonlLogger: MavlinkJsonlLogger? = null
     private var missionDebugLogger: MissionDebugJsonlLogger? = null
+    private var aoaRawLogger: AoARawFrameJsonlLogger? = null
     private var missionTelemetryLatch: MissionTelemetryLatch? = null
     private var missionProtocolHandler: MissionProtocolHandler? = null
     private var remoteIdManager: RemoteIdManager? = null
@@ -189,6 +191,14 @@ class AoABridgeService : Service(), UsbSessionListener {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to start mission JSONL logger", e)
+                null
+            }
+            aoaRawLogger = try {
+                AoARawFrameJsonlLogger(filesDir).also {
+                    Log.i(TAG, "AoA raw frame logging enabled: ${it.path}")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to start AoA raw frame logger", e)
                 null
             }
             waypointUploader = WaypointUploader(
@@ -339,6 +349,7 @@ class AoABridgeService : Service(), UsbSessionListener {
                             // Video payload — phone owns it, do NOT forward to companion.
                             videoCtrl?.onAoAVideoPayload(frame.payload)
                         } else {
+                            aoaRawLogger?.logRx(frame.type, frame.payload)
                             telemetryObserver?.onAoAFrame(frame.type, frame.payload)
                             // Control/telemetry — forward to companion as before.
                             server.broadcastAoAFrame(frame.rawFrame)
@@ -367,6 +378,7 @@ class AoABridgeService : Service(), UsbSessionListener {
                     val items = txQueue?.drain() ?: continue
                     for (item in items) {
                         val wrapped = server.framing.wrapAoA(item.inner)
+                        aoaRawLogger?.logTx(wrapped)
                         outputStream?.write(wrapped)
                         outputStream?.flush()
                     }
@@ -439,6 +451,8 @@ class AoABridgeService : Service(), UsbSessionListener {
         mavlinkJsonlLogger = null
         try { missionDebugLogger?.close() } catch (_: Exception) {}
         missionDebugLogger = null
+        try { aoaRawLogger?.close() } catch (_: Exception) {}
+        aoaRawLogger = null
         missionTelemetryLatch?.reset()
         missionTelemetryLatch = null
         missionProtocolHandler = null
