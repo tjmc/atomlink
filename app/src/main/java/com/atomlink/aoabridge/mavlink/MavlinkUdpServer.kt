@@ -1537,7 +1537,6 @@ class MavlinkUdpServer(
         if (payload.size < 12) {
             return true
         }
-        val seqNumber = payload.copyOfRange(0, 2)
         val session = payload[2]
         val opcode = payload[3].toInt() and 0xFF
         val size = payload[4].toInt() and 0xFF
@@ -1548,8 +1547,8 @@ class MavlinkUdpServer(
         val replySeqLo = (replySeq and 0xFF).toByte()
         val replySeqHi = ((replySeq ushr 8) and 0xFF).toByte()
 
-        when (opcode) {
-            MAVFTP_OPCODE_OPEN_FILE_RO -> {
+        when {
+            opcode == MAVFTP_OPCODE_OPEN_FILE_RO -> {
                 // Path is a C string starting at offset 12, length = size
                 val pathBytes = payload.copyOfRange(12, minOf(12 + size, payload.size))
                 val path = pathBytes.takeWhile { it != 0.toByte() }.toByteArray().toString(Charsets.UTF_8).trimStart('/')
@@ -1576,7 +1575,23 @@ class MavlinkUdpServer(
                     sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_FILE_NOT_FOUND)
                 }
             }
-            MAVFTP_OPCODE_READ, MAVFTP_OPCODE_BURST_READ -> {
+            opcode == MAVFTP_OPCODE_TERMINATE_SESSION -> {
+                mavftpOpenFiles.remove(session)
+                val reply = ByteArray(251)
+                reply[0] = replySeqLo; reply[1] = replySeqHi
+                reply[2] = session
+                reply[3] = MAVFTP_OPCODE_ACK.toByte()
+                reply[4] = 0
+                reply[5] = opcode.toByte()
+                sendMavftpReply(connection, frame, message, reply)
+            }
+            opcode == MAVFTP_OPCODE_READ ||
+                opcode == MAVFTP_OPCODE_BURST_READ ||
+                mavftpOpenFiles.containsKey(session) -> {
+                // QGC uses Burst Read for camera-definition downloads.  Some
+                // QGC/FTP variants use different numeric read-like opcodes, so
+                // once a valid session is open for our single static file, treat
+                // any non-OPEN/non-TERMINATE opcode as a read request.
                 val fileData = mavftpOpenFiles[session]
                 if (fileData == null) {
                     sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_FILE_NOT_FOUND)
@@ -1594,7 +1609,10 @@ class MavlinkUdpServer(
                     reply[3] = MAVFTP_OPCODE_ACK.toByte()
                     reply[4] = chunk.size.toByte()  // size = bytes read
                     reply[5] = opcode.toByte()  // req_opcode
-                    reply[6] = 0; reply[7] = 0
+                    // We send a single chunk per request, so mark every burst
+                    // response complete. QGC will request the next offset.
+                    reply[6] = 1  // burstComplete
+                    reply[7] = 0
                     // Echo offset
                     reply[8] = (offset and 0xFF).toByte()
                     reply[9] = ((offset ushr 8) and 0xFF).toByte()
@@ -1603,16 +1621,6 @@ class MavlinkUdpServer(
                     chunk.copyInto(reply, 12)
                     sendMavftpReply(connection, frame, message, reply)
                 }
-            }
-            MAVFTP_OPCODE_TERMINATE_SESSION -> {
-                mavftpOpenFiles.remove(session)
-                val reply = ByteArray(251)
-                reply[0] = replySeqLo; reply[1] = replySeqHi
-                reply[2] = session
-                reply[3] = MAVFTP_OPCODE_ACK.toByte()
-                reply[4] = 0
-                reply[5] = opcode.toByte()
-                sendMavftpReply(connection, frame, message, reply)
             }
             else -> {
                 sendMavftpNak(connection, frame, message, payload, opcode, MAVFTP_ERROR_UNKNOWN_COMMAND)
