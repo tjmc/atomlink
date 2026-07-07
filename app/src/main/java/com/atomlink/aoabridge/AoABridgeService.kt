@@ -26,6 +26,7 @@ import com.atomlink.aoabridge.remoteid.RemoteIdManager
 import com.atomlink.aoabridge.AoARawFrameJsonlLogger
 import com.atomlink.aoabridge.telemetry.TelemetryObserver
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
+import com.atomlink.aoabridge.video.DecoderState
 import com.atomlink.aoabridge.video.PhoneVideoController
 import com.atomlink.aoabridge.video.UsbTxQueue
 import java.io.ByteArrayOutputStream
@@ -49,6 +50,17 @@ class AoABridgeService : Service(), UsbSessionListener {
         const val EXTRA_RTSP_URI = "rtsp_uri"
         const val ACTION_TELEMETRY_UPDATE = "com.atomlink.aoabridge.TELEMETRY_UPDATE"
         const val EXTRA_TELEMETRY_TEXT = "telemetry_text"
+        const val ACTION_HUD_UPDATE = "com.atomlink.aoabridge.HUD_UPDATE"
+        const val EXTRA_HUD_BATTERY_PCT = "hud_battery_pct"
+        const val EXTRA_HUD_VOLTAGE = "hud_voltage"
+        const val EXTRA_HUD_GPS_SATS = "hud_gps_sats"
+        const val EXTRA_HUD_ALTITUDE = "hud_altitude"
+        const val EXTRA_HUD_DISTANCE = "hud_distance"
+        const val EXTRA_HUD_HEADING = "hud_heading"
+        const val EXTRA_HUD_FLIGHT_MODE = "hud_flight_mode"
+        const val EXTRA_HUD_DECODER_STATE = "hud_decoder_state"
+        const val EXTRA_HUD_SOURCE_CODEC = "hud_source_codec"
+        const val EXTRA_HUD_RESOLUTION = "hud_resolution"
         @Volatile var latestStatus = "Connect your RC via USB-C, then tap Start"
         @Volatile var latestRtspUri: String? = null
         @Volatile var latestState = "idle"
@@ -56,6 +68,59 @@ class AoABridgeService : Service(), UsbSessionListener {
         @Volatile var latestAccessoryName: String? = null
         @Volatile var latestTelemetryText = "Waiting for local telemetry..."
         @Volatile var isRunning = false
+
+        // Preview surface: set by MainActivity via SurfaceHolder callback.
+        // Held statically so the surface survives service create/destroy races.
+        @Volatile private var pendingPreviewSurface: android.view.Surface? = null
+        @Volatile private var runningInstance: AoABridgeService? = null
+
+        /**
+         * Called from MainActivity when the preview SurfaceView is
+         * created/changed/destroyed. If a video controller is live, the
+         * surface is routed to it immediately; otherwise it is stashed and
+         * picked up when the pipeline starts.
+         */
+        fun setPreviewSurface(surface: android.view.Surface?) {
+            pendingPreviewSurface = surface
+            runningInstance?.videoController?.setPreviewSurface(surface)
+        }
+
+        data class VideoHudSnapshot(
+            val previewActive: Boolean,
+            val decoderState: String?,
+            val codec: String?,
+            val resolution: String?,
+        )
+
+        fun currentVideoHudSnapshot(): VideoHudSnapshot {
+            val stats = runningInstance?.videoController?.fullStats()
+            val decStats = stats?.decoderStats
+            val decoderState = when (decStats?.state) {
+                DecoderState.READY -> "OK"
+                DecoderState.WAITING_FOR_PARAMS -> "WAIT"
+                DecoderState.FAILED -> "ERR"
+                else -> null
+            }
+            val codec = decStats?.sourceCodec?.name
+            val resolution = if (decStats != null && decStats.width > 0 && decStats.height > 0) {
+                "${decStats.width}x${decStats.height}"
+            } else {
+                null
+            }
+            val previewActive = stats?.previewAttached == true && (
+                stats.glFramesRendered > 0 ||
+                    decStats?.state == DecoderState.READY ||
+                    codec != null ||
+                    resolution != null
+                )
+            return VideoHudSnapshot(
+                previewActive = previewActive,
+                decoderState = decoderState,
+                codec = codec,
+                resolution = resolution,
+            )
+        }
+
         private const val TAG = "AoABridgeService"
         private const val SAFETY_FLIGHT_SETTINGS_MIN_RETRY_MS = 2_000L
         private const val FLIGHT_HEARTBEAT_INTERVAL_MS = 100L
@@ -100,6 +165,7 @@ class AoABridgeService : Service(), UsbSessionListener {
     @Volatile private var latestTelemetrySnapshot: TelemetrySnapshotLite? = null
     @Volatile private var latestMavlinkText = "MAVLink UDP: not started"
     @Volatile private var lastSafetyFlightSettingsTxMs = 0L
+    @Volatile private var lastHudBroadcastMs = 0L
     @Volatile private var startupUsbRecoveryAttempts = 0
 
     override fun onCreate() {
@@ -125,6 +191,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         usbSession = UsbAccessorySession(this, this)
         usbSession?.discoverAndRequestPermission()
         isRunning = true
+        runningInstance = this
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -172,6 +239,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         wifiLock = null
         publishStatus("stopped", "Stopped")
         isRunning = false
+        if (runningInstance === this) runningInstance = null
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
@@ -278,7 +346,7 @@ class AoABridgeService : Service(), UsbSessionListener {
                 onStatus = { state, text, rtspUri ->
                     updateNotification(state, text, rtspUri)
                 }
-            )
+            ).also { it.setPreviewSurface(pendingPreviewSurface) }
             server = TcpBridgeServer(this, 8555, AoAFraming(), usbSession!!)
             tcpServer = server
             readerRunning = true
@@ -700,6 +768,7 @@ class AoABridgeService : Service(), UsbSessionListener {
             startupUsbRecoveryAttempts = 0
         }
         publishTelemetryText(composeTelemetryText(snapshot))
+        publishHud(snapshot)
     }
 
     private fun updateMavlinkStatus(text: String) {
@@ -727,6 +796,68 @@ class AoABridgeService : Service(), UsbSessionListener {
         latestTelemetryText = text
         val intent = Intent(ACTION_TELEMETRY_UPDATE).apply {
             putExtra(EXTRA_TELEMETRY_TEXT, text)
+            setPackage(packageName)
+        }
+        sendBroadcast(intent)
+    }
+
+    private fun publishHud(snapshot: TelemetrySnapshotLite?) {
+        // Throttle: broadcast at most once per 200ms to avoid UI jank.
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastHudBroadcastMs < 200L) return
+        lastHudBroadcastMs = now
+
+        val gps = snapshot?.gps
+        val flightState = snapshot?.flightState
+        val decStats = videoController?.fullStats()?.decoderStats
+
+        val intent = Intent(ACTION_HUD_UPDATE).apply {
+            // Battery
+            putExtra(EXTRA_HUD_BATTERY_PCT, gps?.batteryPct ?: -1)
+            putExtra(EXTRA_HUD_VOLTAGE, gps?.voltage ?: -1.0)
+            // GPS
+            putExtra(EXTRA_HUD_GPS_SATS, gps?.satelliteCount ?: -1)
+            // Altitude / distance
+            putExtra(EXTRA_HUD_ALTITUDE, gps?.altitudeM ?: -1.0)
+            putExtra(EXTRA_HUD_DISTANCE, gps?.distFromHomeM ?: -1.0)
+            // Heading
+            putExtra(EXTRA_HUD_HEADING, gps?.headingDeg ?: -1.0)
+            // Flight mode
+            putExtra(
+                EXTRA_HUD_FLIGHT_MODE,
+                if (flightState != null) {
+                    buildList {
+                        if (flightState.waypointMode) add("WP")
+                        if (flightState.returningHome) add("RTL")
+                        if (flightState.landing) add("LAND")
+                        if (flightState.takingOff) add("T/O")
+                        if (flightState.followMode) add("FOLLOW")
+                        if (flightState.orbitMode) add("ORBIT")
+                        if (isEmpty()) add(flightState.attitudeMode)
+                    }.joinToString(" ")
+                } else {
+                    null
+                }
+            )
+            // Decoder state
+            putExtra(
+                EXTRA_HUD_DECODER_STATE,
+                when (decStats?.state) {
+                    DecoderState.READY -> "OK"
+                    DecoderState.WAITING_FOR_PARAMS -> "WAIT"
+                    DecoderState.FAILED -> "ERR"
+                    else -> null
+                }
+            )
+            putExtra(EXTRA_HUD_SOURCE_CODEC, decStats?.sourceCodec?.name)
+            putExtra(
+                EXTRA_HUD_RESOLUTION,
+                if (decStats != null && decStats.width > 0 && decStats.height > 0) {
+                    "${decStats.width}x${decStats.height}"
+                } else {
+                    null
+                }
+            )
             setPackage(packageName)
         }
         sendBroadcast(intent)

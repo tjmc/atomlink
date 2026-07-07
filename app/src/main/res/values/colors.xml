@@ -1,8 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Status colors -->
     <color name="status_idle">#888888</color>
     <color name="status_starting">#FFC107</color>
     <color name="status_connecting">#FF9800</color>
     <color name="status_running">#4CAF50</color>
     <color name="status_error">#F44336</color>
+
+    <!-- Dark theme -->
+    <color name="bg_primary">#1A1A1A</color>
+    <color name="bg_secondary">#2A2A2A</color>
+    <color name="bg_tertiary">#333333</color>
+    <color name="text_primary">#EEEEEE</color>
+    <color name="text_secondary">#AAAAAA</color>
+    <color name="text_accent">#64B5F6</color>
+    <color name="hud_text">#FFFFFF</color>
+    <color name="hud_text_dim">#B0FFFFFF</color>
+    <color name="hud_bg">#80000000</color>
+    <color name="hud_accent_green">#69F0AE</color>
+    <color name="hud_accent_yellow">#FFD54F</color>
+    <color name="hud_accent_red">#FF5252</color>
+    <color name="hud_accent_blue">#448AFF</color>
+    <color name="panel_divider">#444444</color>
+    <color name="badge_bg">#66000000</color>
+    <color name="badge_text">#CCCCCC</color>
+    <color name="button_primary_bg">#401565C0</color>
+    <color name="button_danger_bg">#40C62828</color>
+    <color name="button_primary_stroke">#FF90CAF9</color>
+    <color name="button_danger_stroke">#FFFF8A80</color>
 </resources>

@@ -3,13 +3,19 @@ package com.atomlink.aoabridge.video
 import android.content.Context
 import android.net.wifi.WifiManager
 import android.util.Log
+import android.view.Surface
 
 /**
  * Central owner for the phone-side video pipeline.
  *
- * Full pipeline:
+ * Full pipeline (this branch, video/preview-plus-rtsp):
  *   USB type=0x06 → h12 parser → decoder (H.264/H.265) →
- *   EGL relay → encoder (H.264) → RTSP/RTP → QGC
+ *   EGL relay → { encoder (H.264) → RTSP/RTP → QGC ,
+ *                 in-app SurfaceView preview }
+ *
+ * The GL relay fans out to two EGL window surfaces: the encoder input surface
+ * (for RTSP/RTP forwarding to QGC) and, when available, the app's preview
+ * SurfaceView. RTSP works whether or not a preview surface is attached.
  */
 class PhoneVideoController(
     private val context: Context,
@@ -22,26 +28,26 @@ class PhoneVideoController(
         private const val H12_LONG_INTERVAL_WARN_MS = 150L
         // Official app behavior (confirmed by capture + runtime observation):
         // request IDR only at startup, retrying every ~1s until the stream starts
-        // flowing, then STOP. No IDR during steady streaming, none per-gap. The
-        // steady/aggressive IDR paths forced needless source keyframes and made
-        // tearing worse during motion.
+        // flowing, then STOP. No IDR during steady streaming, none per-gap.
         private const val STARTUP_IDR_INTERVAL_MS = 1000L
         private const val STARTUP_IDR_MAX_ATTEMPTS = 15
         // Reader-thread stall threshold: onAoAVideoPayload runs on the USB reader
         // thread, so time spent here directly gates USB RX. Warn above this.
         private const val RX_HANDLER_WARN_MS = 40L
         // Recovery keyframe: after a source gap, once the stream resumes cleanly
-        // for this many consecutive frames (so the decoded surface is clean, not
-        // mid-corruption), force ONE encoder sync frame so QGC gets a clean
-        // recovery point instead of waiting up to the encoder GOP (~1s). Keying
-        // off "N clean frames" avoids the broken h12 keyframe flag (offset 11).
+        // for this many consecutive frames, force ONE encoder sync frame so QGC
+        // gets a clean recovery point instead of waiting for the periodic GOP.
         private const val SYNC_RECOVERY_CLEAN_FRAMES = 3
         private const val SYNC_RECOVERY_MIN_INTERVAL_MS = 500L
     }
 
+    // Guards decoderController + pipelineReady mutations across the UI
+    // thread (setPreviewSurface) and USB reader thread (onH12Frame) so we
+    // can't accidentally build two MediaCodec instances or race init vs stop.
+    private val pipelineLock = Any()
+
     @Volatile private var started = false
-    @Volatile private var pipelineReady = false  // true after encoder+relay initialized
-    @Volatile private var pipelineInitInProgress = false
+    @Volatile private var pipelineReady = false
     @Volatile private var pipelineInitFailed = false
 
     // ── Sub-components ──
@@ -51,6 +57,10 @@ class PhoneVideoController(
     private var glRelay: GlFrameRelay? = null
     private var encoderController: EncoderController? = null
     private var rtspServer: RtspServer? = null
+
+    // Preview surface from MainActivity's SurfaceView. Optional — the RTSP
+    // path works even if no preview is ever attached.
+    @Volatile private var previewSurface: Surface? = null
 
     // Dimensions from first h12 frame (used for deferred init).
     @Volatile private var streamWidth = 0
@@ -67,15 +77,13 @@ class PhoneVideoController(
     @Volatile private var h12LongInterFrameGaps = 0L
     @Volatile private var sourceIdrRequests = 0L
 
-    // ── Recovery keyframe (transcode-specific: force encoder IDR after loss) ──
+    // ── Recovery keyframe (transcode-specific) ──
     @Volatile private var pendingSyncAfterGap = false
     @Volatile private var cleanFramesSinceGap = 0
     @Volatile private var lastRecoverySyncMs = 0L
     @Volatile private var recoverySyncRequests = 0L
 
     // ── USB RX-side health (reader thread) ──
-    // Distinguishes "drone didn't send" (large inter-call gap, small handler time)
-    // from "we blocked RX" (large handler time).
     @Volatile private var lastRxCallAtNs = 0L
     @Volatile private var rxCalls = 0L
     @Volatile private var rxMaxInterCallGapMs = 0L
@@ -87,8 +95,22 @@ class PhoneVideoController(
     @Volatile private var idrLoopRunning = false
 
     /**
-     * Start the video pipeline.
-     * Called when the USB accessory is opened.
+     * Set/replace/clear the preview Surface from the UI.
+     *
+     * The surface is routed into the GL relay. If the pipeline isn't up yet,
+     * it will be picked up as soon as initPipeline() runs.
+     */
+    fun setPreviewSurface(surface: Surface?) {
+        synchronized(pipelineLock) {
+            val prev = previewSurface
+            previewSurface = surface
+            Log.i(TAG, "setPreviewSurface: prev=${prev != null} new=${surface != null}")
+            glRelay?.setPreviewSurface(surface)
+        }
+    }
+
+    /**
+     * Start the video pipeline. Called when the USB accessory is opened.
      */
     fun start() {
         if (started) {
@@ -114,7 +136,7 @@ class PhoneVideoController(
         rxMaxInterCallGapMs = 0L
         rxMaxHandlerMs = 0L
         rxLongHandlerEvents = 0L
-        Log.i(TAG, "Video controller starting")
+        Log.i(TAG, "Video controller starting (preview + RTSP)")
         onStatus("video_starting", "Video pipeline starting", null)
 
         // 1. Initialize h12 parser.
@@ -131,12 +153,11 @@ class PhoneVideoController(
         // 3. Decoder controller is NOT started yet — wait for first h12 frame
         //    to get actual stream dimensions before creating encoder + GL relay.
 
-        // 4. Bootstrap preview — request H.265 source; phone transcodes to H.264 for RTSP.
+        // 4. Bootstrap preview — request H.264 source; phone decodes + re-encodes to H.264 for RTSP.
         bootstrapper = PreviewBootstrapper(txQueue)
-        bootstrapper?.bootstrap(preferH265 = true)
+        bootstrapper?.bootstrap(preferH265 = false)
 
-        // Retry IDR until the stream starts flowing (handles a lost bootstrap
-        // IDR), then stop — exactly like the official app's startup loop.
+        // Retry IDR until the stream starts flowing, then stop.
         startStartupIdrLoop()
 
         Log.i(TAG, "Video controller started, waiting for stream dimensions")
@@ -145,53 +166,46 @@ class PhoneVideoController(
 
     /**
      * Stop the video pipeline and release resources.
-     * Called on accessory disconnect or bridge shutdown.
      */
     fun stop() {
         if (!started) return
         started = false
-        pipelineReady = false
-        pipelineInitInProgress = false
-        pipelineInitFailed = false
-        streamWidth = 0
-        streamHeight = 0
-        lastH12Sequence = -1
-        lastH12FrameAtNs = 0L
         Log.i(TAG, "Video controller stopping")
-
         stopStartupIdrLoop()
+        synchronized(pipelineLock) {
+            pipelineReady = false
+            pipelineInitFailed = false
+            streamWidth = 0
+            streamHeight = 0
+            lastH12Sequence = -1
+            lastH12FrameAtNs = 0L
 
-        // Stop in reverse order of creation.
-        decoderController?.stop()
-        decoderController = null
+            // Stop in reverse order of creation.
+            decoderController?.stop()
+            decoderController = null
 
-        glRelay?.stop()
-        glRelay = null
+            glRelay?.stop()
+            glRelay = null
 
-        encoderController?.stop()
-        encoderController = null
+            encoderController?.stop()
+            encoderController = null
 
-        rtspServer?.stop()
-        rtspServer = null
+            rtspServer?.stop()
+            rtspServer = null
 
-        h12Assembler?.reset()
-        h12Assembler = null
-        bootstrapper = null
-
+            h12Assembler?.reset()
+            h12Assembler = null
+            bootstrapper = null
+        }
         onStatus("video_stopped", "Video pipeline stopped", null)
     }
 
     /**
      * Feed an AoA type=0x06 video payload into the pipeline.
-     * Called from the USB reader loop.
      */
     fun onAoAVideoPayload(payload: ByteArray) {
         if (!started) return
 
-        // RX-side health: this runs synchronously on the USB reader thread
-        // (h12 parse → decoder queue). A large gap since the previous call with a
-        // small handler time means the source/USB isn't delivering; a large
-        // handler time means we are stalling the reader thread and can drop RX.
         val enterNs = System.nanoTime()
         if (lastRxCallAtNs != 0L) {
             val gapMs = (enterNs - lastRxCallAtNs) / 1_000_000L
@@ -245,6 +259,8 @@ class PhoneVideoController(
                 "encoder_keyframes=${encs?.keyframesEmitted ?: 0} " +
                 "encoder_latency_avg_ms=$encAvgMs " +
                 "encoder_latency_max_ms=$encMaxMs " +
+                "gl_frames=${glRelay?.framesRendered ?: 0L} " +
+                "preview_attached=${previewSurface != null} " +
                 "usbq_depth=${txQueue.size} " +
                 "usbq_dropped=${txQueue.dropped} " +
                 "wifi_rssi_dbm=${wifi.rssiDbm ?: -127} " +
@@ -261,41 +277,37 @@ class PhoneVideoController(
     private fun onH12Frame(frame: H12Frame) {
         recordInputFrame(frame)
 
-        // Deferred pipeline initialization on first frame with dimensions.
-        if (!pipelineReady && !pipelineInitInProgress && !pipelineInitFailed && frame.width > 0 && frame.height > 0) {
-            pipelineInitInProgress = true
+        // Capture dimensions on first valid frame.
+        if (streamWidth == 0 && frame.width > 0 && frame.height > 0) {
             streamWidth = frame.width
             streamHeight = frame.height
-            Log.i(TAG, "Stream dimensions: ${frame.width}x${frame.height}, initializing pipeline")
-            val ok = try {
-                initPipeline(frame.width, frame.height)
-            } finally {
-                pipelineInitInProgress = false
-            }
-            if (!ok) {
-                pipelineInitFailed = true
-                Log.e(TAG, "Pipeline initialization failed")
-                onStatus("video_error", "Pipeline init failed (${frame.width}x${frame.height})", null)
-                return
-            }
-            pipelineReady = true
-            val phoneIp = getPhoneIpAddress()
-            val rtspUri = "rtsp://$phoneIp:8554/atom2"
-            Log.i(TAG, "Video pipeline ready: $rtspUri")
-            onStatus("video_streaming", "RTSP: $rtspUri", rtspUri)
+            Log.i(TAG, "Stream dimensions detected: ${frame.width}x${frame.height}")
         }
 
-        // Feed to decoder controller's input queue.
+        // Deferred pipeline init: needs dimensions. Guarded by pipelineLock
+        // to avoid racing setPreviewSurface() on the UI thread.
+        if (!pipelineReady && !pipelineInitFailed &&
+            streamWidth > 0 && streamHeight > 0) {
+            synchronized(pipelineLock) {
+                if (!pipelineReady && !pipelineInitFailed) {
+                    initPipelineLocked()
+                }
+            }
+        }
+
         decoderController?.queueFrame(frame)
     }
 
-    /**
-     * Initialize encoder + GL relay + decoder with [width]x[height].
-     */
-    private fun initPipeline(width: Int, height: Int): Boolean {
+    /** Must be called while holding [pipelineLock]. */
+    private fun initPipelineLocked() {
+        if (pipelineReady) return
+        if (streamWidth <= 0 || streamHeight <= 0) return
+
         // Ensure even dimensions for encoder.
-        val w = if (width % 2 == 0) width else width - 1
-        val h = if (height % 2 == 0) height else height - 1
+        val w = if (streamWidth % 2 == 0) streamWidth else streamWidth - 1
+        val h = if (streamHeight % 2 == 0) streamHeight else streamHeight - 1
+
+        Log.i(TAG, "Initializing pipeline: ${w}x${h}")
 
         // Clean up any partial prior state before init.
         decoderController?.stop()
@@ -305,7 +317,7 @@ class PhoneVideoController(
         encoderController?.stop()
         encoderController = null
 
-        // Initialize encoder (creates input surface for GL relay).
+        // 1. Encoder (owns the H.264 input Surface).
         encoderController = EncoderController(
             width = w,
             height = h,
@@ -318,34 +330,55 @@ class PhoneVideoController(
             Log.e(TAG, "Encoder failed to start")
             encoderController?.stop()
             encoderController = null
-            return false
+            pipelineInitFailed = true
+            onStatus("video_error", "Encoder init failed (${w}x${h})", null)
+            return
         }
 
-        // Initialize GL relay (decoder output → encoder input).
-        glRelay = GlFrameRelay(w, h)
-        val decoderSurface = glRelay?.start(encoderSurface)
+        // 2. GL relay: decoder Surface → { encoder input surface, preview surface }.
+        val relay = GlFrameRelay(w, h)
+        val decoderSurface = relay.start(encoderSurface)
         if (decoderSurface == null) {
             Log.e(TAG, "GL relay failed to start")
-            glRelay?.stop()
+            relay.stop()
+            encoderController?.stop()
+            encoderController = null
+            pipelineInitFailed = true
+            onStatus("video_error", "GL relay init failed (${w}x${h})", null)
+            return
+        }
+        glRelay = relay
+        // Hand any pre-attached preview surface to the relay immediately.
+        previewSurface?.let { relay.setPreviewSurface(it) }
+
+        // 3. Decoder.
+        val dec = DecoderController(outputSurface = decoderSurface)
+        try {
+            dec.start()
+        } catch (e: Exception) {
+            Log.e(TAG, "Decoder init failed", e)
+            relay.stop()
             glRelay = null
             encoderController?.stop()
             encoderController = null
-            return false
+            pipelineInitFailed = true
+            onStatus("video_error", "Decoder init failed (${w}x${h})", null)
+            return
         }
+        decoderController = dec
 
-        // Initialize decoder controller.
-        decoderController = DecoderController(outputSurface = decoderSurface)
-        decoderController?.start()
-
-        // Wire RTSP server to encoder for SDP + sync-frame.
+        // Wire RTSP server to encoder for SDP + sync-frame requests.
         rtspServer?.setEncoder(encoderController!!)
 
-        Log.i(TAG, "Pipeline initialized: ${w}x${h}")
-        return true
+        pipelineReady = true
+        val rtspUri = getRtspUri()
+        Log.i(TAG, "Video pipeline ready: $rtspUri (preview_attached=${previewSurface != null})")
+        onStatus("video_streaming", "RTSP: $rtspUri", rtspUri)
     }
 
     /**
-     * Return the RTSP URI for clients to connect to.
+     * Return the RTSP URI for clients to connect to. Never null: even before
+     * the pipeline is up we can report the URI QGC will use once RTSP starts.
      */
     fun getRtspUri(): String {
         val phoneIp = getPhoneIpAddress()
@@ -360,35 +393,48 @@ class PhoneVideoController(
             }
             if (intervalMs >= H12_LONG_INTERVAL_WARN_MS) {
                 h12LongInterFrameGaps++
-                // Diagnostics only — no IDR here. The official app does not
-                // request an IDR per interval spike (IDR is startup-only).
                 Log.w(TAG, "H12 input interval spike: ${intervalMs}ms seq=${frame.sequence} intra=${frame.intraFlag}")
             }
         }
         if (lastH12Sequence >= 0) {
-            val gap = if (frame.sequence >= lastH12Sequence) {
-                frame.sequence - lastH12Sequence - 1
-            } else {
-                (65536 - lastH12Sequence) + frame.sequence - 1
-            }
-            if (gap > 0) {
-                h12SequenceGapEvents++
-                h12FramesMissingEstimate += gap.toLong()
-                // No source IDR (official app is startup-only). Instead, arm a
-                // recovery sync-frame: once the stream resumes cleanly we force
-                // our H264 encoder to emit a keyframe so QGC recovers fast
-                // (transcode-specific — see LOCAL_QGC_VIDEO_CPU_HANDOFF.md).
-                Log.w(TAG, "H12 sequence gap: last=$lastH12Sequence current=${frame.sequence} missing=$gap intra=${frame.intraFlag}")
-                pendingSyncAfterGap = true
-                cleanFramesSinceGap = 0
-            } else if (pendingSyncAfterGap) {
-                // gap == 0: stream is flowing again. Wait a few clean frames so
-                // the decoded surface is clean before forcing the keyframe,
-                // otherwise we'd re-encode corruption into a "clean" IDR.
-                cleanFramesSinceGap++
-                if (cleanFramesSinceGap >= SYNC_RECOVERY_CLEAN_FRAMES) {
-                    pendingSyncAfterGap = false
-                    requestRecoverySyncFrame()
+            val diff = frame.sequence - lastH12Sequence
+            // Only treat a backward jump as a 16-bit wrap-around when we're
+            // near the top of the range on the previous frame and near the
+            // bottom on the current one. Anything else is a source-side
+            // reset/reorder, not 65k missing frames.
+            val wrapForward = (lastH12Sequence >= 0xF000) && (frame.sequence <= 0x0FFF)
+            when {
+                diff > 1 -> {
+                    val gap = diff - 1
+                    h12SequenceGapEvents++
+                    h12FramesMissingEstimate += gap.toLong()
+                    Log.w(TAG, "H12 sequence gap: last=$lastH12Sequence current=${frame.sequence} missing=$gap intra=${frame.intraFlag}")
+                    pendingSyncAfterGap = true
+                    cleanFramesSinceGap = 0
+                }
+                diff < 0 && wrapForward -> {
+                    val gap = (0x10000 - lastH12Sequence) + frame.sequence - 1
+                    if (gap > 0) {
+                        h12SequenceGapEvents++
+                        h12FramesMissingEstimate += gap.toLong()
+                        Log.w(TAG, "H12 sequence wrap: last=$lastH12Sequence current=${frame.sequence} missing=$gap intra=${frame.intraFlag}")
+                        pendingSyncAfterGap = true
+                        cleanFramesSinceGap = 0
+                    }
+                }
+                diff < 0 -> {
+                    // Backward jump within range (source reset / reorder). Not
+                    // a wrap; not real loss. Log for visibility, do not add.
+                    Log.w(TAG, "H12 sequence reset: last=$lastH12Sequence current=${frame.sequence} (backward jump, not counted as missing)")
+                }
+                diff == 1 -> {
+                    if (pendingSyncAfterGap) {
+                        cleanFramesSinceGap++
+                        if (cleanFramesSinceGap >= SYNC_RECOVERY_CLEAN_FRAMES) {
+                            pendingSyncAfterGap = false
+                            requestRecoverySyncFrame()
+                        }
+                    }
                 }
             }
         }
@@ -398,8 +444,7 @@ class PhoneVideoController(
 
     /**
      * Force the H264 encoder to emit a keyframe after source loss has subsided,
-     * throttled so a burst of gaps can't spam sync-frame requests. Gives QGC a
-     * clean recovery point instead of waiting for the periodic encoder GOP.
+     * throttled so a burst of gaps can't spam sync-frame requests.
      */
     private fun requestRecoverySyncFrame() {
         if (!pipelineReady) return
@@ -411,16 +456,6 @@ class PhoneVideoController(
         Log.i(TAG, "Recovery keyframe requested after source gap")
     }
 
-    /**
-     * Start the startup source-IDR retry loop.
-     *
-     * Mirrors the official app's `VideoFragment.requestIdrJob`: request IDR
-     * every ~1s ONLY until the stream starts flowing (first h12 frame parsed),
-     * then stop. The official app sends no IDR during steady streaming
-     * (confirmed: 0 IDR across an 89s capture, and none observed at runtime
-     * except at first connect). Bounded by [STARTUP_IDR_MAX_ATTEMPTS] so a
-     * never-flowing stream can't spam IDR requests.
-     */
     private fun startStartupIdrLoop() {
         if (idrLoopRunning) return
         idrLoopRunning = true
@@ -434,7 +469,6 @@ class PhoneVideoController(
                     Thread.currentThread().interrupt()
                     break
                 }
-                // Stream started flowing — stop for good (no steady-state IDR).
                 if (!idrLoopRunning || !started || lastH12Sequence >= 0) break
                 attempts++
                 if (bootstrapper?.requestIdr(source = "video_idr_startup") == true) {
@@ -460,9 +494,6 @@ class PhoneVideoController(
         val linkSpeedMbps: Int?,
     )
 
-    /**
-     * Get the phone's current WiFi IP address.
-     */
     private fun getPhoneIpAddress(): String {
         return try {
             val wm = context.applicationContext.getSystemService(WifiManager::class.java)
@@ -503,6 +534,7 @@ class PhoneVideoController(
         val decoderStats: DecoderController.Stats?,
         val encoderStats: EncoderController.Stats?,
         val glFramesRendered: Long,
+        val previewAttached: Boolean,
         val rtspUri: String,
     )
 
@@ -513,6 +545,7 @@ class PhoneVideoController(
             decoderStats = decoderController?.stats(),
             encoderStats = encoderController?.stats(),
             glFramesRendered = glRelay?.framesRendered ?: 0L,
+            previewAttached = previewSurface != null,
             rtspUri = getRtspUri(),
         )
     }

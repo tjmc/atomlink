@@ -61,7 +61,15 @@ class GlFrameRelay(
     // EGL state.
     private var eglDisplay: EGLDisplay? = null
     private var eglContext: EGLContext? = null
+    private var eglConfig: EGLConfig? = null
     private var eglSurface: EGLSurface? = null
+
+    // Optional secondary EGL window surface for in-app preview (SurfaceView).
+    // Owned entirely by the render thread — never touched from other threads.
+    private var previewEglSurface: EGLSurface? = null
+    private var previewSurfaceCurrent: Surface? = null  // render-thread-only view
+    @Volatile private var previewSurfacePending: Surface? = null
+    @Volatile private var previewSurfaceDirty = false   // set when pending != current
 
     // SurfaceTexture for decoder output.
     private var surfaceTexture: SurfaceTexture? = null
@@ -133,7 +141,7 @@ class GlFrameRelay(
                 ) || numConfigs[0] <= 0 || configs[0] == null) {
                 throw RuntimeException("eglChooseConfig failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
             }
-            val eglConfig = configs[0]!!
+            eglConfig = configs[0]!!
 
             // Create EGL context (OpenGL ES 2.0).
             val ctxAttrs = intArrayOf(
@@ -141,7 +149,7 @@ class GlFrameRelay(
                 EGL14.EGL_NONE, 0,
             )
             eglContext = EGL14.eglCreateContext(
-                eglDisplay!!, eglConfig, EGL14.EGL_NO_CONTEXT,
+                eglDisplay!!, eglConfig!!, EGL14.EGL_NO_CONTEXT,
                 ctxAttrs, 0
             )
             if (eglContext == null || eglContext == EGL14.EGL_NO_CONTEXT) {
@@ -155,7 +163,7 @@ class GlFrameRelay(
                 EGL14.EGL_NONE, 0,
             )
             val tempSurface = EGL14.eglCreatePbufferSurface(
-                eglDisplay!!, eglConfig, tempSurfAttrs, 0
+                eglDisplay!!, eglConfig!!, tempSurfAttrs, 0
             )
             if (tempSurface == null || tempSurface == EGL14.EGL_NO_SURFACE) {
                 throw RuntimeException("eglCreatePbufferSurface failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
@@ -197,7 +205,7 @@ class GlFrameRelay(
             )
 
             eglSurface = EGL14.eglCreateWindowSurface(
-                eglDisplay!!, eglConfig, encoderSurface, surfAttrs, 0
+                eglDisplay!!, eglConfig!!, encoderSurface, surfAttrs, 0
             )
 
             if (eglSurface == null || eglSurface == EGL14.EGL_NO_SURFACE) {
@@ -236,6 +244,16 @@ class GlFrameRelay(
         }
     }
 
+    /**
+     * Attach/detach an in-app preview SurfaceView surface. May be called from
+     * any thread; the render thread picks the change up on the next tick and
+     * creates or destroys a secondary EGL window surface accordingly.
+     */
+    fun setPreviewSurface(surface: Surface?) {
+        previewSurfacePending = surface
+        previewSurfaceDirty = true
+    }
+
     /** Stop the relay and release all resources. */
     fun stop() {
         running = false
@@ -244,6 +262,9 @@ class GlFrameRelay(
 
         if (eglDisplay != null && eglDisplay != EGL14.EGL_NO_DISPLAY) {
             EGL14.eglMakeCurrent(eglDisplay!!, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            if (previewEglSurface != null && previewEglSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(eglDisplay!!, previewEglSurface!!)
+            }
             if (eglSurface != null && eglSurface != EGL14.EGL_NO_SURFACE) {
                 EGL14.eglDestroySurface(eglDisplay!!, eglSurface!!)
             }
@@ -259,8 +280,14 @@ class GlFrameRelay(
         surfaceTexture = null
         inputSurface = null
 
+        previewEglSurface = null
+        previewSurfaceCurrent = null
+        previewSurfacePending = null
+        previewSurfaceDirty = false
+
         eglDisplay = null
         eglContext = null
+        eglConfig = null
         eglSurface = null
 
         // Avoid issuing GL deletes on a thread without a current context.
@@ -358,24 +385,88 @@ class GlFrameRelay(
                 }
                 frameAvailable = false
 
+                // Apply pending preview-surface change before rendering.
+                if (previewSurfaceDirty) {
+                    previewSurfaceDirty = false
+                    val next = previewSurfacePending
+                    if (next !== previewSurfaceCurrent) {
+                        // Tear down old preview EGL surface, if any.
+                        if (previewEglSurface != null && previewEglSurface != EGL14.EGL_NO_SURFACE) {
+                            EGL14.eglMakeCurrent(
+                                eglDisplay!!, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, eglContext!!
+                            )
+                            EGL14.eglDestroySurface(eglDisplay!!, previewEglSurface!!)
+                            previewEglSurface = null
+                            // Restore encoder EGL surface as current.
+                            EGL14.eglMakeCurrent(eglDisplay!!, eglSurface!!, eglSurface!!, eglContext!!)
+                        }
+                        previewSurfaceCurrent = next
+                        if (next != null && next.isValid && eglConfig != null) {
+                            try {
+                                val previewAttrs = intArrayOf(EGL14.EGL_NONE)
+                                previewEglSurface = EGL14.eglCreateWindowSurface(
+                                    eglDisplay!!, eglConfig!!, next, previewAttrs, 0
+                                )
+                                if (previewEglSurface == null || previewEglSurface == EGL14.EGL_NO_SURFACE) {
+                                    Log.w(TAG, "Preview eglCreateWindowSurface failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+                                    previewEglSurface = null
+                                } else {
+                                    Log.i(TAG, "Preview EGL surface attached")
+                                }
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Preview EGL attach failed", e)
+                                previewEglSurface = null
+                            }
+                        } else if (next == null) {
+                            Log.i(TAG, "Preview EGL surface detached")
+                        }
+                    }
+                }
+
                 try {
                     surfaceTexture?.updateTexImage()
                     surfaceTexture?.getTransformMatrix(texMatrix)
-                    GLES20.glUniformMatrix4fv(uTexMatrixHandle, 1, false, texMatrix, 0)
                     var timestamp = surfaceTexture?.timestamp ?: 0
                     if (timestamp == 0L) {
                         timestamp = System.nanoTime()
                     }
 
+                    // ── Draw #1: encoder input surface (RTSP path) ──
+                    if (!EGL14.eglMakeCurrent(eglDisplay!!, eglSurface!!, eglSurface!!, eglContext!!)) {
+                        Log.w(TAG, "eglMakeCurrent(encoder) failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+                    }
+                    GLES20.glUniformMatrix4fv(uTexMatrixHandle, 1, false, texMatrix, 0)
                     GLES20.glViewport(0, 0, outputWidth, outputHeight)
                     GLES20.glUseProgram(program)
                     GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
                     GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, surfaceTextureId)
                     GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                     GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
                     EGLExt.eglPresentationTimeANDROID(eglDisplay!!, eglSurface!!, timestamp)
                     EGL14.eglSwapBuffers(eglDisplay!!, eglSurface!!)
+
+                    // ── Draw #2: in-app preview surface (optional) ──
+                    val preview = previewEglSurface
+                    if (preview != null && preview != EGL14.EGL_NO_SURFACE) {
+                        if (EGL14.eglMakeCurrent(eglDisplay!!, preview, preview, eglContext!!)) {
+                            val pw = IntArray(1)
+                            val ph = IntArray(1)
+                            EGL14.eglQuerySurface(eglDisplay!!, preview, EGL14.EGL_WIDTH, pw, 0)
+                            EGL14.eglQuerySurface(eglDisplay!!, preview, EGL14.EGL_HEIGHT, ph, 0)
+                            val vw = if (pw[0] > 0) pw[0] else outputWidth
+                            val vh = if (ph[0] > 0) ph[0] else outputHeight
+                            GLES20.glViewport(0, 0, vw, vh)
+                            GLES20.glUseProgram(program)
+                            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, surfaceTextureId)
+                            GLES20.glUniformMatrix4fv(uTexMatrixHandle, 1, false, texMatrix, 0)
+                            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                            EGL14.eglSwapBuffers(eglDisplay!!, preview)
+                        } else {
+                            Log.w(TAG, "eglMakeCurrent(preview) failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+                        }
+                    }
 
                     framesRendered++
                 } catch (e: Exception) {
