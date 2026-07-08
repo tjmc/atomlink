@@ -29,6 +29,7 @@ class RtspServer(
     private val port: Int = 8554,
     private val onAccessUnit: (EncodedAccessUnit) -> Unit,
     private val onClientCountChanged: (Int) -> Unit = {},
+    private var onKeyframeRequested: () -> Unit = {},
 ) {
 
     companion object {
@@ -46,11 +47,33 @@ class RtspServer(
     // Encoder reference for SDP + sync-frame.
     private var encoderController: EncoderController? = null
 
+    // Passthrough reference for SDP (source SPS/PPS, no sync-frame control).
+    @Volatile private var passthroughController: H264PassthroughController? = null
+
     /**
      * Set the encoder controller for SDP generation and sync-frame requests.
      */
     fun setEncoder(encoder: EncoderController) {
         encoderController = encoder
+        // Clear passthrough when encoder is set (transcode mode).
+        passthroughController = null
+    }
+
+    /**
+     * Set the passthrough controller for SDP generation when using H.264 passthrough.
+     * Clears the encoder reference.
+     */
+    fun setPassthrough(passthrough: H264PassthroughController) {
+        passthroughController = passthrough
+        encoderController = null
+    }
+
+    /**
+     * Set a callback to request a source keyframe (IDR) from the drone.
+     * Used in passthrough mode when QGC sends PLAY.
+     */
+    fun setKeyframeRequester(callback: () -> Unit) {
+        onKeyframeRequested = callback
     }
 
     /**
@@ -183,9 +206,15 @@ class RtspServer(
                     "PLAY" -> {
                         sessionActive = handlePlay(writer, sessionId, headers, cseq)
                         if (sessionActive) {
-                            // Trigger local sync-frame for deterministic client join.
-                            encoderController?.requestSyncFrame()
-                            Log.d(TAG, "PLAY: sync frame requested")
+                            // Trigger encoder sync-frame for deterministic client join.
+                            if (encoderController != null) {
+                                encoderController?.requestSyncFrame()
+                                Log.d(TAG, "PLAY: encoder sync frame requested")
+                            } else {
+                                // Passthrough mode: request source IDR from drone.
+                                onKeyframeRequested()
+                                Log.d(TAG, "PLAY: source keyframe requested")
+                            }
                         }
                     }
                     "TEARDOWN" -> {
@@ -331,14 +360,19 @@ class RtspServer(
 
     /**
      * Build H.264 SDP for the DESCRIBE response.
+     *
+     * Prefers passthrough SPS/PPS (source codec params) over encoder SPS/PPS
+     * (re-encoded params) when passthrough mode is active.
      */
     private fun buildSdp(): String {
-        val encoder = encoderController
-        val sps = encoder?.getSps()
-        val pps = encoder?.getPps()
+        // Prefer passthrough source params, fall back to encoder params.
+        val pt = passthroughController
+        val enc = encoderController
+        val sps = pt?.getSps() ?: enc?.getSps()
+        val pps = pt?.getPps() ?: enc?.getPps()
         val spsB64 = sps?.let { encodeBase64(it) }
         val ppsB64 = pps?.let { encodeBase64(it) }
-        val profileLevelId = encoder?.getProfileLevelId() ?: "42001E"
+        val profileLevelId = pt?.getProfileLevelId() ?: enc?.getProfileLevelId() ?: "42001E"
         val fmtp = if (spsB64 != null && ppsB64 != null) {
             "a=fmtp:96 packetization-mode=1;sprop-parameter-sets=$spsB64,$ppsB64;profile-level-id=$profileLevelId"
         } else {

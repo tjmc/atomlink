@@ -8,14 +8,19 @@ import android.view.Surface
 /**
  * Central owner for the phone-side video pipeline.
  *
- * Full pipeline (this branch, video/preview-plus-rtsp):
+ * Two pipeline modes:
+ *
+ * **Passthrough** (source = H.264):
+ *   USB type=0x06 → h12 parser → H264PassthroughController → RTP → QGC
+ *   No decode/re-encode. Eliminates transcode latency and quality loss.
+ *
+ * **Transcode** (source = H.265, or fallback):
  *   USB type=0x06 → h12 parser → decoder (H.264/H.265) →
  *   EGL relay → { encoder (H.264) → RTSP/RTP → QGC ,
  *                 in-app SurfaceView preview }
  *
- * The GL relay fans out to two EGL window surfaces: the encoder input surface
- * (for RTSP/RTP forwarding to QGC) and, when available, the app's preview
- * SurfaceView. RTSP works whether or not a preview surface is attached.
+ * The decoder + GL relay path always runs for in-app preview. In passthrough
+ * mode, RTSP uses the source H.264 directly instead of the re-encoded stream.
  */
 class PhoneVideoController(
     private val context: Context,
@@ -41,6 +46,21 @@ class PhoneVideoController(
         private const val SYNC_RECOVERY_MIN_INTERVAL_MS = 500L
     }
 
+    /**
+     * Video pipeline mode.
+     *
+     * PASSTHROUGH (H.264 source only): forward source H.264 NAL units directly
+     * to RTP without decode/re-encode. Eliminates transcode latency, quality loss,
+     * and CPU overhead.
+     *
+     * TRANSCODE (default, H.265 source, or preview required): decode → GL →
+     * encode → RTP. Required for H.265 sources and when in-app preview is active.
+     */
+    enum class PipelineMode {
+        PASSTHROUGH,
+        TRANSCODE,
+    }
+
     // Guards decoderController + pipelineReady mutations across the UI
     // thread (setPreviewSurface) and USB reader thread (onH12Frame) so we
     // can't accidentally build two MediaCodec instances or race init vs stop.
@@ -50,6 +70,11 @@ class PhoneVideoController(
     @Volatile private var pipelineReady = false
     @Volatile private var pipelineInitFailed = false
 
+    // Passthrough mode state.
+    @Volatile private var pipelineMode = PipelineMode.TRANSCODE
+    @Volatile private var sourceCodecDetected = false
+    @Volatile private var sourceCodec: SourceCodec? = null
+
     // ── Sub-components ──
     private var bootstrapper: PreviewBootstrapper? = null
     private var h12Assembler: H12FrameAssembler? = null
@@ -57,6 +82,7 @@ class PhoneVideoController(
     private var glRelay: GlFrameRelay? = null
     private var encoderController: EncoderController? = null
     private var rtspServer: RtspServer? = null
+    private var passthroughController: H264PassthroughController? = null
 
     // Preview surface from MainActivity's SurfaceView. Optional — the RTSP
     // path works even if no preview is ever attached.
@@ -142,7 +168,12 @@ class PhoneVideoController(
         // 1. Initialize h12 parser.
         h12Assembler = H12FrameAssembler(onFrame = ::onH12Frame)
 
-        // 2. Initialize RTSP server.
+        // 2. Initialize passthrough controller (used when source is H.264).
+        passthroughController = H264PassthroughController(onAccessUnit = { au ->
+            rtspServer?.feedAccessUnit(au)
+        })
+
+        // 3. Initialize RTSP server.
         rtspServer = RtspServer(port = 8554, onAccessUnit = { _ ->
             // No-op — encoder routes via feedAccessUnit() directly.
         }, onClientCountChanged = { count ->
@@ -153,7 +184,14 @@ class PhoneVideoController(
         // 3. Decoder controller is NOT started yet — wait for first h12 frame
         //    to get actual stream dimensions before creating encoder + GL relay.
 
-        // 4. Bootstrap preview — request H.264 source; phone decodes + re-encodes to H.264 for RTSP.
+        // 4. Wire source keyframe requests for passthrough mode (QGC PLAY).
+        rtspServer?.setKeyframeRequester {
+            if (bootstrapper?.requestIdr(source = "video_rtsp_play") == true) {
+                sourceIdrRequests++
+            }
+        }
+
+        // 5. Bootstrap preview — request H.264 source for passthrough eligibility.
         bootstrapper = PreviewBootstrapper(txQueue)
         bootstrapper?.bootstrap(preferH265 = false)
 
@@ -175,6 +213,9 @@ class PhoneVideoController(
         synchronized(pipelineLock) {
             pipelineReady = false
             pipelineInitFailed = false
+            pipelineMode = PipelineMode.TRANSCODE
+            sourceCodecDetected = false
+            sourceCodec = null
             streamWidth = 0
             streamHeight = 0
             lastH12Sequence = -1
@@ -189,6 +230,8 @@ class PhoneVideoController(
 
             encoderController?.stop()
             encoderController = null
+
+            passthroughController = null
 
             rtspServer?.stop()
             rtspServer = null
@@ -231,6 +274,7 @@ class PhoneVideoController(
             val h12s = h12Assembler?.stats()
             val decs = decoderController?.stats()
             val encs = encoderController?.stats()
+            val pts = passthroughController?.stats()
             val wifi = getWifiLinkMetrics()
             val encAvgMs = encs?.latencyAvgMs?.let { String.format("%.1f", it) } ?: "-"
             val encMaxMs = encs?.latencyMaxMs?.let { String.format("%.1f", it) } ?: "-"
@@ -259,6 +303,10 @@ class PhoneVideoController(
                 "encoder_keyframes=${encs?.keyframesEmitted ?: 0} " +
                 "encoder_latency_avg_ms=$encAvgMs " +
                 "encoder_latency_max_ms=$encMaxMs " +
+                "passthrough_mode=${pipelineMode.name} " +
+                "passthrough_frames=${pts?.framesForwarded ?: 0} " +
+                "passthrough_keyframes=${pts?.keyframesForwarded ?: 0} " +
+                "passthrough_has_params=${pts?.hasParameterSets ?: false} " +
                 "gl_frames=${glRelay?.framesRendered ?: 0L} " +
                 "preview_attached=${previewSurface != null} " +
                 "usbq_depth=${txQueue.size} " +
@@ -271,8 +319,8 @@ class PhoneVideoController(
     /**
      * Callback from H12FrameAssembler when a complete frame is parsed.
      *
-     * On first frame with valid dimensions, initializes encoder + GL relay
-     * with the correct resolution (deferred initialization).
+     * On first frame with valid dimensions, initializes the pipeline.
+     * Detects source codec and switches to passthrough mode when H.264.
      */
     private fun onH12Frame(frame: H12Frame) {
         recordInputFrame(frame)
@@ -282,6 +330,32 @@ class PhoneVideoController(
             streamWidth = frame.width
             streamHeight = frame.height
             Log.i(TAG, "Stream dimensions detected: ${frame.width}x${frame.height}")
+        }
+
+        // Detect source codec from first few frames.
+        if (!sourceCodecDetected && frame.nalBytes.isNotEmpty()) {
+            val detected = NalInspector.detectCodec(frame.nalBytes)
+            if (detected != null) {
+                sourceCodec = detected
+                sourceCodecDetected = true
+                Log.i(TAG, "Source codec detected: $detected")
+
+                // If H.264, switch RTSP to passthrough mode.
+                if (detected == SourceCodec.H264) {
+                    switchToPassthrough()
+                }
+            }
+        }
+
+        // Route frame based on pipeline mode.
+        if (pipelineMode == PipelineMode.PASSTHROUGH && sourceCodec == SourceCodec.H264) {
+            // Passthrough: forward H.264 directly to RTP.
+            passthroughController?.feedH264Frame(frame)
+            // Also feed decoder for in-app preview (if running).
+            decoderController?.queueFrame(frame)
+        } else {
+            // Transcode mode: feed decoder for decode → encode → RTP.
+            decoderController?.queueFrame(frame)
         }
 
         // Deferred pipeline init: needs dimensions. Guarded by pipelineLock
@@ -294,8 +368,27 @@ class PhoneVideoController(
                 }
             }
         }
+    }
 
-        decoderController?.queueFrame(frame)
+    /**
+     * Switch RTSP feed to passthrough mode.
+     *
+     * Called when source codec is detected as H.264. The passthrough controller
+     * forwards source NAL units directly to RTP, eliminating transcode latency.
+     * The decoder+GL+encoder pipeline remains running for in-app preview.
+     */
+    private fun switchToPassthrough() {
+        synchronized(pipelineLock) {
+            if (pipelineMode == PipelineMode.PASSTHROUGH) return
+            pipelineMode = PipelineMode.PASSTHROUGH
+
+            // Wire passthrough SPS/PPS to RTSP for SDP.
+            // SDP will be updated on next DESCRIBE; SPS/PPS arrive in first frames.
+            rtspServer?.setPassthrough(passthroughController!!)
+
+            Log.i(TAG, "Switched to H.264 passthrough mode for RTSP")
+            onStatus("video_passthrough", "H.264 passthrough (no transcode)", getRtspUri())
+        }
     }
 
     /** Must be called while holding [pipelineLock]. */
@@ -372,8 +465,9 @@ class PhoneVideoController(
 
         pipelineReady = true
         val rtspUri = getRtspUri()
-        Log.i(TAG, "Video pipeline ready: $rtspUri (preview_attached=${previewSurface != null})")
-        onStatus("video_streaming", "RTSP: $rtspUri", rtspUri)
+        val modeLabel = if (pipelineMode == PipelineMode.PASSTHROUGH) "passthrough" else "transcode"
+        Log.i(TAG, "Video pipeline ready: $rtspUri (mode=$modeLabel, preview_attached=${previewSurface != null})")
+        onStatus("video_streaming", "RTSP: $rtspUri ($modeLabel)", rtspUri)
     }
 
     /**
@@ -533,6 +627,9 @@ class PhoneVideoController(
         val h12Stats: H12FrameAssembler.Stats?,
         val decoderStats: DecoderController.Stats?,
         val encoderStats: EncoderController.Stats?,
+        val passthroughStats: H264PassthroughController.Stats?,
+        val pipelineMode: PipelineMode,
+        val sourceCodec: SourceCodec?,
         val glFramesRendered: Long,
         val previewAttached: Boolean,
         val rtspUri: String,
@@ -544,6 +641,9 @@ class PhoneVideoController(
             h12Stats = h12Assembler?.stats(),
             decoderStats = decoderController?.stats(),
             encoderStats = encoderController?.stats(),
+            passthroughStats = passthroughController?.stats(),
+            pipelineMode = pipelineMode,
+            sourceCodec = sourceCodec,
             glFramesRendered = glRelay?.framesRendered ?: 0L,
             previewAttached = previewSurface != null,
             rtspUri = getRtspUri(),
