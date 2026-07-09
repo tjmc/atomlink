@@ -315,10 +315,10 @@ class MavlinkUdpServer(
             val missionEvent = missionProgressTracker.onSnapshot(snapshot)
             updateActiveMissionStateLocked(missionEvent)
 
-            // Capture home position on first GPS fix with enough satellites
+            // Capture home position on first GPS fix with enough satellites and valid altitude
             if (!homePositionCaptured && snapshot.gps != null) {
                 val gps = snapshot.gps
-                if (gps.satelliteCount >= 5) {
+                if (gps.satelliteCount >= 5 && gps.altitudeM >= 0) {
                     homePosition = gps
                     homePositionCaptured = true
                 }
@@ -783,7 +783,7 @@ class MavlinkUdpServer(
         }
         val lat = if (gps != null && gps.satelliteCount > 0) (gps.latitudeDeg * 1e7).roundToInt() else 0
         val lon = if (gps != null && gps.satelliteCount > 0) (gps.longitudeDeg * 1e7).roundToInt() else 0
-        val alt = if (gps != null && gps.satelliteCount > 0) (gps.altitudeM * 1000.0).roundToInt() else 0
+        val alt = if (gps != null && gps.satelliteCount > 0 && gps.altitudeM >= 0) (gps.altitudeM * 1000.0).roundToInt() else 0
         val vel = ((gps?.horizSpeedMs ?: 0.0) * 100.0).roundToInt().coerceIn(0, 65535)
         val cog = ((gps?.headingDeg ?: 0.0) * 100.0).roundToInt().coerceIn(0, 35999)
         val yaw = cog.coerceIn(0, 36000)
@@ -803,9 +803,10 @@ class MavlinkUdpServer(
     }
 
     private fun buildGlobalPositionInt(gps: GpsTelemetryLite?): GlobalPositionInt {
+        val hasValidAlt = gps != null && gps.satelliteCount > 0 && gps.altitudeM >= 0
         val lat = if (gps != null && gps.satelliteCount > 0) (gps.latitudeDeg * 1e7).roundToInt() else 0
         val lon = if (gps != null && gps.satelliteCount > 0) (gps.longitudeDeg * 1e7).roundToInt() else 0
-        val alt = if (gps != null && gps.satelliteCount > 0) (gps.altitudeM * 1000.0).roundToInt() else 0
+        val alt = if (hasValidAlt) (gps.altitudeM * 1000.0).roundToInt() else 0
         val relativeAlt = if (gps != null && gps.satelliteCount > 0) {
             (gps.heightFromHomeM * 1000.0).roundToInt()
         } else {
@@ -1229,7 +1230,7 @@ class MavlinkUdpServer(
         return HomePosition {
             latitude = (gps.latitudeDeg * 1e7).roundToInt()
             longitude = (gps.longitudeDeg * 1e7).roundToInt()
-            altitude = (gps.altitudeM * 1000.0).roundToInt()
+            altitude = if (gps.altitudeM >= 0) (gps.altitudeM * 1000.0).roundToInt() else 0
             x = 0f
             y = 0f
             z = 0f
@@ -1463,7 +1464,7 @@ class MavlinkUdpServer(
     private fun buildVfrHud(gps: GpsTelemetryLite?, flightState: FlightStateLite?): VfrHud {
         val groundspeedMs = gps?.horizSpeedMs ?: 0.0
         val headingDeg = gps?.headingDeg ?: 0.0
-        val altitudeM = gps?.altitudeM ?: 0.0
+        val altitudeM = if (gps != null && gps.altitudeM >= 0) gps.altitudeM else 0.0
         val climbRateMs = gps?.vertSpeedMs ?: 0.0
         return VfrHud {
             // Airspeed is not available from Potensic telemetry; use groundspeed as fallback.

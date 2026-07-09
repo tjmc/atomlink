@@ -276,8 +276,9 @@ focus on USB/AoA + RC link behavior, not 4G feature support.
   - determine whether the failure is preview-surface-only or also affects RTSP/QGC video
   - [x] instrument reconnect burst + surface attach/detach + pipeline reset ordering
   - confirm in logcat whether `isReconnect=true` reaches `PhoneVideoController.start()` and whether reconnect burst logs fire
-- [ ] RTSP UDP transport debt: advertised RTCP/server_port pair is not fully implemented
-  - current SETUP replies advertise `server_port=<rtp>-<rtcp>` for client interop, but only the RTP socket is actually bound/used
+- [ ] RTSP UDP transport debt if UDP is ever re-enabled
+  - default policy is now to reject UDP RTSP `SETUP` with `461` and force interleaved TCP fallback
+  - if UDP support is re-enabled later, current SETUP replies still advertise `server_port=<rtp>-<rtcp>` for client interop, but only the RTP socket is actually bound/used
   - ffmpeg/ffplay tolerate this today; stricter RTSP clients may not
   - either bind a real RTCP socket or stop advertising unsupported RTCP server-port behavior
 - [x] Expand focused video unit tests

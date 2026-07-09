@@ -339,7 +339,8 @@ data class TelemetrySnapshotLite(
             lines += String.format(Locale.US, "Battery: %.3f V / %d%%", it.voltage, it.batteryPct)
             lines += String.format(Locale.US, "RC Batt: %.2f V", it.remoteVoltage)
             lines += String.format(Locale.US, "Heading: %.2f°", it.headingDeg)
-            lines += String.format(Locale.US, "Altitude: %.1f m", it.altitudeM)
+            lines += if (it.altitudeM >= 0) String.format(Locale.US, "Altitude MSL: %.1f m", it.altitudeM) else "Altitude MSL: n/a"
+            lines += String.format(Locale.US, "Altitude AGL: %.1f m", it.heightFromHomeM)
             lines += String.format(Locale.US, "GPS: sats=%d lat=%.5f lon=%.5f", it.satelliteCount, it.latitudeDeg, it.longitudeDeg)
         }
         geo?.let {

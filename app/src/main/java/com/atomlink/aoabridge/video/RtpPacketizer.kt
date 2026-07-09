@@ -41,20 +41,60 @@ data class RtpAccessUnitSendStats(
  *
  * Uses payload type 96 and 90 kHz RTP clock.
  */
-class RtpPacketizer(
+class RtpPacketizer private constructor(
     /** RTP payload type (96 for dynamic H.264). */
     private val payloadType: Int = 96,
     /** Maximum packet payload size (MTU - IP/UDP/RTP headers). */
     private val maxPayloadSize: Int = 1400,
     /** UDP socket for sending RTP packets. */
-    private val rtpSocket: DatagramSocket,
+    private val rtpSocket: DatagramSocket?,
     /** Destination address for RTP. */
-    private val destination: InetSocketAddress,
+    private val destination: InetSocketAddress?,
+    /** Alternate raw RTP packet sink (e.g. RTSP interleaved TCP). */
+    private val packetSink: ((ByteArray) -> Unit)?,
+    /** Optional close hook for the packet sink. */
+    private val closeTarget: (() -> Unit)?,
     /** Called after each access unit has been packetized and attempted. */
     private val onAccessUnitSent: (RtpAccessUnitSendStats) -> Unit = {},
-    /** Called for every UDP send exception. */
+    /** Called for every transport send exception. */
     private val onSendError: (Exception) -> Unit = {},
 ) {
+
+    constructor(
+        payloadType: Int = 96,
+        maxPayloadSize: Int = 1400,
+        rtpSocket: DatagramSocket,
+        destination: InetSocketAddress,
+        onAccessUnitSent: (RtpAccessUnitSendStats) -> Unit = {},
+        onSendError: (Exception) -> Unit = {},
+    ) : this(
+        payloadType = payloadType,
+        maxPayloadSize = maxPayloadSize,
+        rtpSocket = rtpSocket,
+        destination = destination,
+        packetSink = null,
+        closeTarget = null,
+        onAccessUnitSent = onAccessUnitSent,
+        onSendError = onSendError,
+    )
+
+    constructor(
+        payloadType: Int = 96,
+        maxPayloadSize: Int = 1400,
+        packetSink: (ByteArray) -> Unit,
+        closeTarget: (() -> Unit)? = null,
+        onAccessUnitSent: (RtpAccessUnitSendStats) -> Unit = {},
+        onSendError: (Exception) -> Unit = {},
+    ) : this(
+        payloadType = payloadType,
+        maxPayloadSize = maxPayloadSize,
+        rtpSocket = null,
+        destination = null,
+        packetSink = packetSink,
+        closeTarget = closeTarget,
+        onAccessUnitSent = onAccessUnitSent,
+        onSendError = onSendError,
+    )
 
     companion object {
         private const val RTP_HEADER_SIZE = 12
@@ -201,8 +241,16 @@ class RtpPacketizer(
         )
 
         return try {
-            val dg = DatagramPacket(packet, packet.size, destination)
-            rtpSocket.send(dg)
+            val sink = packetSink
+            if (sink != null) {
+                sink(packet)
+            } else {
+                val udpDestination = destination
+                    ?: throw IllegalStateException("RTP UDP destination unavailable")
+                val dg = DatagramPacket(packet, packet.size, udpDestination)
+                rtpSocket?.send(dg)
+                    ?: throw IllegalStateException("RTP UDP socket unavailable")
+            }
             PacketSendResult(
                 sent = true,
                 error = null,
@@ -309,10 +357,16 @@ class RtpPacketizer(
         }
     }
 
-    /** Close the RTP socket. */
+    /** Close the underlying RTP transport. */
     fun close() {
-        if (!rtpSocket.isClosed) {
-            rtpSocket.close()
+        val sinkClose = closeTarget
+        if (sinkClose != null) {
+            sinkClose()
+            return
+        }
+        val socket = rtpSocket
+        if (socket != null && !socket.isClosed) {
+            socket.close()
         }
     }
 

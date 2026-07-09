@@ -9,15 +9,23 @@
 #   --mavlink    Pull only mavlink-*.jsonl logs
 #   --aoa-raw    Pull only aoa-raw-*.jsonl logs
 #   --all        Pull all JSONL files (not just latest per type)
-#   --list       List available logs on device without pulling
-#   --output DIR Output directory (default: ./logs/)
-#   --help       Show this help message
+#   --list         List available logs on device without pulling
+#   --logcat       Explicitly include logcat (default behavior; kept for compatibility)
+#   --skip-logcat  Skip logcat capture
+#   --output DIR   Output directory (default: ./logs/)
+#   --help         Show this help message
 #
 # Examples:
-#   adb-pull-logs                    # Pull all latest logs to ./logs/
-#   adb-pull-logs --mission          # Pull only mission logs
+#   adb-pull-logs                    # Pull all latest logs + logcat to ./logs/
+#   adb-pull-logs --mission          # Pull only mission logs + logcat
+#   adb-pull-logs --logcat           # Explicit compatibility form; same as default
+#   adb-pull-logs --skip-logcat      # Pull JSONL logs only, skip logcat
 #   adb-pull-logs --all --output /tmp/session1
 #   adb-pull-logs --list
+#
+# Notes:
+#   Logcat is fetched by default. `--logcat` is accepted as a no-op compatibility
+#   flag to match older docs/skills that documented opt-in logcat capture.
 
 set -euo pipefail
 
@@ -29,6 +37,7 @@ PULL_MAVLINK=true
 PULL_AOA_RAW=true
 PULL_ALL=false
 LIST_ONLY=false
+PULL_LOGCAT=true
 
 usage() {
     cat <<EOF
@@ -37,18 +46,21 @@ Usage: $(basename "$0") [OPTIONS]
 Pull JSONL log files from the Atom 2 Android bridge APK (${PACKAGE}).
 
 Options:
-  --mission    Pull only mission-*.jsonl logs
-  --mavlink    Pull only mavlink-*.jsonl logs
-  --aoa-raw    Pull only aoa-raw-*.jsonl logs
-  --all        Pull all JSONL files (not just latest per type)
-  --list       List available logs on device without pulling
-  --output DIR Output directory (default: ./logs/)
-  --help       Show this help message
+  --mission      Pull only mission-*.jsonl logs
+  --mavlink      Pull only mavlink-*.jsonl logs
+  --aoa-raw      Pull only aoa-raw-*.jsonl logs
+  --all          Pull all JSONL files (not just latest per type)
+  --list         List available logs on device without pulling
+  --logcat       Explicitly include logcat (default behavior; kept for compatibility)
+  --skip-logcat  Skip logcat capture
+  --output DIR   Output directory (default: ./logs/)
+  --help         Show this help message
 
 Log files:
   mission-*.jsonl   Mission events, telemetry snapshots
   mavlink-*.jsonl   MAVLink messages (TX/RX)
   aoa-raw-*.jsonl   Raw AoA frames with hex payload
+  logcat-*.txt      Phone/app/system logs (fetched by default)
 EOF
     exit 0
 }
@@ -80,6 +92,14 @@ parse_args() {
                 ;;
             --list)
                 LIST_ONLY=true
+                shift
+                ;;
+            --logcat)
+                PULL_LOGCAT=true
+                shift
+                ;;
+            --skip-logcat)
+                PULL_LOGCAT=false
                 shift
                 ;;
             --output)
@@ -169,6 +189,19 @@ pull_all_files() {
     echo "  Pulled ${count} files"
 }
 
+pull_logcat() {
+    local timestamp
+    timestamp=$(date +%H%M%S)
+    local dest="${OUTPUT_DIR}/logcat-${timestamp}.txt"
+    echo "  Pulling logcat -> ${dest}"
+    adb logcat -d -v threadtime < /dev/null > "$dest" 2>/dev/null || {
+        echo "  Warning: logcat dump failed" >&2
+        rm -f "$dest"
+        return
+    }
+    echo "    $(wc -c < "$dest") bytes, $(wc -l < "$dest") lines"
+}
+
 main() {
     parse_args "$@"
     check_adb
@@ -193,6 +226,12 @@ main() {
     fi
 
     echo ""
+    if [[ "$PULL_LOGCAT" == true ]]; then
+        echo "Pulling phone logcat..."
+        pull_logcat
+        echo ""
+    fi
+
     echo "Logs pulled to: ${OUTPUT_DIR}"
 }
 

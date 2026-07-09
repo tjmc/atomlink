@@ -328,10 +328,11 @@ object InnerFrameParser {
         val horizSpeedMs = if (data.size > 22) data.u16le(21) / 10.0 else 0.0
         val vertSpeedMs = if (data.size > 24) data.i16le(23) / 10.0 else 0.0
         val batteryPct = if (data.size > 25) data[25].u8() else 0
-        val altRaw = if (data.size > 51) data.i32le(48) else 0
+        val altRaw = if (data.size > 51) data.i32le(48) else Int.MIN_VALUE
         val altitudeM = when {
+            altRaw == Int.MIN_VALUE -> -1.0  // field not present in frame
             altRaw == 0 -> 0.0
-            abs(altRaw / 1000.0) > 2000.0 -> 0.0
+            abs(altRaw / 1000.0) > 2000.0 -> -1.0  // invalid sensor reading
             else -> altRaw / 1000.0
         }
         val pitchDeg = if (data.size > 28) data.i16le(27) / 100.0 else 0.0

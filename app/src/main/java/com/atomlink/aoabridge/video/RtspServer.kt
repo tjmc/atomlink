@@ -1,10 +1,10 @@
 package com.atomlink.aoabridge.video
 
 import android.util.Log
-import java.io.BufferedReader
+import java.io.BufferedInputStream
 import java.io.IOException
-import java.io.InputStreamReader
-import java.io.PrintWriter
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -18,15 +18,196 @@ import java.util.concurrent.TimeUnit
  * v1 protocol support:
  *  - OPTIONS
  *  - DESCRIBE
- *  - SETUP (UDP unicast only)
+ *  - SETUP (RTP-over-RTSP/TCP interleaved)
  *  - PLAY
  *  - TEARDOWN
  *
- * No authentication, no RTCP, no interleaved TCP RTP in v1.
+ * UDP SETUP is rejected by default to force client fallback to interleaved TCP.
+ * No authentication, no RTCP, and single-track video only.
  * Single active client policy.
  *
  * URI: rtsp://<phone_ip>:8554/atom2
  */
+private class RtspConnectionWriter(
+    private val output: OutputStream,
+) {
+    private val writeLock = Any()
+
+    fun sendResponse(
+        version: String,
+        status: String,
+        cseq: String?,
+        headers: List<String> = emptyList(),
+        body: String? = null,
+    ) {
+        synchronized(writeLock) {
+            val builder = StringBuilder()
+            builder.append("RTSP/").append(version).append(' ').append(status).append("\r\n")
+            if (cseq != null) {
+                builder.append("CSeq: ").append(cseq).append("\r\n")
+            }
+            builder.append("Server: atomlink-rtsp\r\n")
+            for (header in headers) {
+                builder.append(header).append("\r\n")
+            }
+            builder.append("\r\n")
+            output.write(builder.toString().toByteArray(Charsets.US_ASCII))
+            if (body != null) {
+                output.write(body.toByteArray(Charsets.US_ASCII))
+            }
+            output.flush()
+        }
+    }
+
+    fun sendInterleaved(channel: Int, payload: ByteArray) {
+        synchronized(writeLock) {
+            val header = byteArrayOf(
+                '$'.code.toByte(),
+                channel.toByte(),
+                ((payload.size ushr 8) and 0xFF).toByte(),
+                (payload.size and 0xFF).toByte(),
+            )
+            output.write(header)
+            output.write(payload)
+            output.flush()
+        }
+    }
+}
+
+/**
+ * Typed events produced by [RtspFrameReader].
+ *
+ * The RTSP interleaved protocol (RFC 2326 §10.12) multiplexes binary
+ * RTP/RTCP frames (prefixed with `$`) and text RTSP request messages on the
+ * same TCP connection. This sealed class represents one parsed unit from
+ * either stream.
+ */
+internal sealed class RtspReadEvent {
+    data class Request(
+        val requestLine: String,
+        val headers: Map<String, String>,
+    ) : RtspReadEvent()
+
+    data class Interleaved(
+        val channel: Int,
+        val payload: ByteArray,
+    ) : RtspReadEvent()
+}
+
+/**
+ * Binary-aware RTSP request reader that handles interleaved `$` frames.
+ *
+ * RTSP over TCP with interleaved transport (RFC 2326 §10.12) multiplexes
+ * binary RTP/RTCP data on the same socket as text RTSP messages. A standard
+ * [java.io.BufferedReader] / [java.io.InputStreamReader] cannot be used
+ * because:
+ *
+ *  - `InputStreamReader` decodes bytes through a `CharsetDecoder`, corrupting
+ *    binary payloads that contain bytes ≥ 0x80.
+ *  - `readLine()` splits on `\n` / `\r` bytes that appear inside binary
+ *    payloads, desynchronising the parser.
+ *  - `BufferedReader` reads ahead at the char level, consuming bytes that
+ *    belong to the next frame.
+ *
+ * This reader operates on raw bytes via [BufferedInputStream] and dispatches:
+ *
+ *  - First byte `$` (0x24) → interleaved binary frame
+ *  - Any other first byte → ASCII RTSP request line + headers
+ */
+internal class RtspFrameReader(input: InputStream) {
+
+    private val input = BufferedInputStream(input)
+
+    /**
+     * Read the next event from the stream.
+     *
+     * @return the next [RtspReadEvent], or `null` on clean EOF between events.
+     * @throws IOException if EOF occurs mid-frame or on I/O error.
+     */
+    fun readEvent(): RtspReadEvent? {
+        val first = input.read()
+        if (first < 0) return null
+
+        return if (first == '$'.code) {
+            readInterleavedFrame()
+        } else {
+            readRequest(firstByte = first)
+        }
+    }
+
+    private fun readInterleavedFrame(): RtspReadEvent.Interleaved {
+        val channel = readByteOrThrow()
+        val hi = readByteOrThrow()
+        val lo = readByteOrThrow()
+        val length = (hi shl 8) or lo
+        val payload = ByteArray(length)
+        readFullyOrThrow(payload)
+        return RtspReadEvent.Interleaved(channel, payload)
+    }
+
+    private fun readRequest(firstByte: Int): RtspReadEvent.Request {
+        val requestLine = readAsciiLine(firstByte) ?: throw IOException("EOF reading RTSP request line")
+        // TODO: consume Content-Length body if present to prevent desync.
+        //       No known RTSP client sends request bodies for methods this
+        //       server handles (OPTIONS/DESCRIBE/SETUP/PLAY/TEARDOWN).
+        val headers = mutableMapOf<String, String>()
+        while (true) {
+            val line = readAsciiLine() ?: break
+            if (line.isEmpty()) break
+            val colonIdx = line.indexOf(':')
+            if (colonIdx > 0) {
+                headers[line.substring(0, colonIdx).trim().lowercase()] =
+                    line.substring(colonIdx + 1).trim()
+            }
+        }
+        return RtspReadEvent.Request(requestLine, headers)
+    }
+
+    /**
+     * Read a CRLF- or LF-terminated ASCII line from raw bytes.
+     *
+     * Accepts `\r\n`, bare `\n`, and bare `\r` as line terminators to match
+     * the behaviour of [java.io.BufferedReader.readLine].
+     *
+     * @param firstByte if non-negative, used as the already-consumed first byte.
+     * @return the line content (excluding terminator), or `null` on EOF.
+     */
+    private fun readAsciiLine(firstByte: Int = -1): String? {
+        val sb = StringBuilder()
+        if (firstByte >= 0) sb.append(firstByte.toChar())
+        while (true) {
+            val b = input.read()
+            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+            when (b) {
+                '\r'.code -> {
+                    // Consume optional following LF.
+                    input.mark(1)
+                    val next = input.read()
+                    if (next >= 0 && next != '\n'.code) input.reset()
+                    return sb.toString()
+                }
+                '\n'.code -> return sb.toString()
+                else -> sb.append(b.toChar())
+            }
+        }
+    }
+
+    private fun readByteOrThrow(): Int {
+        val b = input.read()
+        if (b < 0) throw IOException("EOF in interleaved frame header")
+        return b
+    }
+
+    private fun readFullyOrThrow(buf: ByteArray) {
+        var off = 0
+        while (off < buf.size) {
+            val n = input.read(buf, off, buf.size - off)
+            if (n < 0) throw IOException("EOF in interleaved frame payload")
+            off += n
+        }
+    }
+}
+
 class RtspServer(
     private val port: Int = 8554,
     private val onAccessUnit: (EncodedAccessUnit) -> Unit,
@@ -42,6 +223,11 @@ class RtspServer(
     companion object {
         private const val TAG = "RtspServer"
         private const val URI_PATH = "/atom2"
+        // Default policy: reject RTSP/UDP SETUP so clients fall back to
+        // interleaved TCP, which is currently smoother and more reliable with
+        // both ffplay and QGC against the Atom 2 phone bridge.
+        private const val ALLOW_RTSP_UDP_TRANSPORT = false
+        private const val RTP_SEND_ERROR_LOG_CAP = 8
         private val PLAY_SOURCE_IDR_BURST_DELAYS_MS = longArrayOf(0L, 150L, 350L)
     }
 
@@ -162,6 +348,25 @@ class RtspServer(
         }
     }
 
+    internal fun stats(): Stats {
+        synchronized(clientLock) {
+            val client = activeClient
+            return Stats(
+                activeClientCount = if (client != null) 1 else 0,
+                activeSessionId = client?.sessionId,
+                playbackSource = playbackSource,
+                senderStats = client?.accessUnitSender?.stats(),
+            )
+        }
+    }
+
+    internal data class Stats(
+        val activeClientCount: Int,
+        val activeSessionId: String?,
+        val playbackSource: PlaybackSource,
+        val senderStats: AsyncAccessUnitSender.Stats?,
+    )
+
     /**
      * Start the RTSP server.
      */
@@ -207,6 +412,42 @@ class RtspServer(
         return "rtsp://$phoneIp:$port$URI_PATH"
     }
 
+    internal sealed class SetupTransport {
+        data class Udp(
+            val clientRtpPort: Int,
+            val clientRtcpPort: Int,
+        ) : SetupTransport()
+
+        data class TcpInterleaved(
+            val rtpChannel: Int,
+            val rtcpChannel: Int,
+        ) : SetupTransport()
+    }
+
+    internal fun parseSetupTransport(transportHeader: String): SetupTransport? {
+        val tcp = transportHeader.contains("RTP/AVP/TCP", ignoreCase = true)
+        return if (tcp) {
+            val match = """interleaved=(\d+)-?(\d*)""".toRegex(RegexOption.IGNORE_CASE).find(transportHeader)
+                ?: return null
+            val rtpChannel = match.groupValues[1].toInt()
+            val rtcpChannel = match.groupValues[2].toIntOrNull() ?: (rtpChannel + 1)
+            SetupTransport.TcpInterleaved(rtpChannel = rtpChannel, rtcpChannel = rtcpChannel)
+        } else {
+            val match = """client_port=(\d+)-?(\d*)""".toRegex(RegexOption.IGNORE_CASE).find(transportHeader)
+                ?: return null
+            val clientRtpPort = match.groupValues[1].toInt()
+            val clientRtcpPort = match.groupValues[2].toIntOrNull() ?: (clientRtpPort + 1)
+            SetupTransport.Udp(clientRtpPort = clientRtpPort, clientRtcpPort = clientRtcpPort)
+        }
+    }
+
+    internal fun isSetupTransportSupported(transport: SetupTransport): Boolean {
+        return when (transport) {
+            is SetupTransport.Udp -> ALLOW_RTSP_UDP_TRANSPORT
+            is SetupTransport.TcpInterleaved -> true
+        }
+    }
+
     private fun acceptLoop() {
         while (running) {
             try {
@@ -224,8 +465,8 @@ class RtspServer(
         socket.tcpNoDelay = true
         Log.i(TAG, "RTSP client connected from ${socket.inetAddress}")
 
-        val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
-        val writer = PrintWriter(socket.getOutputStream(), true)
+        val reader = RtspFrameReader(socket.getInputStream())
+        val writer = RtspConnectionWriter(socket.getOutputStream())
 
         // Single-client policy: reject or replace.
         synchronized(clientLock) {
@@ -237,31 +478,28 @@ class RtspServer(
 
         var sessionActive = false
         var sessionId = generateSessionId()
+        var interleavedFramesReceived = 0
 
         try {
             while (running) {
-                val requestLine = reader.readLine() ?: break
-                if (requestLine.isBlank()) continue
+                val event = reader.readEvent() ?: break
 
-                // Parse method and URI.
-                val parts = requestLine.split(" ", limit = 3)
+                when (event) {
+                    is RtspReadEvent.Interleaved -> {
+                        if (interleavedFramesReceived < 4) {
+                            safeLogDebug("RTSP interleaved frame from client: ch=${event.channel} bytes=${event.payload.size}")
+                        }
+                        interleavedFramesReceived++
+                        continue
+                    }
+                    is RtspReadEvent.Request -> { /* handled below */ }
+                }
+
+                val parts = event.requestLine.split(" ", limit = 3)
                 if (parts.size < 2) continue
                 val method = parts[0]
                 val uri = parts[1]
-
-                // Read headers (consume until blank line).
-                val headers = mutableMapOf<String, String>()
-                var line: String?
-                while (true) {
-                    line = reader.readLine()
-                    if (line.isNullOrBlank()) break
-                    val colonIdx = line.indexOf(':')
-                    if (colonIdx > 0) {
-                        headers[line.substring(0, colonIdx).trim().lowercase()] =
-                            line.substring(colonIdx + 1).trim()
-                    }
-                }
-
+                val headers = event.headers
                 val cseq = headers["cseq"]
 
                 when (method) {
@@ -294,7 +532,7 @@ class RtspServer(
                         sessionActive = false
                     }
                     else -> {
-                        sendResponse(writer, "1.0", "501 Not Implemented", cseq)
+                        writer.sendResponse(version = "1.0", status = "501 Not Implemented", cseq = cseq)
                         Log.w(TAG, "Unsupported RTSP method: $method")
                     }
                 }
@@ -313,126 +551,214 @@ class RtspServer(
         }
     }
 
-    private fun handleOptions(writer: PrintWriter, sessionId: String, cseq: String?) {
-        sendResponse(writer, "1.0", "200 OK", cseq)
-        writer.println("Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN")
-        writer.println("Session: $sessionId")
-        writer.println()
+    private fun handleOptions(writer: RtspConnectionWriter, sessionId: String, cseq: String?) {
+        writer.sendResponse(
+            version = "1.0",
+            status = "200 OK",
+            cseq = cseq,
+            headers = listOf(
+                "Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN",
+                "Session: $sessionId",
+            ),
+        )
     }
 
-    private fun handleDescribe(writer: PrintWriter, uri: String, sessionId: String, cseq: String?) {
+    private fun handleDescribe(writer: RtspConnectionWriter, uri: String, sessionId: String, cseq: String?) {
         if (!uri.endsWith(URI_PATH)) {
-            sendResponse(writer, "1.0", "404 Not Found", cseq)
-            writer.println()
+            writer.sendResponse(version = "1.0", status = "404 Not Found", cseq = cseq)
             return
         }
 
         val sdp = buildSdp()
-        sendResponse(writer, "1.0", "200 OK", cseq)
-        writer.println("Content-Type: application/sdp")
-        writer.println("Content-Length: ${sdp.toByteArray().size}")
-        writer.println("Session: $sessionId")
-        writer.println()
-        writer.print(sdp)
-        writer.flush()
+        writer.sendResponse(
+            version = "1.0",
+            status = "200 OK",
+            cseq = cseq,
+            headers = listOf(
+                "Content-Type: application/sdp",
+                "Content-Length: ${sdp.toByteArray().size}",
+                "Session: $sessionId",
+            ),
+            body = sdp,
+        )
     }
 
     private fun handleSetup(
-        writer: PrintWriter,
+        writer: RtspConnectionWriter,
         socket: java.net.Socket,
         sessionId: String,
         headers: Map<String, String>,
         cseq: String?,
     ): RtspClient? {
-        // Parse Transport header for UDP ports.
-        val transport = headers["transport"] ?: "*/*"
-
-        // Extract client ports from "client_port=XXXX-YYYY".
-        val portMatch = """client_port=(\d+)-?(\d*)""".toRegex().find(transport)
-        if (portMatch == null) {
-            sendResponse(writer, "1.0", "461 Unsupported Transport", cseq)
-            writer.println()
+        val transportHeader = headers["transport"] ?: "*/*"
+        val transport = parseSetupTransport(transportHeader)
+        if (transport == null) {
+            writer.sendResponse(version = "1.0", status = "461 Unsupported Transport", cseq = cseq)
+            return null
+        }
+        if (!isSetupTransportSupported(transport)) {
+            Log.i(TAG, "SETUP: rejecting unsupported transport transport=$transport")
+            writer.sendResponse(version = "1.0", status = "461 Unsupported Transport", cseq = cseq)
             return null
         }
 
-        val clientRtpPort = portMatch.groupValues[1].toInt()
-        val clientRtcpPort = portMatch.groupValues[2].toIntOrNull() ?: (clientRtpPort + 1)
+        val client = when (transport) {
+            is SetupTransport.Udp -> {
+                Log.i(TAG, "SETUP: UDP client RTP=${transport.clientRtpPort} RTCP=${transport.clientRtcpPort}")
+                buildUdpClient(
+                    socket = socket,
+                    sessionId = sessionId,
+                    clientRtpPort = transport.clientRtpPort,
+                    clientRtcpPort = transport.clientRtcpPort,
+                ) ?: run {
+                    writer.sendResponse(version = "1.0", status = "500 Internal Server Error", cseq = cseq)
+                    return null
+                }
+            }
+            is SetupTransport.TcpInterleaved -> {
+                Log.i(TAG, "SETUP: TCP interleaved RTP=${transport.rtpChannel} RTCP=${transport.rtcpChannel}")
+                buildTcpInterleavedClient(
+                    writer = writer,
+                    socket = socket,
+                    sessionId = sessionId,
+                    rtpChannel = transport.rtpChannel,
+                    rtcpChannel = transport.rtcpChannel,
+                )
+            }
+        }
 
-        Log.i(TAG, "SETUP: client RTP=$clientRtpPort RTCP=$clientRtcpPort")
+        val responseTransport = when (transport) {
+            is SetupTransport.Udp -> {
+                val serverRtpPort = client.packetizerLocalPort ?: 0
+                val serverRtcpPort = if (serverRtpPort > 0) serverRtpPort + 1 else 0
+                Log.i(TAG, "SETUP: server RTP=$serverRtpPort RTCP=$serverRtcpPort destination=${socket.inetAddress.hostAddress}")
+                "Transport: RTP/AVP;unicast;destination=${socket.inetAddress.hostAddress};" +
+                    "client_port=${transport.clientRtpPort}-${transport.clientRtcpPort};server_port=$serverRtpPort-$serverRtcpPort"
+            }
+            is SetupTransport.TcpInterleaved -> {
+                "Transport: RTP/AVP/TCP;unicast;interleaved=${transport.rtpChannel}-${transport.rtcpChannel}"
+            }
+        }
 
-        // Create RTP socket.
+        writer.sendResponse(
+            version = "1.0",
+            status = "200 OK",
+            cseq = cseq,
+            headers = listOf(
+                responseTransport,
+                "Session: $sessionId",
+            ),
+        )
+
+        return client
+    }
+
+    private fun buildUdpClient(
+        socket: java.net.Socket,
+        sessionId: String,
+        clientRtpPort: Int,
+        clientRtcpPort: Int,
+    ): RtspClient? {
         val rtpSocket = try {
             DatagramSocket().apply {
                 broadcast = false
             }
         } catch (e: Exception) {
             Log.e(TAG, "RTP socket creation failed", e)
-            sendResponse(writer, "1.0", "500 Internal Server Error", cseq)
-            writer.println()
             return null
         }
 
-        val destination = InetSocketAddress(
-            socket.inetAddress, clientRtpPort
-        )
-
-        // Create packetizer.
+        val destination = InetSocketAddress(socket.inetAddress, clientRtpPort)
         var clientRef: RtspClient? = null
         val packetizer = RtpPacketizer(
             rtpSocket = rtpSocket,
             destination = destination,
-            onAccessUnitSent = { stats ->
-                clientRef?.onRtpAccessUnitSent(stats)
-            },
-            onSendError = { error ->
-                clientRef?.onRtpSendError(error)
-            },
+            onAccessUnitSent = { stats -> clientRef?.onRtpAccessUnitSent(stats) },
+            onSendError = { error -> clientRef?.onRtpSendError(error) },
         )
-
         val client = RtspClient(
             sessionId = sessionId,
             destination = destination,
             clientRtpPort = clientRtpPort,
             clientRtcpPort = clientRtcpPort,
             packetizer = packetizer,
+            transportDescription = "udp:${socket.inetAddress.hostAddress}:$clientRtpPort",
+            packetizerLocalPort = rtpSocket.localPort,
         )
         clientRef = client
-
-        // Wire up access unit delivery.
-        client.onAccessUnit = { au ->
-            packetizer.sendAccessUnit(au)
-        }
-
-        val serverRtpPort = rtpSocket.localPort
-        val serverRtcpPort = serverRtpPort + 1
-        Log.i(TAG, "SETUP: server RTP=$serverRtpPort RTCP=$serverRtcpPort destination=${socket.inetAddress.hostAddress}")
-
-        sendResponse(writer, "1.0", "200 OK", cseq)
-        writer.println("Transport: RTP/AVP;unicast;destination=${socket.inetAddress.hostAddress};" +
-            "client_port=$clientRtpPort-$clientRtcpPort;server_port=$serverRtpPort-$serverRtcpPort")
-        writer.println("Session: $sessionId")
-        writer.println()
-
+        attachAccessUnitSender(client, packetizer, sessionId)
         return client
     }
 
-    private fun handlePlay(writer: PrintWriter, sessionId: String, headers: Map<String, String>, cseq: String?): Boolean {
-        sendResponse(writer, "1.0", "200 OK", cseq)
-        writer.println("Session: $sessionId;timeout=60")
-        writer.println()
+    private fun buildTcpInterleavedClient(
+        writer: RtspConnectionWriter,
+        socket: java.net.Socket,
+        sessionId: String,
+        rtpChannel: Int,
+        rtcpChannel: Int,
+    ): RtspClient {
+        val destination = InetSocketAddress(socket.inetAddress, 0)
+        var clientRef: RtspClient? = null
+        val packetizer = createTcpInterleavedPacketizer(
+            controlSocket = socket,
+            writeInterleaved = { packet -> writer.sendInterleaved(rtpChannel, packet) },
+            onAccessUnitSent = { stats -> clientRef?.onRtpAccessUnitSent(stats) },
+            onSendError = { error -> clientRef?.onRtpSendError(error) },
+        )
+        val client = RtspClient(
+            sessionId = sessionId,
+            destination = destination,
+            clientRtpPort = rtpChannel,
+            clientRtcpPort = rtcpChannel,
+            packetizer = packetizer,
+            transportDescription = "tcp:${socket.inetAddress.hostAddress}:interleaved=$rtpChannel-$rtcpChannel",
+            packetizerLocalPort = null,
+        )
+        clientRef = client
+        attachAccessUnitSender(client, packetizer, sessionId)
+        return client
+    }
+
+    private fun attachAccessUnitSender(
+        client: RtspClient,
+        packetizer: RtpPacketizer,
+        sessionId: String,
+    ) {
+        val accessUnitSender = AsyncAccessUnitSender(
+            sendAccessUnit = { au ->
+                packetizer.sendAccessUnit(au)
+            },
+            closeSendTarget = {
+                packetizer.close()
+            },
+            onDrop = { event ->
+                client.onRtpQueueDrop(event)
+            },
+            threadName = "RtspAuSender-$sessionId",
+        )
+        client.accessUnitSender = accessUnitSender
+        client.onAccessUnit = { au ->
+            accessUnitSender.offer(au)
+        }
+    }
+
+    private fun handlePlay(writer: RtspConnectionWriter, sessionId: String, headers: Map<String, String>, cseq: String?): Boolean {
+        writer.sendResponse(
+            version = "1.0",
+            status = "200 OK",
+            cseq = cseq,
+            headers = listOf("Session: $sessionId;timeout=60"),
+        )
         return true
     }
 
-    private fun handleTeardown(writer: PrintWriter, sessionId: String, cseq: String?) {
-        sendResponse(writer, "1.0", "200 OK", cseq)
-        writer.println("Session: $sessionId")
-        writer.println()
-    }
-
-    private fun sendResponse(writer: PrintWriter, version: String, status: String, cseq: String?) {
-        writer.println("RTSP/$version $status")
-        if (cseq != null) writer.println("CSeq: $cseq")
-        writer.println("Server: atomlink-rtsp")
+    private fun handleTeardown(writer: RtspConnectionWriter, sessionId: String, cseq: String?) {
+        writer.sendResponse(
+            version = "1.0",
+            status = "200 OK",
+            cseq = cseq,
+            headers = listOf("Session: $sessionId"),
+        )
     }
 
     internal fun requestJoinKeyframeForPlay(): String {
@@ -662,6 +988,40 @@ class RtspServer(
         Thread(runnable, "RtspPlayBurst").apply { isDaemon = true }
     }
 
+    private fun closeSocketQuietly(socket: java.net.Socket) {
+        try {
+            socket.close()
+        } catch (_: IOException) {
+            // Already closed or racing another close; nothing to do.
+        }
+    }
+
+    /**
+     * Build the [RtpPacketizer] used for RTSP interleaved TCP transport.
+     *
+     * The control [socket] carries both RTSP requests/responses and the RTP
+     * media stream (RFC 2326 §10.12). Closing that socket is the only reliable
+     * way to unblock a sender stuck in [java.io.OutputStream.write] under TCP
+     * backpressure and to unblock the reader thread's [java.io.InputStream.read].
+     * [Thread.interrupt] does not unblock native socket I/O.
+     *
+     * Exposed as `internal` so unit tests can guard the closeTarget wiring
+     * against regressing back to a no-op.
+     */
+    internal fun createTcpInterleavedPacketizer(
+        controlSocket: java.net.Socket,
+        writeInterleaved: (ByteArray) -> Unit,
+        onAccessUnitSent: (RtpAccessUnitSendStats) -> Unit = {},
+        onSendError: (Exception) -> Unit = {},
+    ): RtpPacketizer {
+        return RtpPacketizer(
+            packetSink = writeInterleaved,
+            closeTarget = { closeSocketQuietly(controlSocket) },
+            onAccessUnitSent = onAccessUnitSent,
+            onSendError = onSendError,
+        )
+    }
+
     private fun safeLogDebug(message: String) {
         runCatching { Log.d(TAG, message) }
     }
@@ -683,14 +1043,19 @@ class RtspServer(
         val clientRtpPort: Int,
         val clientRtcpPort: Int,
         val packetizer: RtpPacketizer,
+        val transportDescription: String = "${destination.address.hostAddress}:$clientRtpPort",
+        val packetizerLocalPort: Int? = null,
     ) {
         var onAccessUnit: ((EncodedAccessUnit) -> Unit)? = null
+        internal var accessUnitSender: AsyncAccessUnitSender? = null
         private var mediaEnabled = false
         private var droppedBeforePlay = 0
         private var waitForJoinKeyframe = false
         private var droppedBeforeJoin = 0
         private var joinAuEvidenceLogged = false
         private var rtpAuEvidenceLogged = 0
+        private var rtpQueueDropLogs = 0
+        private var rtpSendErrorLogs = 0
 
         fun enablePlayback() {
             if (!mediaEnabled) {
@@ -760,7 +1125,7 @@ class RtspServer(
                 val packetTrace = stats.firstPackets.joinToString(prefix = "[", postfix = "]") { trace ->
                     "seq=${trace.sequenceNumber},ts=${trace.timestamp},m=${trace.marker},bytes=${trace.payloadBytes},nal=${trace.nalType},fuS=${trace.fuStart},fuE=${trace.fuEnd},sent=${trace.sent}"
                 }
-                val message = "RTP AU sent session=$sessionId dest=${destination.address.hostAddress}:$clientRtpPort " +
+                val message = "RTP AU sent session=$sessionId dest=$transportDescription " +
                     "au_bytes=${stats.auBytes} nals=${stats.nalCount} key=${stats.keyFrame} pts_us=${stats.ptsUs} " +
                     "packets=${stats.sentPackets}/${stats.attemptedPackets} errors=${stats.sendErrors} " +
                     "seq=${stats.firstSequenceNumber}-${stats.lastSequenceNumber} ts=${stats.timestamp} marker_packets=${stats.markerPackets} " +
@@ -775,12 +1140,50 @@ class RtspServer(
         }
 
         fun onRtpSendError(error: Exception) {
-            safeLogWarn("RTP send error session=$sessionId dest=${destination.address.hostAddress}:$clientRtpPort error=${error.javaClass.simpleName}:${error.message}")
+            // Rate-limit: a single AU can produce many failing packets when the
+            // transport goes down (e.g. socket closed mid-IDR), so cap the log
+            // volume rather than flooding logcat.
+            if (rtpSendErrorLogs >= RTP_SEND_ERROR_LOG_CAP) return
+            rtpSendErrorLogs++
+            val suffix = if (rtpSendErrorLogs == RTP_SEND_ERROR_LOG_CAP) " (further RTP send errors suppressed)" else ""
+            safeLogWarn("RTP send error session=$sessionId dest=$transportDescription error=${error.javaClass.simpleName}:${error.message}$suffix")
+        }
+
+        internal fun onRtpQueueDrop(event: AccessUnitQueueDropEvent) {
+            val shouldLog = rtpQueueDropLogs < 8 || event.droppedIncoming || event.droppedQueuedKeyframes > 0
+            if (!shouldLog) return
+            safeLogWarn(
+                "RTP AU queue drop session=$sessionId dest=$transportDescription " +
+                    "dropped_queued=${event.droppedQueued} dropped_queued_keyframes=${event.droppedQueuedKeyframes} " +
+                    "dropped_incoming=${event.droppedIncoming} incoming_key=${event.incomingKeyFrame} queue_after=${event.queueSizeAfter}"
+            )
+            rtpQueueDropLogs++
         }
 
         fun disconnect() {
-            packetizer.close()
-            Log.i(TAG, "RTSP client disconnected ($sessionId)")
+            val sender = accessUnitSender
+            val queueDepthBeforeClose = sender?.stats()?.currentQueueDepth ?: 0
+            sender?.close() ?: packetizer.close()
+            val senderStats = sender?.stats()
+            if (senderStats != null) {
+                Log.i(
+                    TAG,
+                    "RTSP client disconnected ($sessionId) sender_summary=" +
+                        "accepted=${senderStats.acceptedAccessUnits} " +
+                        "processed=${senderStats.processedAccessUnits} " +
+                        "queue_before_close=$queueDepthBeforeClose " +
+                        "queue_max=${senderStats.maxQueueDepth} " +
+                        "drop_queued=${senderStats.droppedQueuedAccessUnits} " +
+                        "drop_queued_key=${senderStats.droppedQueuedKeyframes} " +
+                        "drop_incoming=${senderStats.droppedIncomingAccessUnits} " +
+                        "queue_delay_avg_ms=${senderStats.queueDelayAvgMs?.let { String.format("%.1f", it) } ?: "-"} " +
+                        "queue_delay_max_ms=${senderStats.queueDelayMaxMs?.let { String.format("%.1f", it) } ?: "-"} " +
+                        "send_avg_ms=${senderStats.sendDurationAvgMs?.let { String.format("%.1f", it) } ?: "-"} " +
+                        "send_max_ms=${senderStats.sendDurationMaxMs?.let { String.format("%.1f", it) } ?: "-"}"
+                )
+            } else {
+                Log.i(TAG, "RTSP client disconnected ($sessionId)")
+            }
         }
     }
 }

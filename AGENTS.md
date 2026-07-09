@@ -144,6 +144,8 @@ Do not assume a UI action maps to the obvious MAVLink command. Always confirm in
   - source H.264 access-unit assembly + SPS/PPS caching for passthrough RTSP
 - `app/src/main/java/com/atomlink/aoabridge/video/RtspServer.kt`
   - RTSP DESCRIBE/SETUP/PLAY/TEARDOWN
+  - interleaved TCP (`RTP/AVP/TCP`) is the default supported RTSP transport
+  - UDP RTSP `SETUP` is rejected with `461 Unsupported Transport` so clients like QGC/ffplay fall back to TCP
   - passthrough late-join gate still requests source keyframes on PLAY and on source-switch-to-passthrough
 
 Capture-driven parser notes (2026-07):

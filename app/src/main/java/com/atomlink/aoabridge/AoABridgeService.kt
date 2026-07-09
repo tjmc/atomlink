@@ -823,7 +823,7 @@ class AoABridgeService : Service(), UsbSessionListener {
             // GPS
             putExtra(EXTRA_HUD_GPS_SATS, gps?.satelliteCount ?: -1)
             // Altitude / distance
-            putExtra(EXTRA_HUD_ALTITUDE, gps?.altitudeM ?: -1.0)
+            putExtra(EXTRA_HUD_ALTITUDE, gps?.heightFromHomeM ?: -1.0)
             putExtra(EXTRA_HUD_DISTANCE, gps?.distFromHomeM ?: -1.0)
             // Heading
             putExtra(EXTRA_HUD_HEADING, gps?.headingDeg ?: -1.0)

@@ -13,6 +13,33 @@ import java.util.concurrent.TimeUnit
 class RtspServerTest {
 
     @Test
+    fun parsesTcpInterleavedSetupTransport() {
+        val server = RtspServer(
+            port = 0,
+            onAccessUnit = {},
+        )
+
+        val parsed = server.parseSetupTransport("RTP/AVP/TCP;unicast;interleaved=0-1;mode=play")
+
+        require(parsed is RtspServer.SetupTransport.TcpInterleaved)
+        assertEquals(0, parsed.rtpChannel)
+        assertEquals(1, parsed.rtcpChannel)
+    }
+
+    @Test
+    fun rejectsUdpSetupTransportDuringTcpOnlyExperiment() {
+        val server = RtspServer(
+            port = 0,
+            onAccessUnit = {},
+        )
+
+        val parsed = server.parseSetupTransport("RTP/AVP;unicast;client_port=5004-5005")
+
+        require(parsed is RtspServer.SetupTransport.Udp)
+        assertEquals(false, server.isSetupTransportSupported(parsed))
+    }
+
+    @Test
     fun playRequestsSourceKeyframeWhenPassthroughActiveEvenIfEncoderExists() {
         var sourceRequests = 0
         val server = RtspServer(

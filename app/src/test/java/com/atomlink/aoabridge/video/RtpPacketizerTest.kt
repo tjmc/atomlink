@@ -1,5 +1,6 @@
 package com.atomlink.aoabridge.video
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -8,6 +9,28 @@ import java.net.DatagramSocket
 import java.net.InetSocketAddress
 
 class RtpPacketizerTest {
+
+    @Test
+    fun supportsCustomPacketSinkForInterleavedTcp() {
+        val packets = mutableListOf<ByteArray>()
+        val packetizer = RtpPacketizer(
+            packetSink = { packet -> packets += packet.copyOf() },
+        )
+
+        packetizer.sendAccessUnit(
+            EncodedAccessUnit(
+                data = h264PFrame(),
+                isKeyFrame = false,
+                ptsUs = 123_456L,
+            )
+        )
+
+        assertEquals(1, packets.size)
+        assertTrue(packets.single().size > 12)
+        assertEquals(0x80.toByte(), packets.single()[0])
+        assertEquals(96.toByte(), (packets.single()[1].toInt() and 0x7F).toByte())
+        assertArrayEquals(byteArrayOf(0x61, 0x9A.toByte(), 0x10), packets.single().copyOfRange(12, 15))
+    }
 
     @Test
     fun normalizesHugePtsToSessionLocalRtpTimestamp() {
