@@ -1,5 +1,68 @@
 # Changelog
 
+## 1.3.0 — 2026-07-09
+
+Video streaming and preview release. Adds in-app live preview, H.264 passthrough RTSP, interleaved TCP transport, and smarter video recovery.
+
+### New features
+
+**Video / preview**
+
+- In-app live preview surface on Android
+- Fullscreen video HUD with telemetry badges and bottom-sheet details panel
+- H.264 RTSP passthrough path for lower-latency streaming
+- Source H.264 access-unit assembly and passthrough SPS/PPS caching
+- Async RTP sender so RTSP packetization/send no longer runs on the USB reader thread
+- Interleaved RTSP/TCP transport support, now the default RTSP path
+- Binary-aware RTSP frame reader for interleaved TCP sessions
+
+**Video recovery**
+
+- New `VideoIdrCoordinator` for startup/bootstrap and runtime recovery IDR policy
+- Startup bootstrap retry loop after preview restart
+- Immediate recovery IDR on decoder stall, source frame loss, decoder queue overflow, and USB reconnect/session restart
+- Recovery retries now continue while parsed video input is still active and stop on fresh SPS/VPS or idle input
+- Reconnect IDR burst for reopened USB sessions
+
+**Telemetry / UI**
+
+- Preview HUD altitude now shows AGL (`heightFromHomeM`)
+- Telemetry text now distinguishes `Altitude MSL` and `Altitude AGL`
+- Invalid/missing GPS altitude is now treated as unavailable instead of silently clamped to `0`
+
+**Logging / tooling**
+
+- `adb-pull-logs.sh` now includes logcat by default
+- Add `--skip-logcat` and compatibility `--logcat` flags
+- Expanded Android video guidance and recovery notes in docs
+
+### Bug fixes
+
+**RTSP / streaming**
+
+- Harden passthrough late-join path so RTSP clients connecting after stream start get a cleaner keyframe join
+- Reject RTSP UDP `SETUP` with `461 Unsupported Transport` so clients fall back to the more reliable interleaved TCP path
+- Ensure interleaved RTSP socket teardown unblocks blocked sender writes on disconnect
+
+**Recovery**
+
+- Bootstrap IDR loop now stops on real SPS/VPS arrival and decoder initialization
+- Decoder queue backpressure now triggers source IDR recovery instead of only dropping backlog
+- Recovery IDR no longer waits one retry interval before the first request
+
+### Tests
+
+- Add `VideoIdrCoordinatorTest`, `PreviewBootstrapperTest`, `DecoderQueueBackpressureTest`
+- Add `H264AccessUnitAssemblerTest`, `H264PassthroughControllerTest`
+- Add `AsyncAccessUnitSenderTest`, `RtpPacketizerTest`, `RtspFrameReaderTest`, `RtspTcpDisconnectUnblocksSenderTest`
+- Expand `RtspServerTest`
+
+### Documentation
+
+- Sync Android AGENTS/TODO guidance with the new preview, RTSP, and recovery behavior
+
+---
+
 ## 1.2.0 — 2026-07-06
 
 Camera control, Android 14 compatibility, and startup reliability release.
