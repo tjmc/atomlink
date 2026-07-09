@@ -125,6 +125,27 @@ Do not assume a UI action maps to the obvious MAVLink command. Always confirm in
 - `app/src/main/java/com/atomlink/aoabridge/telemetry/TelemetryModels.kt`
 - `app/src/main/java/com/atomlink/aoabridge/telemetry/TelemetryObserver.kt`
 
+### Video / RTSP / preview
+- `app/src/main/java/com/atomlink/aoabridge/video/PhoneVideoController.kt`
+  - top-level video owner for preview + RTSP
+  - feeds `VideoIdrCoordinator` with parsed frame activity
+  - periodic stats now include decoder init/reinit/release/overflow/starvation counters and last init/release reasons
+- `app/src/main/java/com/atomlink/aoabridge/video/PreviewBootstrapper.kt`
+  - preview restart bootstrap (`preview off` → `LiveViewParams` → `preview on` → immediate `0x1200/0xD9` IDR)
+- `app/src/main/java/com/atomlink/aoabridge/video/VideoIdrCoordinator.kt`
+  - bootstrap retry loop at 1 Hz after the bootstrapper's initial IDR
+  - recovery retry loop sends its first IDR immediately, then retries at 1 Hz while video input still looks alive
+  - recovery stops on fresh SPS/VPS or after input-idle timeout (`video_input_idle`), not just on a small fixed retry cap
+- `app/src/main/java/com/atomlink/aoabridge/video/DecoderController.kt`
+  - `MediaCodec` lifecycle, parameter-set caching, watchdog recovery, queue backpressure
+  - queue overflow drains now trigger `onDecoderRecoveryRequested("queue_overflow")`
+  - watchdog stalls trigger `onDecoderRecoveryRequested("stall_timeout")` and log codec release/reinit reasons
+- `app/src/main/java/com/atomlink/aoabridge/video/H264PassthroughController.kt`
+  - source H.264 access-unit assembly + SPS/PPS caching for passthrough RTSP
+- `app/src/main/java/com/atomlink/aoabridge/video/RtspServer.kt`
+  - RTSP DESCRIBE/SETUP/PLAY/TEARDOWN
+  - passthrough late-join gate still requests source keyframes on PLAY and on source-switch-to-passthrough
+
 Capture-driven parser notes (2026-07):
 - Android now routes the common FE-wire keys seen in `atom_captures/`, including
   `0x0502` (home point), `0x0602/0x0702` (flight log / flight record path),
@@ -319,6 +340,26 @@ When validating with QGC on-device, verify these separately:
 - ODID component `236` is visible to QGC
 - QGC ODID updates trigger Potensic RID WRITE
 
+### Video flow
+- startup bootstrap restarts preview and sends an immediate source IDR
+- recovery IDR starts immediately on:
+  - decoder stall (`stall_timeout`)
+  - decoder-queue overflow (`queue_overflow`)
+  - H12/source frame loss (`h12_gap`, `h12_wrap`) once decoder recovery is considered ready
+- repeated recovery retries continue at 1 Hz while parsed video input is still arriving
+- SPS/VPS arrival stops bootstrap/recovery retries
+- periodic logcat stats expose:
+  - `decoder_inits`, `decoder_reinits`, `decoder_releases`
+  - `decoder_overflows`, `decoder_starvations`
+  - `decoder_last_init_reason`, `decoder_last_release_reason`
+- validate recovery with logcat by looking for reasons such as:
+  - `queue_overflow`
+  - `stall_timeout`
+  - `h12_gap`
+  - `h12_wrap`
+  - `sps_or_vps_seen`
+  - `video_input_idle`
+
 ---
 
 ## Current known gaps / next likely work
@@ -347,7 +388,11 @@ These are the most likely follow-ups:
    - richer status for QGC where runtime logs show it still helps
    - fill any remaining small/status-only parity gaps driven by real QGC behavior
 
-6. **Network/UI polish**
+6. **Video recovery runtime validation**
+   - confirm the `queue_overflow` / `stall_timeout` / `h12_gap` / `h12_wrap` / `video_input_idle` paths on real devices
+   - verify the smarter recovery policy improves recovery without spamming IDRs during hard disconnects
+
+7. **Network/UI polish**
    - optional phone IP display
    - connected QGC endpoint display
 
@@ -403,6 +448,7 @@ heartbeat based on this detection (`true` in Mode 1, `false` in Mode 2).
   QGC may use `DO_SET_MODE`.
 - Do not reintroduce app-owned RID config UI unless explicitly requested.
 - Do not assume app-private logs are directly pullable without `run-as` or Share Logs.
+- Do not remove RTSP `PLAY` → source keyframe request behavior or the local post-gap encoder sync-frame recovery without replacement runtime evidence.
 
 ---
 

@@ -31,9 +31,12 @@ class PhoneVideoController(
     companion object {
         private const val TAG = "PhoneVideoController"
         private const val H12_LONG_INTERVAL_WARN_MS = 150L
-        // Official app behavior (confirmed by capture + runtime observation):
-        // request IDR only at startup, retrying every ~1s until the stream starts
-        // flowing, then STOP. No IDR during steady streaming, none per-gap.
+        // VideoIdrCoordinator owns bootstrap/recovery IDR retries. Patch 2
+        // wired bootstrap exits on parameter-set arrival and decoder init.
+        // Patch 3 added decoder-watchdog-triggered recovery retries. Patch 4
+        // added remote recovery retries on H12/source frame loss. Patch 5
+        // adds a 2-shot immediate USB reconnect/session-restart burst as an
+        // Atom 2 approximation of the stock app's link-switch burst.
         private const val STARTUP_IDR_INTERVAL_MS = 1000L
         private const val STARTUP_IDR_MAX_ATTEMPTS = 15
         // Reader-thread stall threshold: onAoAVideoPayload runs on the USB reader
@@ -83,6 +86,7 @@ class PhoneVideoController(
     private var encoderController: EncoderController? = null
     private var rtspServer: RtspServer? = null
     private var passthroughController: H264PassthroughController? = null
+    private var idrCoordinator: VideoIdrCoordinator? = null
 
     // Preview surface from MainActivity's SurfaceView. Optional — the RTSP
     // path works even if no preview is ever attached.
@@ -116,9 +120,8 @@ class PhoneVideoController(
     @Volatile private var rxMaxHandlerMs = 0L
     @Volatile private var rxLongHandlerEvents = 0L
 
-    // ── Startup source-IDR retry loop (mirrors official requestIdrJob) ──
-    private var idrLoopThread: Thread? = null
-    @Volatile private var idrLoopRunning = false
+    // ── Startup source-IDR retry policy ──
+    // Owned by VideoIdrCoordinator as of Patch 1.
 
     /**
      * Set/replace/clear the preview Surface from the UI.
@@ -138,7 +141,7 @@ class PhoneVideoController(
     /**
      * Start the video pipeline. Called when the USB accessory is opened.
      */
-    fun start() {
+    fun start(isReconnect: Boolean = false) {
         if (started) {
             Log.w(TAG, "start() called but already started — ignoring")
             return
@@ -162,23 +165,29 @@ class PhoneVideoController(
         rxMaxInterCallGapMs = 0L
         rxMaxHandlerMs = 0L
         rxLongHandlerEvents = 0L
-        Log.i(TAG, "Video controller starting (preview + RTSP)")
+        Log.i(TAG, "Video controller starting (preview + RTSP) isReconnect=$isReconnect")
         onStatus("video_starting", "Video pipeline starting", null)
 
         // 1. Initialize h12 parser.
         h12Assembler = H12FrameAssembler(onFrame = ::onH12Frame)
 
         // 2. Initialize passthrough controller (used when source is H.264).
-        passthroughController = H264PassthroughController(onAccessUnit = { au ->
-            rtspServer?.feedAccessUnit(au)
-        })
+        passthroughController = H264PassthroughController(
+            onAccessUnit = { au ->
+                rtspServer?.feedPassthroughAccessUnit(au)
+            },
+            onParameterSetsSeen = {
+                idrCoordinator?.onSpsOrVpsSeen()
+            },
+        )
 
         // 3. Initialize RTSP server.
         rtspServer = RtspServer(port = 8554, onAccessUnit = { _ ->
-            // No-op — encoder routes via feedAccessUnit() directly.
+            // No-op — explicit source-specific feed methods are used.
         }, onClientCountChanged = { count ->
             Log.d(TAG, "RTSP client count: $count")
         })
+        rtspServer?.setPlaybackSource(RtspServer.PlaybackSource.ENCODER)
         rtspServer?.start()
 
         // 3. Decoder controller is NOT started yet — wait for first h12 frame
@@ -186,17 +195,33 @@ class PhoneVideoController(
 
         // 4. Wire source keyframe requests for passthrough mode (QGC PLAY).
         rtspServer?.setKeyframeRequester {
-            if (bootstrapper?.requestIdr(source = "video_rtsp_play") == true) {
+            val sent = bootstrapper?.requestIdr(source = "video_rtsp_play") == true
+            if (sent) {
                 sourceIdrRequests++
             }
+            Log.i(TAG, "RTSP PLAY source IDR request sent=$sent mode=$pipelineMode")
+            sent
         }
 
         // 5. Bootstrap preview — request H.264 source for passthrough eligibility.
         bootstrapper = PreviewBootstrapper(txQueue)
+        idrCoordinator = VideoIdrCoordinator(
+            requestIdr = { source ->
+                val sent = bootstrapper?.requestIdr(source = source) == true
+                if (sent) {
+                    sourceIdrRequests++
+                }
+                sent
+            },
+            bootstrapIntervalMs = STARTUP_IDR_INTERVAL_MS,
+            bootstrapMaxAttempts = STARTUP_IDR_MAX_ATTEMPTS,
+        )
         bootstrapper?.bootstrap(preferH265 = false)
-
-        // Retry IDR until the stream starts flowing, then stop.
-        startStartupIdrLoop()
+        if (isReconnect) {
+            Log.i(TAG, "Reconnect burst armed for this video session")
+            idrCoordinator?.onTransportReconnected()
+        }
+        idrCoordinator?.onPreviewStarted()
 
         Log.i(TAG, "Video controller started, waiting for stream dimensions")
         onStatus("video_waiting", "Waiting for video stream", null)
@@ -209,7 +234,8 @@ class PhoneVideoController(
         if (!started) return
         started = false
         Log.i(TAG, "Video controller stopping")
-        stopStartupIdrLoop()
+        idrCoordinator?.stop()
+        idrCoordinator = null
         synchronized(pipelineLock) {
             pipelineReady = false
             pipelineInitFailed = false
@@ -299,6 +325,13 @@ class PhoneVideoController(
                 "decoder_depth=${decs?.queueDepth ?: 0} " +
                 "decoder_dropped=${decs?.framesDropped ?: 0} " +
                 "decoder_decoded=${decs?.framesDecoded ?: 0} " +
+                "decoder_inits=${decs?.decoderInitCount ?: 0} " +
+                "decoder_reinits=${decs?.decoderReinitCount ?: 0} " +
+                "decoder_releases=${decs?.codecReleaseCount ?: 0} " +
+                "decoder_overflows=${decs?.queueOverflowEvents ?: 0} " +
+                "decoder_starvations=${decs?.outputStarvationEvents ?: 0} " +
+                "decoder_last_init_reason=${decs?.lastCodecInitReason ?: "-"} " +
+                "decoder_last_release_reason=${decs?.lastCodecReleaseReason ?: "-"} " +
                 "encoder_aus=${encs?.accessUnitsEmitted ?: 0} " +
                 "encoder_keyframes=${encs?.keyframesEmitted ?: 0} " +
                 "encoder_latency_avg_ms=$encAvgMs " +
@@ -324,6 +357,7 @@ class PhoneVideoController(
      */
     private fun onH12Frame(frame: H12Frame) {
         recordInputFrame(frame)
+        idrCoordinator?.onVideoInputSeen()
 
         // Capture dimensions on first valid frame.
         if (streamWidth == 0 && frame.width > 0 && frame.height > 0) {
@@ -382,9 +416,12 @@ class PhoneVideoController(
             if (pipelineMode == PipelineMode.PASSTHROUGH) return
             pipelineMode = PipelineMode.PASSTHROUGH
 
-            // Wire passthrough SPS/PPS to RTSP for SDP.
-            // SDP will be updated on next DESCRIBE; SPS/PPS arrive in first frames.
+            // Wire passthrough SPS/PPS to RTSP for SDP and make it the only
+            // source allowed to feed RTP. The preview transcode encoder stays
+            // alive for the on-phone preview but must not interleave with the
+            // source H.264 stream sent to RTSP clients.
             rtspServer?.setPassthrough(passthroughController!!)
+            rtspServer?.switchPlaybackSourceToPassthroughAndRejoinActiveClient()
 
             Log.i(TAG, "Switched to H.264 passthrough mode for RTSP")
             onStatus("video_passthrough", "H.264 passthrough (no transcode)", getRtspUri())
@@ -415,7 +452,7 @@ class PhoneVideoController(
             width = w,
             height = h,
             onAccessUnit = { au ->
-                rtspServer?.feedAccessUnit(au)
+                rtspServer?.feedEncoderAccessUnit(au)
             }
         )
         val encoderSurface = encoderController?.start()
@@ -445,7 +482,18 @@ class PhoneVideoController(
         previewSurface?.let { relay.setPreviewSurface(it) }
 
         // 3. Decoder.
-        val dec = DecoderController(outputSurface = decoderSurface)
+        val dec = DecoderController(
+            outputSurface = decoderSurface,
+            onParameterSetsSeen = {
+                idrCoordinator?.onSpsOrVpsSeen()
+            },
+            onDecoderInitialized = {
+                idrCoordinator?.onDecoderInitialized()
+            },
+            onDecoderRecoveryRequested = { reason ->
+                idrCoordinator?.onDecoderRecoveryRequested(reason)
+            },
+        )
         try {
             dec.start()
         } catch (e: Exception) {
@@ -462,6 +510,9 @@ class PhoneVideoController(
 
         // Wire RTSP server to encoder for SDP + sync-frame requests.
         rtspServer?.setEncoder(encoderController!!)
+        if (pipelineMode != PipelineMode.PASSTHROUGH) {
+            rtspServer?.setPlaybackSource(RtspServer.PlaybackSource.ENCODER)
+        }
 
         pipelineReady = true
         val rtspUri = getRtspUri()
@@ -503,6 +554,10 @@ class PhoneVideoController(
                     h12SequenceGapEvents++
                     h12FramesMissingEstimate += gap.toLong()
                     Log.w(TAG, "H12 sequence gap: last=$lastH12Sequence current=${frame.sequence} missing=$gap intra=${frame.intraFlag}")
+                    passthroughController?.resetAssembler()
+                    if (isRemoteFrameLossRecoveryReady()) {
+                        idrCoordinator?.onFrameLossDetected("h12_gap")
+                    }
                     pendingSyncAfterGap = true
                     cleanFramesSinceGap = 0
                 }
@@ -512,6 +567,10 @@ class PhoneVideoController(
                         h12SequenceGapEvents++
                         h12FramesMissingEstimate += gap.toLong()
                         Log.w(TAG, "H12 sequence wrap: last=$lastH12Sequence current=${frame.sequence} missing=$gap intra=${frame.intraFlag}")
+                        passthroughController?.resetAssembler()
+                        if (isRemoteFrameLossRecoveryReady()) {
+                            idrCoordinator?.onFrameLossDetected("h12_wrap")
+                        }
                         pendingSyncAfterGap = true
                         cleanFramesSinceGap = 0
                     }
@@ -536,6 +595,10 @@ class PhoneVideoController(
         lastH12FrameAtNs = frame.receivedAtNs
     }
 
+    private fun isRemoteFrameLossRecoveryReady(): Boolean {
+        return pipelineReady && decoderController?.getState() == DecoderState.READY
+    }
+
     /**
      * Force the H264 encoder to emit a keyframe after source loss has subsided,
      * throttled so a burst of gaps can't spam sync-frame requests.
@@ -550,38 +613,6 @@ class PhoneVideoController(
         Log.i(TAG, "Recovery keyframe requested after source gap")
     }
 
-    private fun startStartupIdrLoop() {
-        if (idrLoopRunning) return
-        idrLoopRunning = true
-        val thread = Thread {
-            Log.i(TAG, "Startup IDR retry loop started")
-            var attempts = 0
-            while (idrLoopRunning && started && lastH12Sequence < 0 && attempts < STARTUP_IDR_MAX_ATTEMPTS) {
-                try {
-                    Thread.sleep(STARTUP_IDR_INTERVAL_MS)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    break
-                }
-                if (!idrLoopRunning || !started || lastH12Sequence >= 0) break
-                attempts++
-                if (bootstrapper?.requestIdr(source = "video_idr_startup") == true) {
-                    sourceIdrRequests++
-                }
-            }
-            Log.i(TAG, "Startup IDR retry loop stopped (attempts=$attempts, streaming=${lastH12Sequence >= 0})")
-        }
-        thread.name = "video-idr-startup"
-        thread.isDaemon = true
-        idrLoopThread = thread
-        thread.start()
-    }
-
-    private fun stopStartupIdrLoop() {
-        idrLoopRunning = false
-        idrLoopThread?.interrupt()
-        idrLoopThread = null
-    }
 
     private data class WifiLinkMetrics(
         val rssiDbm: Int?,

@@ -4,11 +4,39 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 
+/** Trace for one attempted RTP packet send. */
+data class RtpPacketTrace(
+    val sequenceNumber: Int,
+    val timestamp: Int,
+    val marker: Boolean,
+    val payloadBytes: Int,
+    val nalType: Int,
+    val fuStart: Boolean,
+    val fuEnd: Boolean,
+    val sent: Boolean,
+)
+
+/** Summary for one encoded access unit sent over RTP. */
+data class RtpAccessUnitSendStats(
+    val auBytes: Int,
+    val nalCount: Int,
+    val keyFrame: Boolean,
+    val ptsUs: Long,
+    val attemptedPackets: Int,
+    val sentPackets: Int,
+    val sendErrors: Int,
+    val firstSequenceNumber: Int?,
+    val lastSequenceNumber: Int?,
+    val timestamp: Int?,
+    val markerPackets: Int,
+    val firstPackets: List<RtpPacketTrace>,
+)
+
 /**
  * H.264 RTP packetizer (RFC 3984).
  *
  * Supports:
- *  - Single NAL unit packets (type 28)
+ *  - Single NAL unit packets
  *  - FU-A fragmentation (type 28 with FU-A header)
  *
  * Uses payload type 96 and 90 kHz RTP clock.
@@ -22,17 +50,24 @@ class RtpPacketizer(
     private val rtpSocket: DatagramSocket,
     /** Destination address for RTP. */
     private val destination: InetSocketAddress,
+    /** Called after each access unit has been packetized and attempted. */
+    private val onAccessUnitSent: (RtpAccessUnitSendStats) -> Unit = {},
+    /** Called for every UDP send exception. */
+    private val onSendError: (Exception) -> Unit = {},
 ) {
 
     companion object {
         private const val RTP_HEADER_SIZE = 12
         private const val FU_A_HEADER_SIZE = 2  // FU indicator + FU header
         private const val NAL_TYPE_FU_A = 28
+        private const val FIRST_PACKET_TRACE_LIMIT = 8
     }
 
     // RTP state.
     private var ssrc = (0x1000000L..0xFFFFFFFL).random()
     private var sequenceNumber = (0..65535).random()
+    private var firstPtsUs: Long? = null
+    private val rtpTimestampBase = (0..0x7FFFFFFF).random()
 
     /**
      * Packetize an H.264 access unit and send it as one or more RTP packets.
@@ -43,29 +78,66 @@ class RtpPacketizer(
         val nals = splitNalUnits(au.data)
         if (nals.isEmpty()) return
 
+        var attemptedPackets = 0
+        var sentPackets = 0
+        var sendErrors = 0
+        var markerPackets = 0
+        var firstSequence: Int? = null
+        var lastSequence: Int? = null
+        var rtpTimestamp: Int? = null
+        val firstPacketTraces = mutableListOf<RtpPacketTrace>()
+
         for ((index, nal) in nals.withIndex()) {
-            val marker = index == nals.lastIndex
-            if (nal.size <= maxPayloadSize) {
-                sendSingleNalPacket(nal, au.ptsUs, marker)
+            val markerOnNal = index == nals.lastIndex
+            val payloads = if (nal.size <= maxPayloadSize) {
+                listOf(nal to markerOnNal)
             } else {
-                sendFuAPackets(nal, au.ptsUs, marker)
+                buildFuAPayloads(nal, markerOnNal)
+            }
+
+            for ((payload, marker) in payloads) {
+                attemptedPackets++
+                if (marker) markerPackets++
+                val result = sendRtpPacket(payload, au.ptsUs, marker)
+                if (result.sent) {
+                    sentPackets++
+                } else {
+                    sendErrors++
+                    result.error?.let { onSendErrorSafely(it) }
+                }
+                if (firstSequence == null) firstSequence = result.trace.sequenceNumber
+                lastSequence = result.trace.sequenceNumber
+                if (rtpTimestamp == null) rtpTimestamp = result.trace.timestamp
+                if (firstPacketTraces.size < FIRST_PACKET_TRACE_LIMIT) {
+                    firstPacketTraces += result.trace
+                }
             }
         }
-    }
 
-    /**
-     * Send a single NAL unit as one RTP packet.
-     */
-    private fun sendSingleNalPacket(nal: ByteArray, ptsUs: Long, marker: Boolean) {
-        if (nal.isEmpty()) return
-        sendRtpPacket(nal, ptsUs, marker)
+        onAccessUnitSentSafely(
+            RtpAccessUnitSendStats(
+                auBytes = au.data.size,
+                nalCount = nals.size,
+                keyFrame = au.isKeyFrame,
+                ptsUs = au.ptsUs,
+                attemptedPackets = attemptedPackets,
+                sentPackets = sentPackets,
+                sendErrors = sendErrors,
+                firstSequenceNumber = firstSequence,
+                lastSequenceNumber = lastSequence,
+                timestamp = rtpTimestamp,
+                markerPackets = markerPackets,
+                firstPackets = firstPacketTraces,
+            )
+        )
     }
 
     /**
      * Fragment a large NAL unit using FU-A (RFC 3984).
      */
-    private fun sendFuAPackets(nal: ByteArray, ptsUs: Long, markerOnLastFragment: Boolean) {
-        if (nal.size <= 1) return
+    private fun buildFuAPayloads(nal: ByteArray, markerOnLastFragment: Boolean): List<Pair<ByteArray, Boolean>> {
+        if (nal.size <= 1) return emptyList()
+        val payloads = mutableListOf<Pair<ByteArray, Boolean>>()
         val fragSize = maxPayloadSize - FU_A_HEADER_SIZE
         var offset = 1 // Skip original NAL header.
         val nalEnd = nal.size
@@ -80,31 +152,33 @@ class RtpPacketizer(
             val originalType = nal[0].toInt() and 0x1F
             val fuHeader = startBit or endBit or originalType
 
-            val rtpPayload = ByteArray(2 + chunkSize)
+            val rtpPayload = ByteArray(FU_A_HEADER_SIZE + chunkSize)
             rtpPayload[0] = fuIndicator.toByte()
             rtpPayload[1] = fuHeader.toByte()
-            System.arraycopy(nal, offset, rtpPayload, 2, chunkSize)
+            System.arraycopy(nal, offset, rtpPayload, FU_A_HEADER_SIZE, chunkSize)
 
-            sendRtpPacket(rtpPayload, ptsUs, markerOnLastFragment && isLastFragment)
-
+            payloads += rtpPayload to (markerOnLastFragment && isLastFragment)
             offset += chunkSize
         }
+
+        return payloads
     }
 
     /**
      * Build and send an RTP packet.
      */
-    private fun sendRtpPacket(payload: ByteArray, ptsUs: Long, marker: Boolean) {
+    private fun sendRtpPacket(payload: ByteArray, ptsUs: Long, marker: Boolean): PacketSendResult {
         val packet = ByteArray(RTP_HEADER_SIZE + payload.size)
+        val currentSequenceNumber = sequenceNumber
+        val timestamp = rtpTimestampForPts(ptsUs)
 
         // RTP header.
         packet[0] = 0x80.toByte()  // Version=2, P=0, X=0, CC=0
         packet[1] = (payloadType or if (marker) 0x80 else 0x00).toByte()
         // Sequence number (big-endian).
-        packet[2] = (sequenceNumber shr 8).toByte()
-        packet[3] = sequenceNumber.toByte()
+        packet[2] = (currentSequenceNumber shr 8).toByte()
+        packet[3] = currentSequenceNumber.toByte()
         // Timestamp (90 kHz clock, big-endian).
-        val timestamp = (ptsUs * 90 / 1000).toInt()
         packet[4] = (timestamp shr 24).toByte()
         packet[5] = (timestamp shr 16).toByte()
         packet[6] = (timestamp shr 8).toByte()
@@ -118,14 +192,61 @@ class RtpPacketizer(
         // Payload.
         System.arraycopy(payload, 0, packet, RTP_HEADER_SIZE, payload.size)
 
-        try {
+        val trace = buildPacketTrace(
+            payload = payload,
+            sequenceNumber = currentSequenceNumber,
+            timestamp = timestamp,
+            marker = marker,
+            sent = false,
+        )
+
+        return try {
             val dg = DatagramPacket(packet, packet.size, destination)
             rtpSocket.send(dg)
+            PacketSendResult(
+                sent = true,
+                error = null,
+                trace = trace.copy(sent = true),
+            )
         } catch (e: Exception) {
-            // Silently drop on send errors (client may have disconnected).
+            PacketSendResult(
+                sent = false,
+                error = e,
+                trace = trace,
+            )
+        } finally {
+            incrementSequenceNumber()
         }
+    }
 
-        incrementSequenceNumber()
+    private fun rtpTimestampForPts(ptsUs: Long): Int {
+        val first = firstPtsUs ?: ptsUs.also { firstPtsUs = it }
+        val deltaUs = (ptsUs - first).coerceAtLeast(0L)
+        val deltaTicks = deltaUs * 90L / 1000L
+        return ((rtpTimestampBase.toLong() + deltaTicks) and 0xFFFFFFFFL).toInt()
+    }
+
+    private fun buildPacketTrace(
+        payload: ByteArray,
+        sequenceNumber: Int,
+        timestamp: Int,
+        marker: Boolean,
+        sent: Boolean,
+    ): RtpPacketTrace {
+        val payloadNalType = if (payload.isNotEmpty()) payload[0].toInt() and 0x1F else -1
+        val isFuA = payloadNalType == NAL_TYPE_FU_A && payload.size >= FU_A_HEADER_SIZE
+        val nalType = if (isFuA) payload[1].toInt() and 0x1F else payloadNalType
+        val fuHeader = if (isFuA) payload[1].toInt() and 0xFF else 0
+        return RtpPacketTrace(
+            sequenceNumber = sequenceNumber,
+            timestamp = timestamp,
+            marker = marker,
+            payloadBytes = payload.size,
+            nalType = nalType,
+            fuStart = isFuA && (fuHeader and 0x80) != 0,
+            fuEnd = isFuA && (fuHeader and 0x40) != 0,
+            sent = sent,
+        )
     }
 
     /**
@@ -172,10 +293,32 @@ class RtpPacketizer(
         sequenceNumber = (sequenceNumber + 1) and 0xFFFF
     }
 
+    private fun onAccessUnitSentSafely(stats: RtpAccessUnitSendStats) {
+        try {
+            onAccessUnitSent(stats)
+        } catch (_: Throwable) {
+            // Keep RTP delivery independent from diagnostics.
+        }
+    }
+
+    private fun onSendErrorSafely(error: Exception) {
+        try {
+            onSendError(error)
+        } catch (_: Throwable) {
+            // Keep RTP delivery independent from diagnostics.
+        }
+    }
+
     /** Close the RTP socket. */
     fun close() {
         if (!rtpSocket.isClosed) {
             rtpSocket.close()
         }
     }
+
+    private data class PacketSendResult(
+        val sent: Boolean,
+        val error: Exception?,
+        val trace: RtpPacketTrace,
+    )
 }

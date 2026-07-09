@@ -32,13 +32,13 @@ class PreviewBootstrapper(private val txQueue: UsbTxQueue) {
      * @param preferH265 If true, request H.265 source from the drone.
      */
     fun bootstrap(preferH265: Boolean = false) {
-        Log.i(TAG, "Bootstrapping preview (preferH265=$preferH265)")
+        debugLogInfo("Bootstrapping preview (preferH265=$preferH265)")
 
         // 1. Stop preview to force a clean stream restart.
         //    The drone only sends VPS/SPS/PPS at stream start.
         val stopFrame = buildCameraFunctionFrame(isPreviewOpen = false)
         txQueue.offer(stopFrame, "video_bootstrap_preview_off")
-        Log.d(TAG, "Enqueued preview-stop (${stopFrame.size}B)")
+        debugLogDebug("Enqueued preview-stop (${stopFrame.size}B)")
 
         // 2. Send LiveViewParams.
         val liveviewFrame = buildLiveviewParamFrame(
@@ -46,7 +46,7 @@ class PreviewBootstrapper(private val txQueue: UsbTxQueue) {
             h265Level = 0, h265Rate = 5000,
         )
         txQueue.offer(liveviewFrame, "video_bootstrap_liveview")
-        Log.d(TAG, "Enqueued LiveViewParams (${liveviewFrame.size}B)")
+        debugLogDebug("Enqueued LiveViewParams (${liveviewFrame.size}B)")
 
         // 3. Restart preview and request the preferred source codec.
         val startFrame = buildCameraFunctionFrame(
@@ -54,7 +54,7 @@ class PreviewBootstrapper(private val txQueue: UsbTxQueue) {
             isH265PreviewOpen = preferH265,
         )
         txQueue.offer(startFrame, "video_bootstrap_preview_on")
-        Log.d(TAG, "Enqueued preview-start (${startFrame.size}B)")
+        debugLogDebug("Enqueued preview-start (${startFrame.size}B)")
 
         // 4. IDR request for fresh keyframe.
         requestIdr(source = "video_bootstrap_idr")
@@ -67,9 +67,9 @@ class PreviewBootstrapper(private val txQueue: UsbTxQueue) {
         val idrFrame = buildIdrRequestFrame()
         val offered = txQueue.offer(idrFrame, source)
         if (offered) {
-            Log.d(TAG, "Enqueued IDR (${idrFrame.size}B) from $source")
+            debugLogDebug("Enqueued IDR (${idrFrame.size}B) from $source")
         } else {
-            Log.w(TAG, "Dropped IDR request from $source (USB TX queue full)")
+            debugLogWarn("Dropped IDR request from $source (USB TX queue full)")
         }
         return offered
     }
@@ -249,6 +249,18 @@ class PreviewBootstrapper(private val txQueue: UsbTxQueue) {
             put(frameWithoutChecksum)
             put(checksum.toByte())
         }.array()
+    }
+
+    private fun debugLogInfo(message: String) {
+        runCatching { Log.i(TAG, message) }
+    }
+
+    private fun debugLogDebug(message: String) {
+        runCatching { Log.d(TAG, message) }
+    }
+
+    private fun debugLogWarn(message: String) {
+        runCatching { Log.w(TAG, message) }
     }
 
     /**

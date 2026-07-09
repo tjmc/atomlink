@@ -363,8 +363,13 @@ class AoABridgeService : Service(), UsbSessionListener {
         }
         server.start()
 
-        // Start video pipeline
-        videoController?.start()
+        // Start video pipeline. On reopened USB sessions, send a 2-shot
+        // reconnect burst as the Atom-2 approximation of the stock app's
+        // link-switch behavior. This is intentionally broader than a semantic
+        // in-app link/path switch detector.
+        val isReconnect = generation > 1
+        Log.i(TAG, "Starting video pipeline: generation=$generation sessionGeneration=$sessionGeneration isReconnect=$isReconnect")
+        videoController?.start(isReconnect = isReconnect)
 
         // Send INIT frame through shared queue (not direct write) to avoid races.
         usbTxQueue?.offer(INIT_FRAME, "init")

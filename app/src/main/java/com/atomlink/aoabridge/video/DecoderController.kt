@@ -8,6 +8,28 @@ import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
 
+internal fun drainDecoderQueueBackpressure(
+    frameQueue: LinkedBlockingQueue<H12Frame>,
+    maxQueueSize: Int,
+    drainThreshold: Int,
+    onFrameDropped: () -> Unit = {},
+    onOverflowDrained: (drained: Int) -> Unit = {},
+): Int {
+    if (frameQueue.size < maxQueueSize) return 0
+
+    var drained = 0
+    while (frameQueue.size > drainThreshold && drained < (maxQueueSize - drainThreshold)) {
+        if (frameQueue.poll() == null) break
+        drained++
+        onFrameDropped()
+    }
+
+    if (drained > 0) {
+        onOverflowDrained(drained)
+    }
+    return drained
+}
+
 /**
  * Decoder configuration captured from parameter-set NAL units.
  */
@@ -40,6 +62,12 @@ enum class DecoderState {
  */
 class DecoderController(
     private val outputSurface: Surface,
+    /** Called when SPS/PPS/VPS parameter sets are observed in the source stream. */
+    private val onParameterSetsSeen: () -> Unit = {},
+    /** Called after a decoder instance is successfully initialized. */
+    private val onDecoderInitialized: () -> Unit = {},
+    /** Called when decoder watchdog recovery requests a fresh remote IDR loop. */
+    private val onDecoderRecoveryRequested: (reason: String) -> Unit = {},
 ) {
 
     companion object {
@@ -73,12 +101,18 @@ class DecoderController(
     @Volatile private var lastOutputTimeMs = 0L
     @Volatile private var lastInputTimeMs = 0L
 
-    // Stats
+    // Stats / instrumentation
     @Volatile private var framesQueued = 0L
     @Volatile private var framesDropped = 0L
     @Volatile private var framesDecoded = 0L
     @Volatile private var decoderInitCount = 0L
     @Volatile private var decoderStallRecoveries = 0L
+    @Volatile private var decoderReinitCount = 0L
+    @Volatile private var codecReleaseCount = 0L
+    @Volatile private var queueOverflowEvents = 0L
+    @Volatile private var outputStarvationEvents = 0L
+    @Volatile private var lastCodecInitReason: String? = null
+    @Volatile private var lastCodecReleaseReason: String? = null
 
     // Input queue.
     private val frameQueue = LinkedBlockingQueue<H12Frame>(MAX_QUEUE_SIZE)
@@ -103,7 +137,7 @@ class DecoderController(
             consumeLoop()
         }, "DecoderConsumer").apply { priority = Thread.MIN_PRIORITY }
         consumerThread?.start()
-        Log.i(TAG, "Decoder controller started")
+        Log.i(TAG, "Decoder controller started state=$state queueDepth=${frameQueue.size}")
     }
 
     /**
@@ -111,12 +145,13 @@ class DecoderController(
      */
     fun stop() {
         running = false
-        releaseCodec()
+        val queueDepthBeforeClear = frameQueue.size
+        releaseCodec("controller_stop")
         consumerThread?.interrupt()
         consumerThread = null
         frameQueue.clear()
         state = DecoderState.IDLE
-        Log.i(TAG, "Decoder controller stopped")
+        Log.i(TAG, "Decoder controller stopped queueDepth_before_clear=$queueDepthBeforeClear decoded=$framesDecoded dropped=$framesDropped inits=$decoderInitCount reinits=$decoderReinitCount releases=$codecReleaseCount")
     }
 
     /**
@@ -133,15 +168,22 @@ class DecoderController(
             currentHeight = frame.height
         }
 
-        // Backpressure: drop oldest if full.
-        if (frameQueue.size >= MAX_QUEUE_SIZE) {
-            var drained = 0
-            while (frameQueue.size > DRAIN_THRESHOLD && drained < (MAX_QUEUE_SIZE - DRAIN_THRESHOLD)) {
-                frameQueue.poll()
-                drained++
+        // Backpressure: drop oldest if full. If we have to clear decoder
+        // backlog, request a fresh source IDR so the stream can recover from
+        // the discontinuity more quickly.
+        drainDecoderQueueBackpressure(
+            frameQueue = frameQueue,
+            maxQueueSize = MAX_QUEUE_SIZE,
+            drainThreshold = DRAIN_THRESHOLD,
+            onFrameDropped = {
                 framesDropped++
-            }
-        }
+            },
+            onOverflowDrained = { drained ->
+                queueOverflowEvents++
+                Log.w(TAG, "Decoder queue overflow: drained=$drained depth=${frameQueue.size}; requesting IDR recovery")
+                onDecoderRecoveryRequested("queue_overflow")
+            },
+        )
 
         frameQueue.offer(frame)
         framesQueued++
@@ -158,12 +200,18 @@ class DecoderController(
                 val now = System.currentTimeMillis()
                 if (lastInputTimeMs > 0 && (now - lastInputTimeMs) < 500 &&
                     (now - lastOutputTimeMs) > WATCHDOG_TIMEOUT_MS) {
-                    Log.w(TAG, "Decoder stall detected (${now - lastOutputTimeMs}ms no output), recreating")
+                    val starvationMs = now - lastOutputTimeMs
+                    outputStarvationEvents++
+                    Log.w(TAG, "Decoder stall detected (${starvationMs}ms no output), recreating")
+                    onDecoderRecoveryRequested("stall_timeout")
                     val config = getConfig()
-                    releaseCodec()
+                    releaseCodec("stall_timeout")
                     if (config != null) {
-                        initMediaCodec(config)
-                        decoderStallRecoveries++
+                        if (initMediaCodec(config, reason = "stall_recovery")) {
+                            decoderStallRecoveries++
+                        }
+                    } else {
+                        Log.w(TAG, "Decoder stall recovery skipped: no cached config available")
                     }
                 }
             }
@@ -208,40 +256,54 @@ class DecoderController(
 
             // Scan the whole frame for parameter sets.
             // Important: one h12 payload can contain multiple NALs (e.g. VPS+SPS+PPS+IDR).
+            var parameterSetSeen = false
             when (sourceCodec) {
                 SourceCodec.H264 -> {
                     val sps = NalInspector.extractNalByKind(frame.nalBytes, NalKind.H264_SPS)
-                    if (sps != null && !sps.contentEquals(cachedSps)) {
-                        cachedSps = sps
-                        Log.d(TAG, "Cached H.264 SPS (${sps.size} bytes)")
+                    if (sps != null) {
+                        parameterSetSeen = true
+                        if (!sps.contentEquals(cachedSps)) {
+                            cachedSps = sps
+                            Log.d(TAG, "Cached H.264 SPS (${sps.size} bytes)")
+                        }
                     }
                     val pps = NalInspector.extractNalByKind(frame.nalBytes, NalKind.H264_PPS)
-                    if (pps != null && !pps.contentEquals(cachedPps)) {
-                        cachedPps = pps
-                        Log.d(TAG, "Cached H.264 PPS (${pps.size} bytes)")
+                    if (pps != null) {
+                        if (!pps.contentEquals(cachedPps)) {
+                            cachedPps = pps
+                            Log.d(TAG, "Cached H.264 PPS (${pps.size} bytes)")
+                        }
                     }
                 }
                 SourceCodec.H265 -> {
                     val vps = NalInspector.extractNalByKind(frame.nalBytes, NalKind.H265_VPS)
-                    if (vps != null && !vps.contentEquals(cachedVps)) {
-                        cachedVps = vps
-                        Log.d(TAG, "Cached H.265 VPS (${vps.size} bytes)")
+                    if (vps != null) {
+                        parameterSetSeen = true
+                        if (!vps.contentEquals(cachedVps)) {
+                            cachedVps = vps
+                            Log.d(TAG, "Cached H.265 VPS (${vps.size} bytes)")
+                        }
                     }
                     val sps = NalInspector.extractNalByKind(frame.nalBytes, NalKind.H265_SPS)
-                    if (sps != null && !sps.contentEquals(cachedSps)) {
-                        cachedSps = sps
-                        Log.d(TAG, "Cached H.265 SPS (${sps.size} bytes)")
+                    if (sps != null) {
+                        if (!sps.contentEquals(cachedSps)) {
+                            cachedSps = sps
+                            Log.d(TAG, "Cached H.265 SPS (${sps.size} bytes)")
+                        }
                     }
                     val pps = NalInspector.extractNalByKind(frame.nalBytes, NalKind.H265_PPS)
-                    if (pps != null && !pps.contentEquals(cachedPps)) {
-                        cachedPps = pps
-                        Log.d(TAG, "Cached H.265 PPS (${pps.size} bytes)")
+                    if (pps != null) {
+                        if (!pps.contentEquals(cachedPps)) {
+                            cachedPps = pps
+                            Log.d(TAG, "Cached H.265 PPS (${pps.size} bytes)")
+                        }
                     }
                 }
                 null -> {
                     // Before codec detection settles, cache into speculative fields
                     // to avoid mixing H.264 and H.265 param sets in shared caches.
                     NalInspector.extractNalByKind(frame.nalBytes, NalKind.H264_SPS)?.let {
+                        parameterSetSeen = true
                         if (!it.contentEquals(specSps)) {
                             specSps = it
                             Log.d(TAG, "Speculative H.264 SPS (${it.size} bytes)")
@@ -254,6 +316,7 @@ class DecoderController(
                         }
                     }
                     NalInspector.extractNalByKind(frame.nalBytes, NalKind.H265_VPS)?.let {
+                        parameterSetSeen = true
                         if (!it.contentEquals(specVps)) {
                             specVps = it
                             Log.d(TAG, "Speculative H.265 VPS (${it.size} bytes)")
@@ -273,6 +336,9 @@ class DecoderController(
                     }
                 }
             }
+            if (parameterSetSeen) {
+                onParameterSetsSeen()
+            }
 
             // Check if we have all required param sets to initialize decoder.
             if (state == DecoderState.WAITING_FOR_PARAMS) {
@@ -286,9 +352,8 @@ class DecoderController(
                     if (config != null) {
                         Log.i(TAG, "All param sets received, initializing decoder " +
                             "(${config.codec}, ${config.width}x${config.height})")
-                        if (initMediaCodec(config)) {
+                        if (initMediaCodec(config, reason = "param_sets_ready")) {
                             state = DecoderState.READY
-                            decoderInitCount++
                         } else {
                             state = DecoderState.FAILED
                             Log.e(TAG, "Decoder initialization failed")
@@ -310,13 +375,14 @@ class DecoderController(
      *
      * Ports the official app's `HardDecoder.init()` + `setDefaultConfig()` behavior.
      */
-    private fun initMediaCodec(config: DecoderConfig): Boolean {
+    private fun initMediaCodec(config: DecoderConfig, reason: String): Boolean {
         return try {
             val mime = when (config.codec) {
                 SourceCodec.H264 -> "video/avc"
                 SourceCodec.H265 -> "video/hevc"
             }
 
+            Log.i(TAG, "MediaCodec init requested reason=$reason mime=$mime ${config.width}x${config.height} queueDepth=${frameQueue.size}")
             val format = MediaFormat.createVideoFormat(mime, config.width, config.height)
 
             // Set CSDB (codec-specific data) based on codec.
@@ -350,11 +416,18 @@ class DecoderController(
 
             codecInitialized = true
             lastOutputTimeMs = System.currentTimeMillis()
-            Log.i(TAG, "MediaCodec initialized: $mime ${config.width}x${config.height}")
+            decoderInitCount++
+            if (reason != "param_sets_ready") {
+                decoderReinitCount++
+            }
+            lastCodecInitReason = reason
+            Log.i(TAG, "MediaCodec initialized: reason=$reason mime=$mime ${config.width}x${config.height} init_count=$decoderInitCount reinit_count=$decoderReinitCount")
+            onDecoderInitialized()
             true
         } catch (e: Exception) {
-            Log.e(TAG, "MediaCodec init failed", e)
+            Log.e(TAG, "MediaCodec init failed: reason=$reason", e)
             codecInitialized = false
+            lastCodecInitReason = "failed:$reason"
             false
         }
     }
@@ -442,7 +515,11 @@ class DecoderController(
     }
 
     /** Release the MediaCodec. */
-    private fun releaseCodec() {
+    private fun releaseCodec(reason: String) {
+        val hadCodec = codec != null || codecInitialized
+        if (hadCodec) {
+            Log.i(TAG, "MediaCodec release requested reason=$reason queueDepth=${frameQueue.size} decoded=$framesDecoded")
+        }
         try {
             codec?.stop()
         } catch (_: Exception) {}
@@ -451,6 +528,10 @@ class DecoderController(
         } catch (_: Exception) {}
         codec = null
         codecInitialized = false
+        if (hadCodec) {
+            codecReleaseCount++
+            lastCodecReleaseReason = reason
+        }
     }
 
     /**
@@ -487,8 +568,14 @@ class DecoderController(
         val framesDecoded: Long,
         val decoderInitCount: Long,
         val decoderStallRecoveries: Long,
+        val decoderReinitCount: Long,
+        val codecReleaseCount: Long,
+        val queueOverflowEvents: Long,
+        val outputStarvationEvents: Long,
         val queueDepth: Int,
         val codecInitialized: Boolean,
+        val lastCodecInitReason: String?,
+        val lastCodecReleaseReason: String?,
     )
 
     fun stats(): Stats {
@@ -502,8 +589,14 @@ class DecoderController(
             framesDecoded = framesDecoded,
             decoderInitCount = decoderInitCount,
             decoderStallRecoveries = decoderStallRecoveries,
+            decoderReinitCount = decoderReinitCount,
+            codecReleaseCount = codecReleaseCount,
+            queueOverflowEvents = queueOverflowEvents,
+            outputStarvationEvents = outputStarvationEvents,
             queueDepth = frameQueue.size,
             codecInitialized = codecInitialized,
+            lastCodecInitReason = lastCodecInitReason,
+            lastCodecReleaseReason = lastCodecReleaseReason,
         )
     }
 }

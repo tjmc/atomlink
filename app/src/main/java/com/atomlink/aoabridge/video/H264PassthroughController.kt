@@ -20,6 +20,8 @@ import android.util.Log
 class H264PassthroughController(
     /** Callback for access units ready for RTP. */
     private val onAccessUnit: (EncodedAccessUnit) -> Unit,
+    /** Callback when SPS/PPS parameter sets are seen in the source stream. */
+    private val onParameterSetsSeen: () -> Unit = {},
 ) {
 
     companion object {
@@ -34,6 +36,8 @@ class H264PassthroughController(
     @Volatile private var sourceSps: ByteArray? = null
     @Volatile private var sourcePps: ByteArray? = null
     @Volatile private var profileLevelId: String? = null
+
+    private val accessUnitAssembler = H264AccessUnitAssembler()
 
     // Stats.
     @Volatile private var framesForwarded = 0L
@@ -51,6 +55,9 @@ class H264PassthroughController(
 
         // Scan for parameter sets in this frame.
         val (sps, pps) = extractSpsPps(frame.nalBytes)
+        if (sps != null) {
+            onParameterSetsSeen()
+        }
 
         if (sps != null && !sps.contentEquals(sourceSps)) {
             sourceSps = sps
@@ -62,30 +69,32 @@ class H264PassthroughController(
                 val constraintSet = sps[1].toInt() and 0xFF
                 val levelIdc = sps[2].toInt() and 0xFF
                 profileLevelId = String.format("%02X%02X%02X", profileIdc, constraintSet, levelIdc)
-                Log.d(TAG, "Source SPS: profile-level-id=$profileLevelId (${sps.size} bytes)")
+                debugLog("Source SPS: profile-level-id=$profileLevelId (${sps.size} bytes)")
             }
         }
 
         if (pps != null && !pps.contentEquals(sourcePps)) {
             sourcePps = pps
             parameterSetUpdates++
-            Log.d(TAG, "Source PPS updated (${pps.size} bytes)")
+            debugLog("Source PPS updated (${pps.size} bytes)")
         }
 
-        // Determine if this frame contains a keyframe.
-        val isKeyFrame = frame.intraFlag != 0 || containsIdrNal(frame.nalBytes)
-
-        // Forward as an access unit. The nalBytes already contain Annex-B
-        // start codes which the RTP packetizer expects.
-        val au = EncodedAccessUnit(
-            data = frame.nalBytes,
-            isKeyFrame = isKeyFrame,
-            ptsUs = frame.receivedAtNs / 1000, // Convert ns to us
+        val completeAus = accessUnitAssembler.feed(
+            annexB = frame.nalBytes,
+            ptsUs = frame.receivedAtNs / 1000,
         )
+        for (au in completeAus) {
+            onAccessUnit(au)
+            framesForwarded++
+            if (au.isKeyFrame) keyframesForwarded++
+        }
+    }
 
-        onAccessUnit(au)
-        framesForwarded++
-        if (isKeyFrame) keyframesForwarded++
+    /**
+     * Drop any partially assembled H.264 access unit after source frame loss.
+     */
+    fun resetAssembler() {
+        accessUnitAssembler.reset()
     }
 
     /**
@@ -162,6 +171,12 @@ class H264PassthroughController(
             i++
         }
         return null
+    }
+
+    private fun debugLog(message: String) {
+        runCatching {
+            Log.d(TAG, message)
+        }
     }
 
     /** Cached source SPS for SDP generation. */

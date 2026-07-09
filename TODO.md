@@ -236,7 +236,60 @@ Categorized as **done**, **QGC-side / not actionable**, or **still open**.
 ## Video streaming
 
 - [x] Video tearing improved (startup-only IDR strategy)
+- [ ] Validate the newer recovery-IDR paths on-device
+  - confirm immediate recovery on `stall_timeout`
+  - confirm source frame-loss recovery on `h12_gap` / `h12_wrap`
+  - confirm decoder queue backpressure logs `queue_overflow` and requests recovery
+  - confirm retries stop on `sps_or_vps_seen` during healthy recovery
+  - confirm retries stop on `video_input_idle` during hard disconnect / idle input
 - [ ] Investigate remaining tearing during movement (if still noticeable)
+
+### Official-app video parity work
+
+Track the stock-app parity series here. Detailed behavior notes live in
+`../atom_docs/docs/knowledge/08_video.md`; architecture/call-flow notes live in
+`../atom_docs/docs/platforms/android/app_map.md`.
+
+Note: Atom 2 has no 4G/cellular video path. The stock app contains broader
+video-recovery logic, but Android bridge parity work for this hardware should
+focus on USB/AoA + RC link behavior, not 4G feature support.
+
+- [x] Add `VideoIdrCoordinator` skeleton
+- [x] Move bootstrap IDR retry loop out of `PhoneVideoController` into coordinator
+- [x] Cancel IDR retries on H.264 SPS or H.265 VPS arrival
+- [x] Expand decoder lifecycle / recovery callbacks for IDR coordination
+  - [x] decoder-initialized stop signal wired
+  - [x] decoder-watchdog recovery loop trigger wired
+- [x] Trigger remote IDR recovery on H12/source frame loss
+- [x] Add 2-shot immediate IDR burst on USB transport reconnect/session restart
+  - Atom 2 approximation of the stock app's link-switch burst, not a literal path-switch detector
+- [x] Send the first recovery IDR immediately instead of waiting one retry interval
+- [x] Trigger recovery IDR when decoder queue backpressure drains old frames
+- [x] Keep recovery IDR retries alive while parsed video input is still active
+  - stop retries on `video_input_idle` instead of always using a small fixed cap
+- [x] Add decoder recovery instrumentation
+  - codec init / reinit / release counters
+  - queue overflow / output starvation counters
+  - last init/release reasons in periodic video stats
+- [ ] Fix reconnect flapping after USB session reopen
+  - restarting the AoA bridge currently clears it, so reconnect recovery is still incomplete
+  - determine whether the failure is preview-surface-only or also affects RTSP/QGC video
+  - [x] instrument reconnect burst + surface attach/detach + pipeline reset ordering
+  - confirm in logcat whether `isReconnect=true` reaches `PhoneVideoController.start()` and whether reconnect burst logs fire
+- [ ] RTSP UDP transport debt: advertised RTCP/server_port pair is not fully implemented
+  - current SETUP replies advertise `server_port=<rtp>-<rtcp>` for client interop, but only the RTP socket is actually bound/used
+  - ffmpeg/ffplay tolerate this today; stricter RTSP clients may not
+  - either bind a real RTCP socket or stop advertising unsupported RTCP server-port behavior
+- [x] Expand focused video unit tests
+  - [x] `VideoIdrCoordinatorTest`
+  - [x] `PreviewBootstrapperTest`
+  - [x] `DecoderQueueBackpressureTest`
+
+Behavior invariants to preserve while doing this work:
+- [ ] Keep RTSP `PLAY` → source keyframe request behavior
+- [ ] Keep local encoder sync-frame recovery after clean post-gap resume
+- [ ] Keep `0x1200 / 0xD9` wire bytes unchanged
+- [ ] Keep `LiveViewParams` short endianness little-endian
 
 ---
 
