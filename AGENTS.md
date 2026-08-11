@@ -45,7 +45,7 @@ Android currently handles these MAVLink control paths:
 - `MAV_CMD_DO_SET_MODE`
   - `GUIDED (4)` → ACK accepted + temporary heartbeat `custom_mode=4`
   - `AUTO (3)` → mission-start compatibility path
-  - `RTL (6)` and `SMART_RTL (20)` → dispatch Potensic RTH command
+  - `RTL (6)` and `SMART_RTL (21)` → dispatch Potensic RTH command
   - `LAND (9)` → dispatch Potensic land command
   - `LOITER (5)` → ACK accepted no-op
 - `MAV_CMD_COMPONENT_ARM_DISARM`
@@ -189,6 +189,12 @@ For QGC compatibility, Android should usually match Python:
 The real success/failure of mission start is derived from Potensic telemetry and
 logged in mission JSONL.
 
+Mission upload `MISSION_ACK` is intentionally delayed until the Potensic waypoint
+upload succeeds or fails. QGC only waits about 1500ms after the final item, so
+Android sends duplicate final `MISSION_REQUEST_INT` keepalives while the Potensic
+upload is still in progress; QGC resends the already-sent final item and keeps
+waiting for the final truthful `MISSION_ACK`.
+
 ### Mission start confirmation sources
 Mission start is considered confirmed from:
 
@@ -278,10 +284,26 @@ Plain `adb pull /data/user/0/...` will fail with permission denied.
 - `mavlink-*.jsonl`
   - inbound/outbound MAVLink
   - use this first to see what QGC actually sent
+  - since 2026-08-11 also carries `mavlink_command_dispatched` records that
+    summarize inbound command → `consumed_by_builtin` → ACK result/source
+    component → Potensic frame tags emitted at the builtin layer. See
+    `atom_docs/docs/plans/2026-08-11-mavlink-dispatch-trace-and-analyzer.md`.
 - `mission-*.jsonl`
   - Potensic K-frames for mission and Remote ID
   - mission lifecycle logging
   - start-confirmation and failure reasons
+
+### Dispatch/ACK anomaly analyzer
+
+```bash
+python3 /home/tj/code/atom2/atomlink_python/tools/analyze_mavlink_dispatch.py <mavlink-*.jsonl>
+python3 /home/tj/code/atom2/atomlink_python/tools/analyze_mavlink_dispatch.py --detailed <mavlink-*.jsonl>
+```
+
+Detects two classes of bug this tree keeps hitting: inbound commands with no
+ACK (missing-handler bugs like `f7016dc`) and ACKs with wrong source
+component (routing bugs like `f1c4cc5`). Exit code 0 if no anomalies, 1
+if any.
 
 ### Practical debugging rule
 If a QGC button “does nothing”, check `mavlink-*.jsonl` before touching code.

@@ -17,6 +17,10 @@ class MissionNormalizer {
         const val MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL = 214
         const val MAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW = 2055
         const val MAV_CMD_IMAGE_START_CAPTURE = 2000
+        const val MAV_CMD_VIDEO_START_CAPTURE = 2500
+        const val MAV_CMD_VIDEO_STOP_CAPTURE = 2501
+        const val MAV_CMD_CONDITION_GATE = 4501
+        const val MAV_FRAME_GLOBAL = 0
     }
 
     fun parseMissionTriggerConfig(
@@ -120,7 +124,9 @@ class MissionNormalizer {
                     takeoffIndex = index
                 }
 
-                MAV_CMD_NAV_WAYPOINT -> {
+                MAV_CMD_NAV_WAYPOINT,
+                MAV_CMD_CONDITION_GATE,
+                -> {
                     waypoints += NormalizedWaypoint(
                         latE7 = item.x,
                         lngE7 = item.y,
@@ -183,6 +189,19 @@ class MissionNormalizer {
                         triggerKind = "dist"
                     } else if (foundTrigger) {
                         if (hasRemainingNavWaypoints(items, index + 1)) {
+                            if (triggerKind == "dist" && hasFutureMatchingTriggerDistanceEnable(
+                                    items,
+                                    index + 1,
+                                    triggerDistEnabledVal,
+                                )
+                            ) {
+                                // QGC Survey in recent releases commonly gates camera triggering
+                                // around each transect with repeated DO_SET_CAM_TRIGG_DIST enable
+                                // and disable commands. Potensic missions expose one mission-wide
+                                // interval, so tolerate the intermediate disable and preserve the
+                                // original trigger distance instead of rejecting normal QGC output.
+                                continue
+                            }
                             return NormalizedMission(
                                 finishAction = finishAction,
                                 lostAction = lostAction,
@@ -212,6 +231,14 @@ class MissionNormalizer {
                         triggerKind = "interval"
                     } else if (foundTrigger) {
                         if (hasRemainingNavWaypoints(items, index + 1)) {
+                            if (triggerKind == "interval" && hasFutureMatchingTriggerIntervalEnable(
+                                    items,
+                                    index + 1,
+                                    triggerIntervalEnabledVal,
+                                )
+                            ) {
+                                continue
+                            }
                             return NormalizedMission(
                                 finishAction = finishAction,
                                 lostAction = lostAction,
@@ -251,6 +278,24 @@ class MissionNormalizer {
                         )
                     }
                     waypoints[waypoints.lastIndex] = waypoints.last().copy(action = WaypointProtocol.ACTION_PHOTO)
+                }
+
+                MAV_CMD_VIDEO_START_CAPTURE,
+                MAV_CMD_VIDEO_STOP_CAPTURE,
+                -> {
+                    if (!hasNavWaypoint) {
+                        return NormalizedMission(
+                            finishAction = finishAction,
+                            lostAction = lostAction,
+                            error = "VIDEO_CAPTURE before any navigation waypoint is not supported",
+                        )
+                    }
+                    val action = if (cmd == MAV_CMD_VIDEO_START_CAPTURE) {
+                        WaypointProtocol.ACTION_START_RECORD
+                    } else {
+                        WaypointProtocol.ACTION_STOP_RECORD
+                    }
+                    waypoints[waypoints.lastIndex] = waypoints.last().copy(action = action)
                 }
             }
         }
@@ -339,17 +384,47 @@ class MissionNormalizer {
         return false
     }
 
+    private fun hasFutureMatchingTriggerDistanceEnable(
+        items: List<MissionItemIntLite>,
+        startIndex: Int,
+        triggerDist: Double,
+    ): Boolean {
+        for (i in startIndex until items.size) {
+            val item = items[i]
+            if (item.command == MAV_CMD_DO_SET_CAM_TRIGG_DIST && item.param1 > 0.0) {
+                return nearlyEqual(item.param1, triggerDist)
+            }
+        }
+        return false
+    }
+
+    private fun hasFutureMatchingTriggerIntervalEnable(
+        items: List<MissionItemIntLite>,
+        startIndex: Int,
+        triggerInterval: Double,
+    ): Boolean {
+        for (i in startIndex until items.size) {
+            val item = items[i]
+            if (item.command == MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL && item.param1 > 0.0) {
+                return nearlyEqual(item.param1, triggerInterval)
+            }
+        }
+        return false
+    }
+
     private fun isLeadingHomeItem(items: List<MissionItemIntLite>, index: Int, item: MissionItemIntLite): Boolean {
         if (index != 0 || item.command != MAV_CMD_NAV_WAYPOINT) {
             return false
         }
-        if (item.seq != 0 || item.current != 1) {
+        if (item.seq != 0 || items.size < 2) {
             return false
         }
-        if (items.size < 2) {
-            return false
-        }
-        return items[1].command == MAV_CMD_NAV_TAKEOFF
+        // MissionPlanner prepends an ArduPilot-style home item as seq=0
+        // NAV_WAYPOINT in MAV_FRAME_GLOBAL even for missions without an
+        // explicit takeoff item. QGC takeoff plans instead mark the leading
+        // home/current item with current=1 followed by NAV_TAKEOFF.
+        return item.frame == MAV_FRAME_GLOBAL ||
+            (item.current == 1 && items[1].command == MAV_CMD_NAV_TAKEOFF)
     }
 
     private fun safeYaw(value: Double): Double {

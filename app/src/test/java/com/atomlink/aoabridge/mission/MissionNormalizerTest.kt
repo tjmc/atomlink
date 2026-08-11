@@ -54,6 +54,34 @@ class MissionNormalizerTest {
     }
 
     @Test
+    fun normalizeSkipsMissionPlannerPrependedGlobalHomeWithoutTakeoff() {
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 39.0,
+                    lng = 116.0,
+                    alt = 20.0,
+                    seq = 0,
+                    frame = MissionNormalizer.MAV_FRAME_GLOBAL,
+                ),
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 39.91,
+                    lng = 116.41,
+                    alt = 60.0,
+                    seq = 1,
+                ),
+            )
+        )
+
+        assertTrue(mission.success)
+        assertEquals(1, mission.waypoints.size)
+        assertEquals(e7(39.91), mission.waypoints[0].latE7)
+        assertEquals(e7(116.41), mission.waypoints[0].lngE7)
+    }
+
+    @Test
     fun normalizeTrailingRtlSetsFinishReturnAndRejectsNonFinalRtl() {
         val ok = normalizer.normalizeMissionItems(
             listOf(
@@ -202,6 +230,45 @@ class MissionNormalizerTest {
     }
 
     @Test
+    fun normalizeAcceptsQgcSurveyTriggerGating() {
+        // Latest QGC Survey output can alternate trigger-distance enable/disable
+        // commands around transect legs. Potensic only has a mission-wide trigger
+        // interval, so the bridge preserves the first positive distance and
+        // tolerates intermediate disables when the same trigger is enabled again.
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 40.0094374,
+                    lng = -82.8329115,
+                    alt = 280.0,
+                    seq = 0,
+                    current = 1,
+                    frame = MissionNormalizer.MAV_FRAME_GLOBAL,
+                ),
+                item(command = MissionNormalizer.MAV_CMD_NAV_TAKEOFF, alt = 45.72, seq = 1),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 40.0092738, lng = -82.8346000, seq = 2),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 5.0373645, param3 = 1.0, seq = 3, frame = 2),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 40.0096656, lng = -82.8346000, seq = 4),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 0.0, param3 = 1.0, seq = 5, frame = 2),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 40.0098218, lng = -82.8314535, seq = 6),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 5.0373645, param3 = 1.0, seq = 7, frame = 2),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 40.0095000, lng = -82.8314535, seq = 8),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 0.0, param3 = 1.0, seq = 9, frame = 2),
+                item(command = MissionNormalizer.MAV_CMD_NAV_RETURN_TO_LAUNCH, seq = 10, frame = 2),
+            )
+        )
+
+        assertTrue(mission.success)
+        assertTrue(mission.requiresTakeoff)
+        assertEquals(4, mission.waypoints.size)
+        assertEquals(WaypointProtocol.FINISH_RETURN, mission.finishAction)
+        assertTrue(mission.triggerConfig.enabled)
+        assertEquals(5.0373645, mission.triggerConfig.triggerDistM, 0.0001)
+        assertTrue(mission.triggerConfig.disableOnLastWaypoint)
+    }
+
+    @Test
     fun parseMissionTriggerConfigUsesChangeSpeedThenCliThenDefault() {
         val withSpeed = normalizer.parseMissionTriggerConfig(
             listOf(
@@ -257,6 +324,54 @@ class MissionNormalizerTest {
         assertTrue(bad.error!!.contains("Multi-shot or interval image capture"))
     }
 
+    @Test
+    fun normalizeQgcConditionGateAsWaypoint() {
+        // QGC can emit MAV_CMD_CONDITION_GATE for transect/pattern transitions
+        // when Plan View "Use MAV_CMD_CONDITION_GATE" is enabled. It carries a
+        // coordinate and should not be silently dropped from the Potensic route.
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+                item(command = MissionNormalizer.MAV_CMD_CONDITION_GATE, lat = 39.91, lng = 116.41, alt = 55.0),
+            )
+        )
+
+        assertTrue(mission.success)
+        assertEquals(2, mission.waypoints.size)
+        assertEquals(e7(39.91), mission.waypoints[1].latE7)
+        assertEquals(e7(116.41), mission.waypoints[1].lngE7)
+        assertEquals(55.0, mission.waypoints[1].altM, 0.0001)
+    }
+
+    @Test
+    fun normalizeQgcVideoCaptureAttachesRecordActionsToPriorWaypoint() {
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+                item(command = MissionNormalizer.MAV_CMD_VIDEO_START_CAPTURE),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.91, lng = 116.41),
+                item(command = MissionNormalizer.MAV_CMD_VIDEO_STOP_CAPTURE),
+            )
+        )
+
+        assertTrue(mission.success)
+        assertEquals(WaypointProtocol.ACTION_START_RECORD, mission.waypoints[0].action)
+        assertEquals(WaypointProtocol.ACTION_STOP_RECORD, mission.waypoints[1].action)
+    }
+
+    @Test
+    fun normalizeQgcVideoCaptureBeforeWaypointIsRejected() {
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_VIDEO_START_CAPTURE),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+            )
+        )
+
+        assertFalse(mission.success)
+        assertTrue(mission.error!!.contains("VIDEO_CAPTURE"))
+    }
+
     private fun item(
         command: Int,
         lat: Double = 0.0,
@@ -268,11 +383,12 @@ class MissionNormalizerTest {
         param2: Double = 0.0,
         param3: Double = 0.0,
         param4: Double = 0.0,
+        frame: Int = 3,
     ): MissionItemIntLite = MissionItemIntLite(
         targetSystem = 1,
         targetComponent = 1,
         seq = seq,
-        frame = 3,
+        frame = frame,
         command = command,
         current = current,
         autocontinue = 1,

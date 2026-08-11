@@ -372,8 +372,8 @@ object WaypointProtocol {
 
     fun mavCmdToAction(cmd: Int): Int = when (cmd) {
         2000 -> ACTION_PHOTO
-        2004 -> ACTION_START_RECORD
-        2005 -> ACTION_STOP_RECORD
+        2004, 2500 -> ACTION_START_RECORD
+        2005, 2501 -> ACTION_STOP_RECORD
         else -> ACTION_NONE
     }
 

@@ -80,6 +80,7 @@ import com.divpundir.mavlink.definitions.common.MissionItemInt
 import com.divpundir.mavlink.definitions.common.MissionItemReached
 import com.divpundir.mavlink.definitions.common.MissionRequest
 import com.divpundir.mavlink.definitions.common.MissionRequestInt
+import com.divpundir.mavlink.definitions.common.MissionSetCurrent
 import com.divpundir.mavlink.definitions.common.MissionState
 import com.divpundir.mavlink.definitions.common.OpenDroneIdArmStatus
 import com.divpundir.mavlink.definitions.common.ParamExtAck
@@ -115,9 +116,26 @@ class MavlinkUdpServer(
     private val onFrame: ((MavFrame<out MavMessage<*>>, MissionMavlinkResponder) -> Unit)? = null,
     private val logger: MavlinkJsonlLogger? = null,
     private val compatibilityParameters: CompatibilityParameterStore = CompatibilityParameterStore(SYSTEM_ID),
-    private val sendPotensicFrame: ((ByteArray, String) -> Boolean)? = null,
+    sendPotensicFrame: ((ByteArray, String) -> Boolean)? = null,
     private val videoStreamUriProvider: () -> String? = { null },
 ) {
+    /**
+     * `sendPotensicFrame` wrapped to record the `source` tag into the current
+     * dispatch trace, if any. See MavlinkDispatchTrace.kt.
+     */
+    private val sendPotensicFrame: ((ByteArray, String) -> Boolean)? =
+        sendPotensicFrame?.let { original ->
+            { frame, source ->
+                currentDispatchTrace?.potensicFrames?.add(source)
+                original(frame, source)
+            }
+        }
+
+    /**
+     * Per-inbound-frame dispatch scratch, guarded by [lock]. Set by the UDP
+     * listener before builtin/fallback dispatch and cleared afterwards.
+     */
+    private var currentDispatchTrace: DispatchTrace? = null
     companion object {
         private const val TAG = "MavlinkUdp"
         const val UDP_PORT = 14550
@@ -452,14 +470,27 @@ class MavlinkUdpServer(
                         if (activeConnection === connection) {
                             lastClientRxAtMs = System.currentTimeMillis()
                             logger?.logInbound(frame)
-                            val consumed = handleBuiltinFrameLocked(connection, frame)
-                            if (!consumed) {
-                                onFrame?.let { callback ->
-                                    try {
-                                        callback(frame, buildMissionResponderLocked(connection))
-                                    } catch (e: Exception) {
-                                        Log.w(TAG, "Inbound MAVLink handler failed", e)
+                            val trace = buildDispatchTraceLocked(frame)
+                            currentDispatchTrace = trace
+                            try {
+                                val consumed = handleBuiltinFrameLocked(connection, frame)
+                                trace.consumedByBuiltin = consumed
+                                if (!consumed) {
+                                    onFrame?.let { callback ->
+                                        try {
+                                            callback(frame, buildMissionResponderLocked(connection))
+                                        } catch (e: Exception) {
+                                            Log.w(TAG, "Inbound MAVLink handler failed", e)
+                                        }
                                     }
+                                }
+                            } finally {
+                                try {
+                                    logger?.logDispatch(trace)
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Failed to log MAVLink dispatch trace", e)
+                                } finally {
+                                    currentDispatchTrace = null
                                 }
                             }
                         }
@@ -874,12 +905,34 @@ class MavlinkUdpServer(
             is ParamRequestList -> handleParamRequestListLocked(connection, message)
             is ParamRequestRead -> handleParamRequestReadLocked(connection, message)
             is ParamSet -> handleParamSetLocked(connection, message)
+            is MissionSetCurrent -> handleMissionSetCurrentLocked(connection, message)
             is ParamExtRequestList -> handleParamExtRequestListLocked(connection, frame, message)
             is ParamExtRequestRead -> handleParamExtRequestReadLocked(connection, frame, message)
             is ParamExtSet -> handleParamExtSetLocked(connection, frame, message)
             is FileTransferProtocol -> handleFileTransferProtocolLocked(connection, frame, message)
             else -> false
         }
+
+    private fun handleMissionSetCurrentLocked(connection: MavConnection, message: MissionSetCurrent): Boolean {
+        if (!isForLocalTarget(message.targetSystem, message.targetComponent)) {
+            return true
+        }
+        // MissionPlanner's setWPCurrent() waits for any MISSION_CURRENT after
+        // MISSION_SET_CURRENT. Potensic mission start/resume is still handled by
+        // COMMAND_LONG/AUTO paths; this immediate echo prevents MissionPlanner UI
+        // timeouts for Set WP / Resume flows without claiming Potensic state changed.
+        val progress = latestSnapshot?.waypointProgress
+        sendUnsignedV2Locked(connection, MissionCurrent {
+            seq = message.seq
+            total = (progress?.wpSum ?: 0).coerceIn(0, 65535).toUShort()
+            missionState = MissionState.UNKNOWN.wrap()
+            missionMode = 0.toUByte()
+            missionId = (progress?.routeId ?: 0).toUInt()
+            fenceId = 0u
+            rallyPointsId = 0u
+        })
+        return true
+    }
 
     // Shared dispatch for COMMAND_LONG and COMMAND_INT.
     // Mirrors Python oracle: _handle_command_int delegates to _handle_command_long.
@@ -2464,6 +2517,14 @@ class MavlinkUdpServer(
         result: MavResult,
         sourceComponentId: UByte = COMPONENT_ID,
     ) {
+        currentDispatchTrace?.commandAcks?.add(
+            CommandAckRecord(
+                cmd = command.value.toInt(),
+                cmdName = command.name,
+                result = result.name,
+                srcComponent = sourceComponentId.toInt(),
+            )
+        )
         sendUnsignedV2Locked(connection, SYSTEM_ID, sourceComponentId, CommandAck {
             this.command = command.wrap()
             this.result = result.wrap()
@@ -2472,6 +2533,66 @@ class MavlinkUdpServer(
             this.targetSystem = targetSystem
             this.targetComponent = targetComponent
         })
+    }
+
+    /**
+     * Build a [DispatchTrace] scratch record for the given inbound frame.
+     * Only [CommandLong] / [CommandInt] populate the `cmd` / `cmd_name`
+     * fields; other message types leave them null and rely on `type`.
+     */
+    private fun buildDispatchTraceLocked(frame: MavFrame<out MavMessage<*>>): DispatchTrace {
+        val message = frame.message
+        val (cmd, cmdName) = when (message) {
+            is CommandLong -> Pair(message.command.value.toInt(), (message.command.entry?.name))
+            is CommandInt -> Pair(message.command.value.toInt(), (message.command.entry?.name))
+            else -> Pair(null, null)
+        }
+        val (targetSys, targetComp) = extractTargetPairLocked(message)
+        val msgId: Long? = try {
+            val companion = message.instanceCompanion
+            val method = companion.javaClass.methods.firstOrNull {
+                it.parameterCount == 0 && it.name.startsWith("getId")
+            }
+            when (val value = method?.invoke(companion)) {
+                is Int -> value.toUInt().toLong()
+                is Long -> value.toULong().toLong()
+                else -> value?.toString()?.toLongOrNull()
+            }
+        } catch (_: Exception) {
+            null
+        }
+        return DispatchTrace(
+            tsSeconds = System.currentTimeMillis() / 1000.0,
+            messageType = message.javaClass.simpleName,
+            msgId = msgId,
+            cmd = cmd,
+            cmdName = cmdName,
+            targetSystem = targetSys,
+            targetComponent = targetComp,
+            srcSystem = frame.systemId.toInt(),
+            srcComponent = frame.componentId.toInt(),
+            sequence = frame.sequence.toInt(),
+        )
+    }
+
+    private fun extractTargetPairLocked(message: MavMessage<*>): Pair<Int?, Int?> {
+        val sys = try {
+            val m = message.javaClass.methods.firstOrNull {
+                it.parameterCount == 0 && it.name.startsWith("getTargetSystem")
+            }
+            (m?.invoke(message) as? Byte)?.toUByte()?.toInt()
+        } catch (_: Exception) {
+            null
+        }
+        val comp = try {
+            val m = message.javaClass.methods.firstOrNull {
+                it.parameterCount == 0 && it.name.startsWith("getTargetComponent")
+            }
+            (m?.invoke(message) as? Byte)?.toUByte()?.toInt()
+        } catch (_: Exception) {
+            null
+        }
+        return Pair(sys, comp)
     }
 
     private fun isForLocalTarget(targetSystem: UByte, targetComponent: UByte? = null): Boolean {
@@ -2486,9 +2607,9 @@ class MavlinkUdpServer(
 
     /**
      * Like [isForLocalTarget] but also accepts commands addressed to the camera
-     * (100) and gimbal (187) components this server emits heartbeats for. QGC
-     * sends camera/gimbal commands directly to those component IDs after
-     * discovering them, so the autopilot-only check would silently drop them.
+     * (100), gimbal (187), and Remote ID/ODID (236) components this server emits
+     * heartbeats for. QGC sends component-scoped commands directly to discovered
+     * component IDs, so the autopilot-only check would silently drop them.
      */
     private fun isForOwnedComponent(targetSystem: UByte, targetComponent: UByte): Boolean {
         if (targetSystem != 0.toUByte() && targetSystem != SYSTEM_ID) {
@@ -2497,7 +2618,8 @@ class MavlinkUdpServer(
         return targetComponent == 0.toUByte() ||
             targetComponent == COMPONENT_ID ||
             targetComponent == CAMERA_COMPONENT_ID ||
-            targetComponent == GIMBAL_COMPONENT_ID
+            targetComponent == GIMBAL_COMPONENT_ID ||
+            targetComponent == ODID_COMPONENT_ID
     }
 
     private fun zeroBytes(count: Int): List<UByte> = List(count) { 0u }
@@ -2535,6 +2657,13 @@ class MavlinkUdpServer(
             ) {
                 synchronized(lock) {
                     if (activeConnection !== connection) return
+                    currentDispatchTrace?.missionAcks?.add(
+                        MissionAckRecord(
+                            result = result.name,
+                            missionType = missionType.name,
+                            srcComponent = COMPONENT_ID.toInt(),
+                        )
+                    )
                     sendUnsignedV2Locked(connection, MissionAck {
                         this.targetSystem = targetSystem
                         this.targetComponent = targetComponent

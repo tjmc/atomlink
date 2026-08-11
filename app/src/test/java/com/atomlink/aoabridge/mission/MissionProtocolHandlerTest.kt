@@ -42,6 +42,7 @@ class MissionProtocolHandlerTest {
 
         handler.onFrame(frame(missionItemInt(seq = 1, lat = 39.901, lng = 116.301)), responder)
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         assertEquals(1, responder.missionAcks.size)
         assertEquals(MavMissionResult.MAV_MISSION_ACCEPTED, responder.missionAcks.single().result)
@@ -57,6 +58,92 @@ class MissionProtocolHandlerTest {
         assertEquals(1, responder.sentMissionItems.single().item.seq)
         assertEquals(399010000, responder.sentMissionItems.single().item.x)
         assertEquals(1163010000, responder.sentMissionItems.single().item.y)
+    }
+
+    @Test
+    fun missionUploadResponsesAreAddressedToGcsSourceForMissionPlanner() {
+        val uploader = FakeMissionUploader(uploadResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2), systemId = 254u, componentId = 191u), responder)
+        assertEquals(FakeResponder.MissionRequestCall(254u, 191u, 0, MavMissionType.MISSION), responder.missionRequests.single())
+
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3), systemId = 254u, componentId = 191u), responder)
+        assertEquals(FakeResponder.MissionRequestCall(254u, 191u, 1, MavMissionType.MISSION), responder.missionRequests.last())
+
+        handler.onFrame(frame(missionItemInt(seq = 1, lat = 39.901, lng = 116.301), systemId = 254u, componentId = 191u), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+        assertEquals(FakeResponder.MissionAckCall(254u, 191u, MavMissionResult.MAV_MISSION_ACCEPTED, MavMissionType.MISSION), responder.missionAcks.single())
+    }
+
+    @Test
+    fun missionUploadDelaysFinalAckAndKeepsQgcAliveUntilDroneUploadCompletes() {
+        val uploader = SlowFakeMissionUploader(uploadResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 1, lat = 39.901, lng = 116.301)), responder)
+
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        assertTrue("final MISSION_ACK must wait for Potensic upload", responder.missionAcks.isEmpty())
+        awaitCondition("duplicate final item request keeps QGC mission transaction alive") {
+            responder.requestedSeqs.count { it == 1 } >= 2
+        }
+
+        uploader.unblock()
+        awaitCondition("final accepted MISSION_ACK after Potensic upload") {
+            responder.missionAcks.any { it.result == MavMissionResult.MAV_MISSION_ACCEPTED }
+        }
+    }
+
+    @Test
+    fun missionUploadFailureSendsFinalErrorAck() {
+        val uploader = FakeMissionUploader(uploadResult = false)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitCondition("final error MISSION_ACK after failed Potensic upload") {
+            responder.missionAcks.any { it.result == MavMissionResult.MAV_MISSION_ERROR }
+        }
+    }
+
+    @Test
+    fun failedReplacementUploadDoesNotLeavePreviousMissionStartable() {
+        val firstUploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        val secondUploader = FakeMissionUploader(uploadResult = false, startResult = true)
+        var currentUploader: FakeMissionUploader = firstUploader
+        val handler = MissionProtocolHandler(uploaderProvider = { currentUploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(firstUploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionRequestList(), systemId = 255u, componentId = 190u), responder)
+        assertEquals(1, responder.missionCounts.last().count)
+
+        currentUploader = secondUploader
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.901, lng = 116.301)), responder)
+        assertTrue(secondUploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ERROR)
+
+        handler.onFrame(frame(missionRequestList(), systemId = 255u, componentId = 190u), responder)
+        assertEquals(0, responder.missionCounts.last().count)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        awaitCommandAcks(responder, 1)
+        assertEquals(MavResult.DENIED, responder.commandAcks.single().result)
+        assertTrue(secondUploader.startCalls.isEmpty())
     }
 
     @Test
@@ -110,6 +197,7 @@ class MissionProtocolHandlerTest {
         handler.onFrame(frame(missionCount(count = 1)), responder)
         handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
         assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
@@ -130,6 +218,70 @@ class MissionProtocolHandlerTest {
     }
 
     @Test
+    fun hoverCaptureMissionStartClearsStaleIntervalTrigger() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_IMAGE_START_CAPTURE,
+                    param3 = 1f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        awaitCommandAcks(responder, 1)
+
+        assertEquals(1, uploader.disableCameraTriggerCalls)
+        assertEquals(listOf("disable", "start"), uploader.events)
+        assertEquals(1, uploader.startCalls.size)
+    }
+
+    @Test
+    fun intervalTriggerMissionStartEnablesTriggerBeforeStart() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        awaitCommandAcks(responder, 1)
+
+        assertEquals(listOf(3000), uploader.enableCameraTriggerCalls)
+        assertEquals(0, uploader.disableCameraTriggerCalls)
+        assertEquals(listOf("enable:3000", "start"), uploader.events)
+        assertEquals(1, uploader.startCalls.size)
+    }
+
+    @Test
     fun missionStartFailureReturnsFinalFailedAck() {
         val uploader = FakeMissionUploader(uploadResult = true, startResult = false)
         val handler = MissionProtocolHandler(uploaderProvider = { uploader })
@@ -138,6 +290,7 @@ class MissionProtocolHandlerTest {
         handler.onFrame(frame(missionCount(count = 1)), responder)
         handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
         assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
@@ -192,15 +345,22 @@ class MissionProtocolHandlerTest {
 
         handler.onFrame(frame(doSetModeCommand(customMode = 9), systemId = 255u, componentId = 190u), responder)
         handler.onFrame(frame(doSetModeCommand(customMode = 6), systemId = 255u, componentId = 190u), responder)
+        // QGC/ArduCopter maps Smart RTL to custom_mode=21. custom_mode=20 is GUIDED_NOGPS.
+        handler.onFrame(frame(doSetModeCommand(customMode = 21), systemId = 255u, componentId = 190u), responder)
+        handler.onFrame(frame(doSetModeCommand(customMode = 20), systemId = 255u, componentId = 190u), responder)
 
-        assertEquals(2, responder.commandAcks.size)
+        assertEquals(4, responder.commandAcks.size)
         assertEquals(MavCmd.DO_SET_MODE, responder.commandAcks[0].command)
         assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
         assertEquals(MavCmd.DO_SET_MODE, responder.commandAcks[1].command)
         assertEquals(MavResult.ACCEPTED, responder.commandAcks[1].result)
+        assertEquals(MavCmd.DO_SET_MODE, responder.commandAcks[2].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[2].result)
+        assertEquals(MavCmd.DO_SET_MODE, responder.commandAcks[3].command)
+        assertEquals(MavResult.ACCEPTED, responder.commandAcks[3].result)
         assertEquals(1, uploader.landCalls)
-        assertEquals(1, uploader.returnToHomeCalls)
-        assertEquals(listOf(null to 0L, null to 0L), modeOverrides)
+        assertEquals(2, uploader.returnToHomeCalls)
+        assertEquals(listOf(null to 0L, null to 0L, null to 0L), modeOverrides)
     }
 
     @Test
@@ -363,6 +523,7 @@ class MissionProtocolHandlerTest {
         handler.onFrame(frame(missionCount(count = 1)), responder)
         handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         // Pause
         handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
@@ -389,6 +550,7 @@ class MissionProtocolHandlerTest {
         handler.onFrame(frame(missionCount(count = 1)), responder)
         handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         // Pause (saves resume index = 5)
         handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
@@ -468,6 +630,7 @@ class MissionProtocolHandlerTest {
         handler.onFrame(frame(missionCount(count = 1)), responder)
         handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
 
@@ -494,12 +657,14 @@ class MissionProtocolHandlerTest {
         handler.onFrame(frame(missionCount(count = 1)), responder)
         handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
 
         handler.onFrame(frame(missionCount(count = 1)), responder)
         handler.onFrame(frame(missionItemInt(seq = 0, lat = 40.0, lng = 116.4)), responder)
         awaitCondition("second upload completes") { uploader.uploadCalls.size >= 2 }
+        awaitCondition("second upload accepted") { responder.missionAcks.count { it.result == MavMissionResult.MAV_MISSION_ACCEPTED } >= 2 }
 
         handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
         assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
@@ -517,6 +682,7 @@ class MissionProtocolHandlerTest {
         handler.onFrame(frame(missionCount(count = 1)), responder)
         handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
         handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
@@ -540,6 +706,7 @@ class MissionProtocolHandlerTest {
         handler.onFrame(frame(missionCount(count = 1)), responder)
         handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
         handler.onFrame(frame(doSetModeCommand(customMode = 3), systemId = 255u, componentId = 190u), responder)
@@ -565,6 +732,7 @@ class MissionProtocolHandlerTest {
         handler.onFrame(frame(missionCount(count = 1)), responder)
         handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
         assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
@@ -606,6 +774,10 @@ class MissionProtocolHandlerTest {
         lng: Double,
         alt: Double = 50.0,
         command: Int = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+        param1: Float = 0f,
+        param2: Float = 0f,
+        param3: Float = 0f,
+        param4: Float = 0f,
     ): MissionItemInt = MissionItemInt {
         targetSystem = 1u
         targetComponent = 1u
@@ -614,10 +786,10 @@ class MissionProtocolHandlerTest {
         this.command = commandEnum(command)
         current = if (seq == 0) 1u else 0u
         autocontinue = 1u
-        param1 = 0f
-        param2 = 0f
-        param3 = 0f
-        param4 = 0f
+        this.param1 = param1
+        this.param2 = param2
+        this.param3 = param3
+        this.param4 = param4
         x = (lat * 1e7).toInt()
         y = (lng * 1e7).toInt()
         z = alt.toFloat()
@@ -845,6 +1017,8 @@ class MissionProtocolHandlerTest {
         var stopCalls = 0
         var clearCalls = 0
         var disableCameraTriggerCalls = 0
+        val enableCameraTriggerCalls = mutableListOf<Int>()
+        val events = Collections.synchronizedList(mutableListOf<String>())
         val uploadLatch = CountDownLatch(1)
         val startLatch = CountDownLatch(1)
 
@@ -864,6 +1038,7 @@ class MissionProtocolHandlerTest {
         }
 
         override fun startMission(taskId: Long, startIndex: Int): Boolean {
+            events += "start"
             startCalls += taskId to startIndex
             if (!startResult) {
                 lastError = "start failed"
@@ -897,9 +1072,14 @@ class MissionProtocolHandlerTest {
             return true
         }
 
-        override fun enableCameraTrigger(intervalMs: Int): Boolean = true
+        override fun enableCameraTrigger(intervalMs: Int): Boolean {
+            events += "enable:$intervalMs"
+            enableCameraTriggerCalls += intervalMs
+            return true
+        }
 
         override fun disableCameraTrigger(): Boolean {
+            events += "disable"
             disableCameraTriggerCalls += 1
             return true
         }
@@ -960,6 +1140,12 @@ class MissionProtocolHandlerTest {
         override fun startRecordVideo(): Boolean = true
         override fun stopRecordVideo(): Boolean = true
         override fun lastWaypointIndex(): Int? = null
+    }
+
+    private fun awaitMissionAck(responder: FakeResponder, result: MavMissionResult) {
+        awaitCondition("MISSION_ACK $result") {
+            responder.missionAcks.any { it.result == result }
+        }
     }
 
     private fun awaitCommandAcks(responder: FakeResponder, expected: Int) {

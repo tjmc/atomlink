@@ -49,6 +49,14 @@ class WaypointProtocolTest {
     }
 
     @Test
+    fun mavCmdToActionAcceptsLegacyAndQgcVideoCommandIds() {
+        assertEquals(WaypointProtocol.ACTION_START_RECORD, WaypointProtocol.mavCmdToAction(2004))
+        assertEquals(WaypointProtocol.ACTION_STOP_RECORD, WaypointProtocol.mavCmdToAction(2005))
+        assertEquals(WaypointProtocol.ACTION_START_RECORD, WaypointProtocol.mavCmdToAction(2500))
+        assertEquals(WaypointProtocol.ACTION_STOP_RECORD, WaypointProtocol.mavCmdToAction(2501))
+    }
+
+    @Test
     fun encodeHeadMatchesPythonLayout() {
         val head = WaypointProtocol.encodeHead(
             missionId = 12345L,

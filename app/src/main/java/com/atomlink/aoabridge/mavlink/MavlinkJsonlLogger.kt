@@ -48,6 +48,57 @@ class MavlinkJsonlLogger(baseDir: File) {
         )
     }
 
+    /**
+     * Emit a single `mavlink_command_dispatched` record summarizing the
+     * inbound frame, whether the builtin layer consumed it, and every
+     * COMMAND_ACK / MISSION_ACK / Potensic frame emitted during dispatch.
+     *
+     * Schema:
+     * atom_docs/docs/plans/2026-08-11-mavlink-dispatch-trace-and-analyzer.md.
+     */
+    internal fun logDispatch(trace: DispatchTrace) {
+        val inbound = linkedMapOf<String, Any?>(
+            "type" to trace.messageType,
+            "msg_id" to trace.msgId,
+            "cmd" to trace.cmd,
+            "cmd_name" to trace.cmdName,
+            "target_sys" to trace.targetSystem,
+            "target_comp" to trace.targetComponent,
+            "src_sys" to trace.srcSystem,
+            "src_comp" to trace.srcComponent,
+            "seq" to trace.sequence,
+        )
+        val record = linkedMapOf<String, Any?>(
+            "event" to "mavlink_command_dispatched",
+            "ts" to trace.tsSeconds,
+            "in" to inbound,
+            "consumed_by_builtin" to trace.consumedByBuiltin,
+            "acks" to trace.commandAcks.map {
+                linkedMapOf<String, Any?>(
+                    "cmd" to it.cmd,
+                    "cmd_name" to it.cmdName,
+                    "result" to it.result,
+                    "src_comp" to it.srcComponent,
+                )
+            },
+            "mission_acks" to trace.missionAcks.map {
+                linkedMapOf<String, Any?>(
+                    "result" to it.result,
+                    "mission_type" to it.missionType,
+                    "src_comp" to it.srcComponent,
+                )
+            },
+            "potensic_frames" to trace.potensicFrames.toList(),
+        )
+
+        synchronized(lock) {
+            val out = writer ?: return
+            out.write(toJson(record))
+            out.newLine()
+            out.flush()
+        }
+    }
+
     fun close() {
         synchronized(lock) {
             writer?.close()

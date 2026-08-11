@@ -127,6 +127,7 @@ class MissionProtocolHandler(
 
     private var storedMissionItems: List<MissionItemIntLite> = emptyList()
     private var storedMissionId = 0L
+    private var storedMissionTriggerConfig: CameraTriggerConfig = CameraTriggerConfig()
 
     // Pause/resume state — guarded by lock
     private var pausedMission = false
@@ -137,10 +138,11 @@ class MissionProtocolHandler(
         private const val COPTER_MODE_GUIDED = 4
         private const val COPTER_MODE_LOITER = 5
         private const val COPTER_MODE_RTL = 6
-        private const val COPTER_MODE_SMART_RTL = 20  // Smart RTL — same Potensic RTH as RTL(6)
+        private const val COPTER_MODE_SMART_RTL = 21  // ArduCopter Smart RTL — same Potensic RTH as RTL(6)
         private const val COPTER_MODE_LAND = 9
         private const val MODE_OVERRIDE_GUIDED_MS = 5_000L
         private const val MODE_OVERRIDE_AUTO_MS = 10_000L
+        private const val MISSION_UPLOAD_KEEPALIVE_MS = 750L
         private const val ARMED_OVERRIDE_ARM_MS = 30_000L
         private const val ARMED_OVERRIDE_DISARM_MS = 10_000L
         // MAV_COMP_ID_CAMERA (100). Must match MavlinkUdpServer.CAMERA_COMPONENT_ID
@@ -150,10 +152,10 @@ class MissionProtocolHandler(
 
     fun onFrame(frame: MavFrame<out MavMessage<*>>, responder: MissionMavlinkResponder) {
         when (val message = frame.message) {
-            is MissionCount -> handleMissionCount(message, responder)
-            is MissionItemInt -> handleMissionItemInt(message, responder)
-            is MissionItem -> handleMissionItem(coerceMissionItemToLite(message), responder)
-            is MissionClearAll -> handleMissionClearAll(message, responder)
+            is MissionCount -> handleMissionCount(frame, message, responder)
+            is MissionItemInt -> handleMissionItemInt(frame, message, responder)
+            is MissionItem -> handleMissionItem(frame, coerceMissionItemToLite(message), responder)
+            is MissionClearAll -> handleMissionClearAll(frame, message, responder)
             is MissionRequestList -> handleMissionRequestList(frame, message, responder)
             is MissionRequestInt -> handleMissionRequest(frame, message.seq.toInt(), responder)
             is MissionRequest -> handleMissionRequest(frame, message.seq.toInt(), responder)
@@ -178,7 +180,11 @@ class MissionProtocolHandler(
         handleDoSetMode(frame, responder, customMode.toFloat())
     }
 
-    private fun handleMissionCount(message: MissionCount, responder: MissionMavlinkResponder) {
+    private fun handleMissionCount(
+        frame: MavFrame<out MavMessage<*>>,
+        message: MissionCount,
+        responder: MissionMavlinkResponder,
+    ) {
         val missionType = message.missionType.entry
         if (!isForLocalTarget(message.targetSystem) || !isSupportedMissionType(missionType)) {
             return
@@ -195,8 +201,8 @@ class MissionProtocolHandler(
             }
             onStatus("MISSION_COUNT ${missionTypeName(missionType)}: empty upload accepted")
             responder.sendMissionAck(
-                message.targetSystem,
-                message.targetComponent,
+                frame.systemId,
+                frame.componentId,
                 MavMissionResult.MAV_MISSION_ACCEPTED,
                 missionType ?: MavMissionType.MISSION,
             )
@@ -206,8 +212,8 @@ class MissionProtocolHandler(
         if (missionType != null && missionType != MavMissionType.MISSION) {
             onStatus("MISSION_COUNT ${missionTypeName(missionType)}: non-mission uploads unsupported")
             responder.sendMissionAck(
-                message.targetSystem,
-                message.targetComponent,
+                frame.systemId,
+                frame.componentId,
                 MavMissionResult.MAV_MISSION_UNSUPPORTED,
                 missionType,
             )
@@ -231,20 +237,28 @@ class MissionProtocolHandler(
         }
 
         onStatus("MISSION_COUNT: $count items — requesting first")
-        responder.requestMissionItem(message.targetSystem, message.targetComponent, 0, MavMissionType.MISSION)
+        responder.requestMissionItem(frame.systemId, frame.componentId, 0, MavMissionType.MISSION)
     }
 
-    private fun handleMissionItemInt(message: MissionItemInt, responder: MissionMavlinkResponder) {
+    private fun handleMissionItemInt(
+        frame: MavFrame<out MavMessage<*>>,
+        message: MissionItemInt,
+        responder: MissionMavlinkResponder,
+    ) {
         if (!isForLocalTarget(message.targetSystem) || !isSupportedMissionType(message.missionType.entry)) {
             return
         }
-        handleMissionItem(coerceMissionItemIntToLite(message), responder)
+        handleMissionItem(frame, coerceMissionItemIntToLite(message), responder)
     }
 
-    private fun handleMissionItem(item: MissionItemIntLite, responder: MissionMavlinkResponder) {
+    private fun handleMissionItem(
+        frame: MavFrame<out MavMessage<*>>,
+        item: MissionItemIntLite,
+        responder: MissionMavlinkResponder,
+    ) {
         val seq = item.seq
-        val requestTargetSystem = item.targetSystem.toUByte()
-        val requestTargetComponent = item.targetComponent.toUByte()
+        val requestTargetSystem = frame.systemId
+        val requestTargetComponent = frame.componentId
 
         val nextSeq: Int?
         val completedItems: List<MissionItemIntLite>?
@@ -293,19 +307,35 @@ class MissionProtocolHandler(
         synchronized(lock) {
             clearPendingLocked()
             uploadInProgress = true
+            // A new QGC upload attempt supersedes the previous mission for safety
+            // as soon as the bridge starts uploading it to the drone. If the
+            // Potensic upload later fails, do not leave an older mission startable
+            // by a subsequent MISSION_START/AUTO command.
+            storedMissionItems = emptyList()
+            storedMissionId = 0L
+            storedMissionTriggerConfig = CameraTriggerConfig()
+            clearPauseStateLocked()
             token = uploadToken
         }
-        onStatus("MISSION upload accepted (${completedItems.size} items)")
-        responder.sendMissionAck(
-            requestTargetSystem,
-            requestTargetComponent,
-            MavMissionResult.MAV_MISSION_ACCEPTED,
-            MavMissionType.MISSION,
+        onStatus("MISSION upload received (${completedItems.size} items); uploading to drone")
+        startUploadThread(
+            items = completedItems,
+            missionId = missionId,
+            token = token,
+            cruiseSpeedMs = cruiseSpeedMs,
+            triggerConfig = normalized.triggerConfig,
+            responder = responder,
+            ackTargetSystem = requestTargetSystem,
+            ackTargetComponent = requestTargetComponent,
+            keepaliveSeq = completedItems.last().seq,
         )
-        startUploadThread(completedItems, missionId, token, cruiseSpeedMs)
     }
 
-    private fun handleMissionClearAll(message: MissionClearAll, responder: MissionMavlinkResponder) {
+    private fun handleMissionClearAll(
+        frame: MavFrame<out MavMessage<*>>,
+        message: MissionClearAll,
+        responder: MissionMavlinkResponder,
+    ) {
         val missionType = message.missionType.entry
         if (!isForLocalTarget(message.targetSystem) || !isSupportedMissionType(missionType)) {
             return
@@ -323,8 +353,8 @@ class MissionProtocolHandler(
         }
         onStatus("MISSION_CLEAR_ALL ${missionTypeName(missionType)}: cleared local state")
         responder.sendMissionAck(
-            message.targetSystem,
-            message.targetComponent,
+            frame.systemId,
+            frame.componentId,
             MavMissionResult.MAV_MISSION_ACCEPTED,
             missionType ?: MavMissionType.MISSION,
         )
@@ -697,8 +727,10 @@ class MissionProtocolHandler(
         val uploader = uploaderProvider()
         val missionId: Long
         val token: Long
+        val triggerConfig: CameraTriggerConfig
         synchronized(lock) {
             missionId = storedMissionId
+            triggerConfig = storedMissionTriggerConfig
             if (missionId == 0L || uploader == null) {
                 responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.DENIED)
                 return false
@@ -732,39 +764,113 @@ class MissionProtocolHandler(
             uploader = confirmedUploader,
             token = token,
             statusPrefix = statusPrefix,
+            triggerConfig = triggerConfig,
         )
         return true
     }
 
-    private fun startUploadThread(items: List<MissionItemIntLite>, missionId: Long, token: Long, cruiseSpeedMs: Double) {
+    private fun startUploadThread(
+        items: List<MissionItemIntLite>,
+        missionId: Long,
+        token: Long,
+        cruiseSpeedMs: Double,
+        triggerConfig: CameraTriggerConfig,
+        responder: MissionMavlinkResponder,
+        ackTargetSystem: UByte,
+        ackTargetComponent: UByte,
+        keepaliveSeq: Int,
+    ) {
         Thread({
             val uploader = uploaderProvider()
             if (uploader == null) {
-                synchronized(lock) {
+                val shouldReply = synchronized(lock) {
                     if (token == uploadToken) {
                         uploadInProgress = false
+                        true
+                    } else {
+                        false
                     }
                 }
-                onStatus("Mission upload failed: uploader unavailable")
+                if (shouldReply) {
+                    onStatus("Mission upload failed: uploader unavailable")
+                    responder.sendMissionAck(
+                        ackTargetSystem,
+                        ackTargetComponent,
+                        MavMissionResult.MAV_MISSION_DENIED,
+                        MavMissionType.MISSION,
+                    )
+                }
                 return@Thread
             }
 
-            val ok = uploader.upload(items, missionId = missionId, cliSpeedMs = cruiseSpeedMs)
-            synchronized(lock) {
-                if (token != uploadToken) {
-                    return@synchronized
-                }
-                uploadInProgress = false
-                if (ok) {
-                    storedMissionItems = items
-                    storedMissionId = missionId
-                    clearPauseStateLocked()
+            var ok = false
+            var error: String? = null
+            val worker = Thread({
+                ok = uploader.upload(items, missionId = missionId, cliSpeedMs = cruiseSpeedMs)
+                error = uploader.lastError
+            }, "MissionUploadPotensic")
+            worker.start()
+
+            while (worker.isAlive) {
+                worker.join(MISSION_UPLOAD_KEEPALIVE_MS)
+                if (worker.isAlive) {
+                    val shouldKeepAlive = synchronized(lock) {
+                        token == uploadToken && uploadInProgress
+                    }
+                    if (!shouldKeepAlive) {
+                        return@Thread
+                    }
+                    // QGC gives only ~1500ms for the final MISSION_ACK after the
+                    // last item. Requesting the already-sent final item is a
+                    // protocol-valid keepalive: QGC resends it and restarts its
+                    // AckMissionRequest timeout while the Potensic upload is still
+                    // in progress.
+                    responder.requestMissionItem(
+                        ackTargetSystem,
+                        ackTargetComponent,
+                        keepaliveSeq,
+                        MavMissionType.MISSION,
+                    )
                 }
             }
+            // Ensure the upload worker's ok/error writes are visible even if it
+            // completed before the first isAlive check and the loop never joined.
+            worker.join()
+
+            val shouldReply = synchronized(lock) {
+                if (token != uploadToken) {
+                    false
+                } else {
+                    uploadInProgress = false
+                    if (ok) {
+                        storedMissionItems = items
+                        storedMissionId = missionId
+                        storedMissionTriggerConfig = triggerConfig
+                        clearPauseStateLocked()
+                    }
+                    true
+                }
+            }
+            if (!shouldReply) {
+                return@Thread
+            }
+
             if (ok) {
                 onStatus("Mission upload complete: ${items.size} items (mission_id=$missionId)")
+                responder.sendMissionAck(
+                    ackTargetSystem,
+                    ackTargetComponent,
+                    MavMissionResult.MAV_MISSION_ACCEPTED,
+                    MavMissionType.MISSION,
+                )
             } else {
-                onStatus("Mission upload failed: ${uploader.lastError ?: "unknown error"}")
+                onStatus("Mission upload failed: ${error ?: "unknown error"}")
+                responder.sendMissionAck(
+                    ackTargetSystem,
+                    ackTargetComponent,
+                    MavMissionResult.MAV_MISSION_ERROR,
+                    MavMissionType.MISSION,
+                )
             }
         }, "MissionUpload").start()
     }
@@ -775,10 +881,12 @@ class MissionProtocolHandler(
         uploader: MissionUploader,
         token: Long,
         statusPrefix: String,
+        triggerConfig: CameraTriggerConfig,
     ) {
         Thread({
-            val ok = uploader.startMission(missionId, startIndex)
-            val error = uploader.lastError
+            val prepError = prepareCameraForMissionStart(uploader, triggerConfig, statusPrefix)
+            val ok = if (prepError == null) uploader.startMission(missionId, startIndex) else false
+            val error = prepError ?: uploader.lastError
             val shouldReply = synchronized(lock) {
                 if (token != startToken) {
                     false
@@ -796,6 +904,32 @@ class MissionProtocolHandler(
                 onStatus("$statusPrefix failed: ${error ?: "unknown error"}")
             }
         }, "MissionStart").start()
+    }
+
+    private fun prepareCameraForMissionStart(
+        uploader: MissionUploader,
+        triggerConfig: CameraTriggerConfig,
+        statusPrefix: String,
+    ): String? {
+        return if (triggerConfig.enabled) {
+            val intervalMs = triggerConfig.intervalMs.coerceIn(
+                WaypointProtocol.TRIGGER_INTERVAL_MIN_MS,
+                WaypointProtocol.TRIGGER_INTERVAL_MAX_MS,
+            )
+            if (uploader.enableCameraTrigger(intervalMs)) {
+                onStatus("$statusPrefix camera trigger enabled: interval=${intervalMs}ms source=${triggerConfig.source}")
+                null
+            } else {
+                "camera trigger enable failed: ${uploader.lastError ?: "unknown error"}"
+            }
+        } else {
+            if (uploader.disableCameraTrigger()) {
+                onStatus("$statusPrefix camera trigger disabled before mission start")
+                null
+            } else {
+                "camera trigger disable failed: ${uploader.lastError ?: "unknown error"}"
+            }
+        }
     }
 
     private fun resolveCruiseSpeedMs(): Double {
@@ -819,11 +953,13 @@ class MissionProtocolHandler(
             null, MavMissionType.MISSION -> {
                 storedMissionItems = emptyList()
                 storedMissionId = 0L
+                storedMissionTriggerConfig = CameraTriggerConfig()
                 clearPauseStateLocked()
             }
             MavMissionType.ALL -> {
                 storedMissionItems = emptyList()
                 storedMissionId = 0L
+                storedMissionTriggerConfig = CameraTriggerConfig()
                 clearPauseStateLocked()
             }
             MavMissionType.FENCE,
