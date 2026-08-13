@@ -123,6 +123,7 @@ class AoABridgeService : Service(), UsbSessionListener {
 
         private const val TAG = "AoABridgeService"
         private const val SAFETY_FLIGHT_SETTINGS_MIN_RETRY_MS = 2_000L
+        private const val FLIGHT_SETTINGS_SAFE_MAX_AGE_MS = 30_000L
         private const val FLIGHT_HEARTBEAT_INTERVAL_MS = 100L
         private const val STARTUP_TELEMETRY_RETRY_DELAY_MS = 1_500L
         private const val STARTUP_TELEMETRY_REOPEN_DELAY_MS = 2_500L
@@ -645,8 +646,15 @@ class AoABridgeService : Service(), UsbSessionListener {
     }
 
     private fun enqueueSafetyFlightSettings(reason: String) {
-        val settings = latestTelemetrySnapshot?.flightSettings
-        val alreadySafe = settings != null &&
+        val snapshot = latestTelemetrySnapshot
+        val settings = snapshot?.flightSettings
+        val now = SystemClock.elapsedRealtime()
+        val settingsAgeMs = snapshot?.flightSettingsUpdatedAtMs
+            ?.takeIf { it > 0L }
+            ?.let { now - it }
+        val settingsFresh = settingsAgeMs != null && settingsAgeMs <= FLIGHT_SETTINGS_SAFE_MAX_AGE_MS
+        val alreadySafe = settingsFresh &&
+            settings != null &&
             !settings.beginnerMode &&
             settings.limitHeightM >= 120 &&
             settings.limitDistanceM >= 500 &&
@@ -655,12 +663,20 @@ class AoABridgeService : Service(), UsbSessionListener {
             Log.i(
                 TAG,
                 "Flight settings already safe before $reason: " +
-                    "beginner=off limit=${settings.limitHeightM}m/${settings.limitDistanceM}m return=${settings.returnHeightM}m",
+                    "beginner=off limit=${settings.limitHeightM}m/${settings.limitDistanceM}m " +
+                    "return=${settings.returnHeightM}m age=${settingsAgeMs}ms",
             )
             return
         }
 
-        val now = SystemClock.elapsedRealtime()
+        if (settings != null && !settingsFresh) {
+            Log.i(
+                TAG,
+                "Cached flight settings stale before $reason " +
+                    "(age=${settingsAgeMs?.toString() ?: "unknown"}ms); forcing safety resend",
+            )
+        }
+
         val elapsed = now - lastSafetyFlightSettingsTxMs
         if (lastSafetyFlightSettingsTxMs != 0L && elapsed < SAFETY_FLIGHT_SETTINGS_MIN_RETRY_MS) {
             Log.i(TAG, "Skipping flight settings safety resend before $reason: last send ${elapsed}ms ago")
@@ -669,6 +685,7 @@ class AoABridgeService : Service(), UsbSessionListener {
         lastSafetyFlightSettingsTxMs = now
 
         val frame = WaypointProtocol.buildFlightSettingsFrame(
+            droneSn = settings?.requestId ?: 0,
             limitHeight = maxOf(settings?.limitHeightM ?: 120, 120),
             limitDistance = maxOf(settings?.limitDistanceM ?: 500, 500),
             returnHeight = settings?.returnHeightM ?: 30,

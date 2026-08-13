@@ -307,6 +307,7 @@ data class TelemetrySnapshotLite(
     val fpvFreqParams: FpvFreqParamsLite? = null,
     val gimbal: GimbalStateLite? = null,
     val flightStateUpdatedAtMs: Long = 0L,
+    val flightSettingsUpdatedAtMs: Long = 0L,
     val waypointTaskAckUpdatedAtMs: Long = 0L,
     val waypointProgressUpdatedAtMs: Long = 0L,
     val lastUpdatedAtMs: Long,

@@ -12,6 +12,7 @@ class TelemetryObserver(
     private var flightState: FlightStateLite? = null
     private var flightStateUpdatedAtMs: Long = 0L
     private var flightSettings: FlightSettingsLite? = null
+    private var flightSettingsUpdatedAtMs: Long = 0L
     private var waypointHeadAck: WaypointHeadAckLite? = null
     private var waypointDataAck: WaypointDataAckLite? = null
     private var waypointTaskAck: WaypointTaskAckLite? = null
@@ -41,6 +42,7 @@ class TelemetryObserver(
         flightState = null
         flightStateUpdatedAtMs = 0L
         flightSettings = null
+        flightSettingsUpdatedAtMs = 0L
         waypointHeadAck = null
         waypointDataAck = null
         waypointTaskAck = null
@@ -86,6 +88,7 @@ class TelemetryObserver(
             }
             update.flightSettings?.let {
                 flightSettings = it
+                flightSettingsUpdatedAtMs = frameUpdatedAtMs
                 changed = true
             }
             update.waypointHeadAck?.let {
@@ -192,6 +195,7 @@ class TelemetryObserver(
                     fpvFreqParams = fpvFreqParams,
                     gimbal = gimbal,
                     flightStateUpdatedAtMs = flightStateUpdatedAtMs,
+                    flightSettingsUpdatedAtMs = flightSettingsUpdatedAtMs,
                     waypointTaskAckUpdatedAtMs = waypointTaskAckUpdatedAtMs,
                     waypointProgressUpdatedAtMs = waypointProgressUpdatedAtMs,
                     lastUpdatedAtMs = now,
