@@ -12,6 +12,7 @@ import com.divpundir.mavlink.definitions.common.MavFrame as MissionFrameEnum
 import com.divpundir.mavlink.definitions.common.MavMissionResult
 import com.divpundir.mavlink.definitions.common.MavMissionType
 import com.divpundir.mavlink.definitions.common.MavResult
+import com.divpundir.mavlink.definitions.common.MavSeverity
 import com.divpundir.mavlink.definitions.common.MissionClearAll
 import com.divpundir.mavlink.definitions.common.MissionCount
 import com.divpundir.mavlink.definitions.common.MissionItemInt
@@ -644,7 +645,9 @@ class MissionProtocolHandlerTest {
         assertEquals(MavCmd.DO_SET_MISSION_CURRENT, responder.commandAcks[0].command)
         assertEquals(MavResult.ACCEPTED, responder.commandAcks[0].result)
         assertEquals(1, paused.size)
-        assertEquals(1, uploader.disableCameraTriggerCalls)
+        // No stored mission trigger config → no single-shot reset frame
+        // (mirrors Python _reset_camera_trigger guard).
+        assertEquals(0, uploader.disableCameraTriggerCalls)
     }
 
     // ── DO_PAUSE_CONTINUE tests ──────────────────────────────────────────
@@ -659,9 +662,22 @@ class MissionProtocolHandlerTest {
         )
         val responder = FakeResponder()
 
-        // Upload and store a mission first
-        handler.onFrame(frame(missionCount(count = 1)), responder)
+        // Upload and store a mission with a camera trigger first, so the
+        // pause path is expected to reset the camera to single-shot.
+        handler.onFrame(frame(missionCount(count = 2)), responder)
         handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.9,
+                    lng = 116.3,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST,
+                    param1 = 10f,
+                ),
+            ),
+            responder,
+        )
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
         awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
@@ -683,6 +699,7 @@ class MissionProtocolHandlerTest {
         val handler = MissionProtocolHandler(
             uploaderProvider = { uploader },
             onMissionPaused = { paused += true },
+            armedStateProvider = { true },
         )
         val responder = FakeResponder()
 
@@ -734,7 +751,10 @@ class MissionProtocolHandlerTest {
     @Test
     fun pauseContinueResumeRejectedWithoutStoredMission() {
         val uploader = FakeMissionUploader(uploadResult = true)
-        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            armedStateProvider = { true },
+        )
         val responder = FakeResponder()
 
         // No mission uploaded yet
@@ -743,6 +763,56 @@ class MissionProtocolHandlerTest {
         assertEquals(1, responder.commandAcks.size)
         assertEquals(MavCmd.DO_PAUSE_CONTINUE, responder.commandAcks[0].command)
         assertEquals(MavResult.DENIED, responder.commandAcks[0].result)
+    }
+
+    @Test
+    fun pauseContinueResumeRejectedWhenDisarmed() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            armedStateProvider = { false },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavCmd.DO_PAUSE_CONTINUE, responder.commandAcks[0].command)
+        assertEquals(MavResult.DENIED, responder.commandAcks[0].result)
+        assertEquals(0, uploader.startCalls.size)
+        assertEquals(1, responder.statusTexts.size)
+        assertEquals(MavSeverity.WARNING, responder.statusTexts[0].severity)
+        assertTrue(responder.statusTexts[0].text.contains("not armed"))
+    }
+
+    @Test
+    fun pauseContinueResumeRejectedWhenTelemetryAbsent() {
+        // Null (no telemetry) is treated as not armed — fail-safe, mirrors
+        // Python's `not (vstate and vstate.armed)` rejection.
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            armedStateProvider = { null },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 1)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 1), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(1, responder.commandAcks.size)
+        assertEquals(MavCmd.DO_PAUSE_CONTINUE, responder.commandAcks[0].command)
+        assertEquals(MavResult.DENIED, responder.commandAcks[0].result)
+        assertEquals(0, uploader.startCalls.size)
+        assertEquals(1, responder.statusTexts.size)
     }
 
     @Test
@@ -764,7 +834,10 @@ class MissionProtocolHandlerTest {
     fun pauseContinueResumeRejectedWithUnavailableUploaderPreservesStoredResumeIndex() {
         val uploader = FakeMissionUploader(uploadResult = true, startResult = true, lastWaypointIndex = 5)
         var activeUploader: MissionUploader? = uploader
-        val handler = MissionProtocolHandler(uploaderProvider = { activeUploader })
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { activeUploader },
+            armedStateProvider = { true },
+        )
         val responder = FakeResponder()
 
         handler.onFrame(frame(missionCount(count = 1)), responder)
@@ -791,7 +864,10 @@ class MissionProtocolHandlerTest {
     @Test
     fun newUploadClearsStalePausedResumeIndex() {
         val uploader = FakeMissionUploader(uploadResult = true, startResult = true, lastWaypointIndex = 7)
-        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            armedStateProvider = { true },
+        )
         val responder = FakeResponder()
 
         handler.onFrame(frame(missionCount(count = 1)), responder)
@@ -816,7 +892,10 @@ class MissionProtocolHandlerTest {
     @Test
     fun missionStartClearsPausedResumeState() {
         val uploader = FakeMissionUploader(uploadResult = true, startResult = false, lastWaypointIndex = 5)
-        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            armedStateProvider = { true },
+        )
         val responder = FakeResponder()
 
         handler.onFrame(frame(missionCount(count = 1)), responder)
@@ -840,7 +919,10 @@ class MissionProtocolHandlerTest {
     @Test
     fun doSetModeAutoClearsPausedResumeState() {
         val uploader = FakeMissionUploader(uploadResult = true, startResult = false, lastWaypointIndex = 6)
-        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            armedStateProvider = { true },
+        )
         val responder = FakeResponder()
 
         handler.onFrame(frame(missionCount(count = 1)), responder)
@@ -864,7 +946,10 @@ class MissionProtocolHandlerTest {
     @Test
     fun pauseWithNoMissionDoesNotPoisonLaterResumeIndex() {
         val uploader = FakeMissionUploader(uploadResult = true, startResult = true, lastWaypointIndex = 9)
-        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            armedStateProvider = { true },
+        )
         val responder = FakeResponder()
 
         handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
@@ -1344,6 +1429,7 @@ class MissionProtocolHandlerTest {
             val missionType: MavMissionType,
         )
         data class CommandAckCall(val targetSystem: UByte, val targetComponent: UByte, val command: MavCmd, val result: MavResult, val sourceComponent: UByte = 0u)
+        data class StatusTextCall(val severity: MavSeverity, val text: String)
 
         val missionRequests = Collections.synchronizedList(mutableListOf<MissionRequestCall>())
         val requestedSeqs = Collections.synchronizedList(mutableListOf<Int>())
@@ -1351,6 +1437,7 @@ class MissionProtocolHandlerTest {
         val missionCounts = Collections.synchronizedList(mutableListOf<MissionCountCall>())
         val sentMissionItems = Collections.synchronizedList(mutableListOf<MissionItemCall>())
         val commandAcks = Collections.synchronizedList(mutableListOf<CommandAckCall>())
+        val statusTexts = Collections.synchronizedList(mutableListOf<StatusTextCall>())
 
         override fun requestMissionItem(targetSystem: UByte, targetComponent: UByte, seq: Int, missionType: MavMissionType) {
             missionRequests += MissionRequestCall(targetSystem, targetComponent, seq, missionType)
@@ -1387,6 +1474,10 @@ class MissionProtocolHandlerTest {
 
         override fun sendCommandAck(targetSystem: UByte, targetComponent: UByte, command: MavCmd, result: MavResult, sourceComponent: UByte) {
             commandAcks += CommandAckCall(targetSystem, targetComponent, command, result, sourceComponent)
+        }
+
+        override fun sendStatusText(severity: MavSeverity, text: String) {
+            statusTexts += StatusTextCall(severity, text)
         }
     }
 }
