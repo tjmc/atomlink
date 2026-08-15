@@ -52,8 +52,12 @@ mission-control paths is still the main open item.
   - pause stops the mission and disables camera trigger
   - resume sends mission start with the expected `start_index`
   - pause → fresh `MISSION_START`/`AUTO` → later resume does **not** reuse a stale index
-  - see also parity tasks in `atom_docs/docs/plans/2026-07-29-android-waypoint-pause-resume-parity.md`
-    (trigger re-arm on resume, armed gating, photo-mode pre-start reset)
+  - resume is now gated on armed state (DENIED + STATUSTEXT warning when
+    disarmed or telemetry absent); see parity plan
+    `atom_docs/docs/plans/2026-07-29-android-waypoint-pause-resume-parity.md`
+    (Tasks 1–4 closed 2026-08-14: trigger re-arm on every start, armed gating,
+    conditional pause camera reset; photo-mode pre-start reset dropped with
+    APK evidence)
 - [ ] Validate `DO_SET_MISSION_CURRENT` on-device
   - `reset=0` is ACKed as a no-op
   - `reset>=1` routes through the pause path the same way as Python

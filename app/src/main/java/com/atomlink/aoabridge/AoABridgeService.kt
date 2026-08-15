@@ -303,6 +303,9 @@ class AoABridgeService : Service(), UsbSessionListener {
                 onMissionPaused = {
                     mavlinkServer?.resetMissionProgress()
                 },
+                armedStateProvider = {
+                    mavlinkServer?.currentArmedState()
+                },
             )
             remoteIdManager = RemoteIdManager(
                 sendFrame = { frame -> usbTxQueue?.offer(frame, "remote_id") == true },

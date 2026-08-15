@@ -38,6 +38,7 @@ import com.divpundir.mavlink.definitions.common.GimbalManagerCapFlags
 import com.divpundir.mavlink.definitions.common.GimbalManagerFlags
 import com.divpundir.mavlink.definitions.common.GimbalManagerInformation
 import com.divpundir.mavlink.definitions.common.GimbalManagerStatus
+import com.divpundir.mavlink.definitions.common.Statustext
 import com.divpundir.mavlink.definitions.common.StorageInformation
 import com.divpundir.mavlink.definitions.common.StorageStatus
 import com.divpundir.mavlink.definitions.common.StorageType
@@ -52,6 +53,7 @@ import com.divpundir.mavlink.definitions.common.MavBatteryType
 import com.divpundir.mavlink.definitions.common.MavDistanceSensor
 import com.divpundir.mavlink.definitions.common.NavControllerOutput
 import com.divpundir.mavlink.definitions.common.MavSensorOrientation
+import com.divpundir.mavlink.definitions.common.MavSeverity
 import com.divpundir.mavlink.definitions.ardupilotmega.EscTelemetry1To4
 import com.divpundir.mavlink.definitions.common.RcChannels
 import com.divpundir.mavlink.definitions.common.ScaledImu
@@ -672,6 +674,18 @@ class MavlinkUdpServer(
             armedOverrideExpiryMs = 0L
         }
         return flightState?.unlocked == true
+    }
+
+    /**
+     * Current armed state (telemetry `unlocked` bit + armed override), or
+     * null when no telemetry snapshot is available. Used by
+     * MissionProtocolHandler for the mission-resume safety gate.
+     */
+    fun currentArmedState(): Boolean? {
+        val snapshot = latestSnapshot ?: return null
+        synchronized(lock) {
+            return effectiveArmedLocked(snapshot.flightState)
+        }
     }
 
     /**
@@ -2739,6 +2753,16 @@ class MavlinkUdpServer(
                     if (activeConnection !== connection) return
                     val source = if (sourceComponent == 0.toUByte()) COMPONENT_ID else sourceComponent
                     sendCommandAckLocked(connection, targetSystem, targetComponent, command, result, source)
+                }
+            }
+
+            override fun sendStatusText(severity: MavSeverity, text: String) {
+                synchronized(lock) {
+                    if (activeConnection !== connection) return
+                    sendUnsignedV2Locked(connection, Statustext {
+                        this.severity = severity.wrap()
+                        this.text = text
+                    })
                 }
             }
         }

@@ -8,6 +8,7 @@ import com.divpundir.mavlink.definitions.common.MavCmd
 import com.divpundir.mavlink.definitions.common.MavMissionResult
 import com.divpundir.mavlink.definitions.common.MavMissionType
 import com.divpundir.mavlink.definitions.common.MavResult
+import com.divpundir.mavlink.definitions.common.MavSeverity
 import com.divpundir.mavlink.definitions.common.MissionClearAll
 import com.divpundir.mavlink.definitions.common.MissionCount
 import com.divpundir.mavlink.definitions.common.MissionItem
@@ -57,6 +58,12 @@ interface MissionMavlinkResponder {
         result: MavResult,
         sourceComponent: UByte = 0u,
     )
+
+    /**
+     * Send a STATUSTEXT broadcast to the connected peer. Used for warnings
+     * accompanying command rejections (e.g. mission resume while disarmed).
+     */
+    fun sendStatusText(severity: MavSeverity, text: String)
 }
 
 interface MissionUploader {
@@ -116,6 +123,17 @@ class MissionProtocolHandler(
      * in MavlinkUdpServer so a paused mission does not emit spurious completion.
      */
     private val onMissionPaused: () -> Unit = {},
+    /**
+     * Current armed state (telemetry + armed override), or null when no
+     * telemetry is available. Used for the mission-resume safety gate:
+     * resume is rejected while disarmed or when telemetry is absent
+     * (fail-safe). Mirrors Python `_do_mission_resume`.
+     *
+     * Must not be called while holding this handler's [lock]: the UDP
+     * dispatch path already holds the MavlinkUdpServer lock while invoking
+     * [onFrame], and the provider acquires that same lock.
+     */
+    private val armedStateProvider: () -> Boolean? = { null },
 ) {
     private val lock = Any()
 
@@ -615,12 +633,14 @@ class MissionProtocolHandler(
 
         val missionId: Long
         val resumeIndex: Int
+        val triggerEnabled: Boolean
         synchronized(lock) {
             // Invalidate any in-flight start thread
             startInProgress = false
             startToken += 1L
 
             missionId = storedMissionId
+            triggerEnabled = storedMissionTriggerConfig.enabled
             if (missionId != 0L) {
                 resumeIndex = uploader.lastWaypointIndex()?.coerceAtLeast(0) ?: 0
                 pausedMission = true
@@ -635,7 +655,12 @@ class MissionProtocolHandler(
             uploader.stopMission(missionId)
         }
         stopMissionPhotoIntervalCaptureIfNeeded(uploader, "Mission paused")
-        uploader.disableCameraTrigger()
+        // Mirrors Python _reset_camera_trigger: only reset the camera to
+        // single-shot when the mission actually armed a trigger. An
+        // unconditional disable would also kill a manual video recording.
+        if (triggerEnabled) {
+            uploader.disableCameraTrigger()
+        }
 
         onStatus("Mission paused (resume_index=$resumeIndex)")
         onMissionPaused()
@@ -646,7 +671,8 @@ class MissionProtocolHandler(
      * Handle mission resume. Mirrors Python _do_mission_resume:
      * - restart mission from saved resume index (or 0 if not paused)
      * - reject if upload/start in progress
-     * - armed gating deferred (see plan notes)
+     * - reject with DENIED when the drone is not armed (or telemetry is
+     *   absent — fail-safe), with a STATUSTEXT warning
      */
     private fun handleMissionResume(
         frame: MavFrame<out MavMessage<*>>,
@@ -671,6 +697,19 @@ class MissionProtocolHandler(
                 return
             }
             startIndex = if (pausedMission) resumeStartIndex else 0
+        }
+
+        // Armed gating (mirrors Python _do_mission_resume): reject resume
+        // while disarmed, and treat absent telemetry as not armed.
+        // Checked outside the handler lock: the provider takes the
+        // MavlinkUdpServer lock, which the UDP dispatch path already holds
+        // while calling onFrame (re-entrant there, but a deadlock hazard if
+        // combined with the handler lock).
+        if (armedStateProvider() != true) {
+            onStatus("Mission resume rejected: drone not armed")
+            responder.sendStatusText(MavSeverity.WARNING, "Mission resume rejected: drone not armed")
+            responder.sendCommandAck(frame.systemId, frame.componentId, ackCommand, MavResult.DENIED)
+            return
         }
 
         beginMissionStart(
