@@ -28,6 +28,7 @@ class AsyncAccessUnitSenderTest {
                 deliveredLatch.countDown()
             },
             nowNs = { nowNs },
+            minSendGapNs = 0L,
             threadName = "AsyncAuSenderStats",
         )
 
@@ -81,6 +82,7 @@ class AsyncAccessUnitSenderTest {
                 }
                 deliveredLatch.countDown()
             },
+            minSendGapNs = 0L,
             threadName = "AsyncAuSenderTest1",
         )
 
@@ -118,6 +120,7 @@ class AsyncAccessUnitSenderTest {
                 }
                 deliveredLatch.countDown()
             },
+            minSendGapNs = 0L,
             threadName = "AsyncAuSenderTest2",
         )
 
@@ -155,6 +158,7 @@ class AsyncAccessUnitSenderTest {
                 }
                 deliveredLatch.countDown()
             },
+            minSendGapNs = 0L,
             threadName = "AsyncAuSenderTest3",
         )
 
@@ -182,5 +186,42 @@ class AsyncAccessUnitSenderTest {
             isKeyFrame = key,
             ptsUs = ptsUs,
         )
+    }
+
+    @Test
+    fun pacingSpreadsBurstSendsAcrossNominalGap() {
+        // Regression (2026-08-26): a USB input clump enqueued as a burst must
+        // not be blasted to the socket in one go - QGC's rtpjitterbuffer
+        // (drop-on-latency) overflows and drops packets mid-AU (block
+        // artifacts under motion). Sends must be spread >= minSendGapNs.
+        val sendTimesNs = mutableListOf<Long>()
+        val allSent = CountDownLatch(4)
+        val realClock = { System.nanoTime() }
+        val sender = AsyncAccessUnitSender(
+            queueCapacity = 8,
+            sendAccessUnit = { _ ->
+                sendTimesNs += System.nanoTime()
+                allSent.countDown()
+            },
+            nowNs = realClock,
+            threadName = "AsyncAuSenderPacing",
+            minSendGapNs = 25_000_000L,
+        )
+        try {
+            // Enqueue a burst of 4 AUs at once (simulates a USB clump).
+            repeat(4) { index ->
+                sender.offer(EncodedAccessUnit(byteArrayOf(1), false, index.toLong()))
+            }
+            assertTrue(allSent.await(3, TimeUnit.SECONDS))
+            for (i in 1 until sendTimesNs.size) {
+                val gapNs = sendTimesNs[i] - sendTimesNs[i - 1]
+                assertTrue(
+                    "inter-send gap ${gapNs / 1_000_000}ms below pacing floor",
+                    gapNs >= 20_000_000L,
+                )
+            }
+        } finally {
+            sender.close()
+        }
     }
 }

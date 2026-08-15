@@ -101,12 +101,15 @@ class RtpPacketizer private constructor(
         private const val FU_A_HEADER_SIZE = 2  // FU indicator + FU header
         private const val NAL_TYPE_FU_A = 28
         private const val FIRST_PACKET_TRACE_LIMIT = 8
+        private const val NOMINAL_FRAME_TICKS = 90_000L / 30L
     }
 
     // RTP state.
     private var ssrc = (0x1000000L..0xFFFFFFFL).random()
     private var sequenceNumber = (0..65535).random()
     private var firstPtsUs: Long? = null
+    private var lastRtpTimestampLong: Long? = null
+    private var emittedAccessUnits = 0L
     private val rtpTimestampBase = (0..0x7FFFFFFF).random()
 
     /**
@@ -124,7 +127,7 @@ class RtpPacketizer private constructor(
         var markerPackets = 0
         var firstSequence: Int? = null
         var lastSequence: Int? = null
-        var rtpTimestamp: Int? = null
+        val rtpTimestamp = rtpTimestampForAccessUnit(au.ptsUs)
         val firstPacketTraces = mutableListOf<RtpPacketTrace>()
 
         for ((index, nal) in nals.withIndex()) {
@@ -138,7 +141,7 @@ class RtpPacketizer private constructor(
             for ((payload, marker) in payloads) {
                 attemptedPackets++
                 if (marker) markerPackets++
-                val result = sendRtpPacket(payload, au.ptsUs, marker)
+                val result = sendRtpPacket(payload, rtpTimestamp, marker)
                 if (result.sent) {
                     sentPackets++
                 } else {
@@ -147,7 +150,6 @@ class RtpPacketizer private constructor(
                 }
                 if (firstSequence == null) firstSequence = result.trace.sequenceNumber
                 lastSequence = result.trace.sequenceNumber
-                if (rtpTimestamp == null) rtpTimestamp = result.trace.timestamp
                 if (firstPacketTraces.size < FIRST_PACKET_TRACE_LIMIT) {
                     firstPacketTraces += result.trace
                 }
@@ -207,10 +209,9 @@ class RtpPacketizer private constructor(
     /**
      * Build and send an RTP packet.
      */
-    private fun sendRtpPacket(payload: ByteArray, ptsUs: Long, marker: Boolean): PacketSendResult {
+    private fun sendRtpPacket(payload: ByteArray, timestamp: Int, marker: Boolean): PacketSendResult {
         val packet = ByteArray(RTP_HEADER_SIZE + payload.size)
         val currentSequenceNumber = sequenceNumber
-        val timestamp = rtpTimestampForPts(ptsUs)
 
         // RTP header.
         packet[0] = 0x80.toByte()  // Version=2, P=0, X=0, CC=0
@@ -267,11 +268,27 @@ class RtpPacketizer private constructor(
         }
     }
 
-    private fun rtpTimestampForPts(ptsUs: Long): Int {
-        val first = firstPtsUs ?: ptsUs.also { firstPtsUs = it }
-        val deltaUs = (ptsUs - first).coerceAtLeast(0L)
-        val deltaTicks = deltaUs * 90L / 1000L
-        return ((rtpTimestampBase.toLong() + deltaTicks) and 0xFFFFFFFFL).toInt()
+    /**
+     * RTP timestamp for an access unit, from a per-AU picture-cadence clock.
+     *
+     * The source's own PTS (USB arrival time) is bursty garbage (deltas from
+     * 1.5 ms to 170 ms for a nominal 33 ms frame period) because h12 frames
+     * arrive in USB bursts. QGC's rtpjitterbuffer schedules strictly off RTP
+     * timestamps: AUs stamped 1.5 ms apart that arrive 33 ms apart look
+     * 'late' and get dropped mid-AU, rendering as tearing. mpv fabricates its
+     * own clock ("No video PTS!") which is why mpv played cleanly while QGC
+     * tore on the same stream.
+     *
+     * So ignore source PTS entirely and advance one nominal frame period
+     * (3000 ticks @ 90 kHz = 30 fps, matching the drone's ~29-30 fps source
+     * and the SDP a=framerate:30) per emitted AU. Strictly monotonic by
+     * construction.
+     */
+    private fun rtpTimestampForAccessUnit(@Suppress("UNUSED_PARAMETER") ptsUs: Long): Int {
+        val ticks = rtpTimestampBase.toLong() + emittedAccessUnits * NOMINAL_FRAME_TICKS
+        emittedAccessUnits++
+        lastRtpTimestampLong = ticks
+        return (ticks and 0xFFFFFFFFL).toInt()
     }
 
     private fun buildPacketTrace(

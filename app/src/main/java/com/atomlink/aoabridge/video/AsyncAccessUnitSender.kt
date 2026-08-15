@@ -16,10 +16,21 @@ internal class AsyncAccessUnitSender(
     private val onDrop: (AccessUnitQueueDropEvent) -> Unit = {},
     private val nowNs: () -> Long = { System.nanoTime() },
     threadName: String = "RtspAuSender",
+    /**
+     * Minimum wall-clock gap between consecutive AU sends. Without pacing,
+     * USB input clumps (160-190 ms spikes observed) drain as one network
+     * burst; QGC's rtpjitterbuffer (latency=200, drop-on-latency=TRUE) then
+     * overflows and drops packets mid-AU, rendering as block artifacts under
+     * motion. 30 ms for a ~33 ms frame period paces bursts to <=1 AU in
+     * flight extra while still letting a backlog drain at ~1.1x real time.
+     * 0 disables pacing.
+     */
+    private val minSendGapNs: Long = DEFAULT_MIN_SEND_GAP_NS,
 ) {
 
     companion object {
         private const val DEFAULT_QUEUE_CAPACITY = 8
+        const val DEFAULT_MIN_SEND_GAP_NS = 30_000_000L
     }
 
     init {
@@ -121,6 +132,7 @@ internal class AsyncAccessUnitSender(
     }
 
     private fun runLoop() {
+        var nextAllowedSendNs = 0L
         while (true) {
             val queuedAccessUnit = synchronized(lock) {
                 while (!closed && queue.isEmpty()) {
@@ -138,6 +150,25 @@ internal class AsyncAccessUnitSender(
                 queue.removeFirst()
             }
 
+            // Pace bursts: when a USB input clump fills the queue, drain it
+            // at ~1 AU per frame period instead of blasting the socket, so
+            // the client jitter buffer never sees more media than its
+            // latency window. Skipped entirely for the first AU and when
+            // pacing is disabled.
+            if (minSendGapNs > 0L && nextAllowedSendNs != 0L) {
+                val now = nowNs()
+                val waitNs = nextAllowedSendNs - now
+                if (waitNs > 0L) {
+                    try {
+                        Thread.sleep(waitNs / 1_000_000L, (waitNs % 1_000_000L).toInt())
+                    } catch (_: InterruptedException) {
+                        if (closed) {
+                            return
+                        }
+                    }
+                }
+            }
+
             val queueDelayNs = (nowNs() - queuedAccessUnit.enqueuedAtNs).coerceAtLeast(0L)
             recordQueueDelay(queueDelayNs)
 
@@ -151,6 +182,11 @@ internal class AsyncAccessUnitSender(
                 val sendDurationNs = (nowNs() - sendStartNs).coerceAtLeast(0L)
                 recordSendDuration(sendDurationNs)
                 processedAccessUnits++
+                nextAllowedSendNs = if (minSendGapNs > 0L) {
+                    sendStartNs + minSendGapNs
+                } else {
+                    0L
+                }
             }
         }
     }
