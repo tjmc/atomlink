@@ -54,6 +54,140 @@ class MissionNormalizerTest {
     }
 
     @Test
+    fun normalizeAcceptsGimbalAndSpeedCommandsBetweenHomeAndTakeoff() {
+        // QGC mission shape from 2026-08-14 field log: leading home item,
+        // DO_MOUNT_CONTROL (gimbal pitch), DO_CHANGE_SPEED, then NAV_TAKEOFF.
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 40.0093695,
+                    lng = -82.8332190,
+                    alt = 281.0,
+                    seq = 0,
+                    current = 1,
+                    frame = MissionNormalizer.MAV_FRAME_GLOBAL,
+                ),
+                item(
+                    command = MissionNormalizer.MAV_CMD_DO_MOUNT_CONTROL,
+                    param1 = -85.0,
+                    seq = 1,
+                ),
+                item(
+                    command = MissionNormalizer.MAV_CMD_DO_CHANGE_SPEED,
+                    param1 = 1.0,
+                    param2 = 5.0,
+                    seq = 2,
+                ),
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_TAKEOFF,
+                    lat = 40.0093695,
+                    lng = -82.8332190,
+                    alt = 45.72,
+                    seq = 3,
+                ),
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 40.0093406,
+                    lng = -82.8336156,
+                    alt = 45.72,
+                    seq = 4,
+                ),
+                item(command = MissionNormalizer.MAV_CMD_NAV_RETURN_TO_LAUNCH, seq = 5),
+            )
+        )
+
+        assertTrue(mission.error ?: "expected success", mission.success)
+        assertTrue(mission.requiresTakeoff)
+        assertEquals(1, mission.waypoints.size)
+        assertEquals(e7(40.0093406), mission.waypoints[0].latE7)
+        assertEquals(-85.0, mission.waypoints[0].gimbalPitchDeg, 0.001)
+        assertEquals(5.0, mission.waypoints[0].speedMs, 0.001)
+        assertEquals(WaypointProtocol.FINISH_RETURN, mission.finishAction)
+    }
+
+    @Test
+    fun normalizeRejectsWaypointBeforeTakeoff() {
+        val bad = normalizer.normalizeMissionItems(
+            listOf(
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 39.9,
+                    lng = 116.4,
+                    seq = 0,
+                    current = 1,
+                ),
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 39.91,
+                    lng = 116.41,
+                    seq = 1,
+                ),
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_TAKEOFF,
+                    lat = 39.9,
+                    lng = 116.4,
+                    seq = 2,
+                ),
+            )
+        )
+
+        assertFalse(bad.success)
+        assertTrue(bad.error!!.contains("first navigation item"))
+    }
+
+    @Test
+    fun normalizeAcceptsCurrentHomeWithNonNavCommandsBeforeTakeoff() {
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 40.0,
+                    lng = -82.0,
+                    seq = 0,
+                    current = 1,
+                    frame = 3,
+                ),
+                item(
+                    command = MissionNormalizer.MAV_CMD_DO_CHANGE_SPEED,
+                    param1 = 1.0,
+                    param2 = 4.0,
+                    seq = 1,
+                ),
+                item(command = MissionNormalizer.MAV_CMD_NAV_TAKEOFF, lat = 40.0, lng = -82.0, seq = 2),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 40.001, lng = -82.001, seq = 3),
+            )
+        )
+
+        assertTrue(mission.error ?: "expected success", mission.success)
+        assertTrue(mission.requiresTakeoff)
+        assertEquals(1, mission.waypoints.size)
+        assertEquals(4.0, mission.waypoints[0].speedMs, 0.001)
+    }
+
+    @Test
+    fun normalizeRejectsSecondTakeoffAfterWaypoint() {
+        val bad = normalizer.normalizeMissionItems(
+            listOf(
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 39.9,
+                    lng = 116.4,
+                    seq = 0,
+                    current = 1,
+                    frame = MissionNormalizer.MAV_FRAME_GLOBAL,
+                ),
+                item(command = MissionNormalizer.MAV_CMD_NAV_TAKEOFF, lat = 39.9, lng = 116.4, seq = 1),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.91, lng = 116.41, seq = 2),
+                item(command = MissionNormalizer.MAV_CMD_NAV_TAKEOFF, lat = 39.92, lng = 116.42, seq = 3),
+            )
+        )
+
+        assertFalse(bad.success)
+        assertTrue(bad.error!!.contains("first navigation item"))
+    }
+
+    @Test
     fun normalizeSkipsMissionPlannerPrependedGlobalHomeWithoutTakeoff() {
         val mission = normalizer.normalizeMissionItems(
             listOf(

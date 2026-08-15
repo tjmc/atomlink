@@ -109,7 +109,7 @@ class MissionNormalizer {
         var triggerKind = ""
         var triggerDisableOnLastWaypoint = false
         var sawTakeoff = false
-        var takeoffIndex: Int? = null
+        var takeoffAfterNavigation = false
 
         for ((index, item) in items.withIndex()) {
             val cmd = item.command
@@ -120,8 +120,10 @@ class MissionNormalizer {
 
             when (cmd) {
                 MAV_CMD_NAV_TAKEOFF -> {
+                    if (hasNavWaypoint) {
+                        takeoffAfterNavigation = true
+                    }
                     sawTakeoff = true
-                    takeoffIndex = index
                 }
 
                 MAV_CMD_NAV_WAYPOINT,
@@ -355,15 +357,16 @@ class MissionNormalizer {
             )
         }
 
-        if (takeoffIndex != null) {
-            val validLeadingHome = items.isNotEmpty() && isLeadingHomeItem(items, 0, items[0])
-            if (takeoffIndex > 1 || (takeoffIndex == 1 && !validLeadingHome)) {
-                return NormalizedMission(
-                    finishAction = finishAction,
-                    lostAction = lostAction,
-                    error = "NAV_TAKEOFF must be the first mission item (or second after home)",
-                )
-            }
+        // Reject only when a navigation waypoint actually precedes the takeoff.
+        // QGC legitimately places non-nav commands (DO_MOUNT_CONTROL gimbal,
+        // DO_CHANGE_SPEED, trigger config) between the leading home item and
+        // NAV_TAKEOFF; those do not make the takeoff late.
+        if (takeoffAfterNavigation) {
+            return NormalizedMission(
+                finishAction = finishAction,
+                lostAction = lostAction,
+                error = "NAV_TAKEOFF must be the first navigation item (waypoints before takeoff are not supported)",
+            )
         }
 
         return NormalizedMission(
@@ -422,9 +425,24 @@ class MissionNormalizer {
         // MissionPlanner prepends an ArduPilot-style home item as seq=0
         // NAV_WAYPOINT in MAV_FRAME_GLOBAL even for missions without an
         // explicit takeoff item. QGC takeoff plans instead mark the leading
-        // home/current item with current=1 followed by NAV_TAKEOFF.
+        // home/current item with current=1; non-nav setup commands may appear
+        // before the first navigation command, NAV_TAKEOFF.
         return item.frame == MAV_FRAME_GLOBAL ||
-            (item.current == 1 && items[1].command == MAV_CMD_NAV_TAKEOFF)
+            (item.current == 1 && firstNavigationCommandAfter(items, 1) == MAV_CMD_NAV_TAKEOFF)
+    }
+
+    private fun firstNavigationCommandAfter(items: List<MissionItemIntLite>, startIndex: Int): Int? {
+        for (i in startIndex until items.size) {
+            val cmd = items[i].command
+            if (cmd == MAV_CMD_NAV_TAKEOFF ||
+                cmd == MAV_CMD_NAV_WAYPOINT ||
+                cmd == MAV_CMD_CONDITION_GATE ||
+                cmd == MAV_CMD_NAV_RETURN_TO_LAUNCH
+            ) {
+                return cmd
+            }
+        }
+        return null
     }
 
     private fun safeYaw(value: Double): Double {
