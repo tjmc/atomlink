@@ -101,12 +101,14 @@ class RtpPacketizer private constructor(
         private const val FU_A_HEADER_SIZE = 2  // FU indicator + FU header
         private const val NAL_TYPE_FU_A = 28
         private const val FIRST_PACKET_TRACE_LIMIT = 8
+        private const val NOMINAL_FRAME_TICKS = 90_000L / 30L
     }
 
     // RTP state.
     private var ssrc = (0x1000000L..0xFFFFFFFL).random()
     private var sequenceNumber = (0..65535).random()
     private var firstPtsUs: Long? = null
+    private var lastRtpTimestampLong: Long? = null
     private val rtpTimestampBase = (0..0x7FFFFFFF).random()
 
     /**
@@ -124,7 +126,7 @@ class RtpPacketizer private constructor(
         var markerPackets = 0
         var firstSequence: Int? = null
         var lastSequence: Int? = null
-        var rtpTimestamp: Int? = null
+        val rtpTimestamp = rtpTimestampForAccessUnit(au.ptsUs)
         val firstPacketTraces = mutableListOf<RtpPacketTrace>()
 
         for ((index, nal) in nals.withIndex()) {
@@ -138,7 +140,7 @@ class RtpPacketizer private constructor(
             for ((payload, marker) in payloads) {
                 attemptedPackets++
                 if (marker) markerPackets++
-                val result = sendRtpPacket(payload, au.ptsUs, marker)
+                val result = sendRtpPacket(payload, rtpTimestamp, marker)
                 if (result.sent) {
                     sentPackets++
                 } else {
@@ -147,7 +149,6 @@ class RtpPacketizer private constructor(
                 }
                 if (firstSequence == null) firstSequence = result.trace.sequenceNumber
                 lastSequence = result.trace.sequenceNumber
-                if (rtpTimestamp == null) rtpTimestamp = result.trace.timestamp
                 if (firstPacketTraces.size < FIRST_PACKET_TRACE_LIMIT) {
                     firstPacketTraces += result.trace
                 }
@@ -207,10 +208,9 @@ class RtpPacketizer private constructor(
     /**
      * Build and send an RTP packet.
      */
-    private fun sendRtpPacket(payload: ByteArray, ptsUs: Long, marker: Boolean): PacketSendResult {
+    private fun sendRtpPacket(payload: ByteArray, timestamp: Int, marker: Boolean): PacketSendResult {
         val packet = ByteArray(RTP_HEADER_SIZE + payload.size)
         val currentSequenceNumber = sequenceNumber
-        val timestamp = rtpTimestampForPts(ptsUs)
 
         // RTP header.
         packet[0] = 0x80.toByte()  // Version=2, P=0, X=0, CC=0
@@ -267,11 +267,19 @@ class RtpPacketizer private constructor(
         }
     }
 
-    private fun rtpTimestampForPts(ptsUs: Long): Int {
+    private fun rtpTimestampForAccessUnit(ptsUs: Long): Int {
         val first = firstPtsUs ?: ptsUs.also { firstPtsUs = it }
         val deltaUs = (ptsUs - first).coerceAtLeast(0L)
         val deltaTicks = deltaUs * 90L / 1000L
-        return ((rtpTimestampBase.toLong() + deltaTicks) and 0xFFFFFFFFL).toInt()
+        val candidate = rtpTimestampBase.toLong() + deltaTicks
+        val last = lastRtpTimestampLong
+        val adjusted = if (last != null && candidate <= last) {
+            last + NOMINAL_FRAME_TICKS
+        } else {
+            candidate
+        }
+        lastRtpTimestampLong = adjusted
+        return (adjusted and 0xFFFFFFFFL).toInt()
     }
 
     private fun buildPacketTrace(

@@ -33,6 +33,68 @@ class RtpPacketizerTest {
     }
 
     @Test
+    fun usesOneRtpTimestampForEveryPacketInAccessUnit() {
+        val packets = mutableListOf<ByteArray>()
+        val stats = mutableListOf<RtpAccessUnitSendStats>()
+        val packetizer = RtpPacketizer(
+            packetSink = { packet -> packets += packet.copyOf() },
+            onAccessUnitSent = { stats += it },
+        )
+
+        packetizer.sendAccessUnit(
+            EncodedAccessUnit(
+                data = h264TwoNalPFrame(),
+                isKeyFrame = false,
+                ptsUs = 123_456L,
+            )
+        )
+
+        assertEquals(2, packets.size)
+        val firstTimestamp = readRtpTimestamp(packets[0])
+        assertEquals(firstTimestamp, readRtpTimestamp(packets[1]))
+        assertEquals(firstTimestamp, stats.single().timestamp)
+        assertEquals(2, stats.single().sentPackets)
+        assertEquals(1, stats.single().markerPackets)
+    }
+
+    @Test
+    fun advancesRtpTimestampWhenPtsRepeatsOrMovesBackward() {
+        val packets = mutableListOf<ByteArray>()
+        val packetizer = RtpPacketizer(
+            packetSink = { packet -> packets += packet.copyOf() },
+        )
+
+        packetizer.sendAccessUnit(
+            EncodedAccessUnit(
+                data = h264PFrame(),
+                isKeyFrame = false,
+                ptsUs = 123_456L,
+            )
+        )
+        packetizer.sendAccessUnit(
+            EncodedAccessUnit(
+                data = h264PFrame(),
+                isKeyFrame = false,
+                ptsUs = 123_456L,
+            )
+        )
+        packetizer.sendAccessUnit(
+            EncodedAccessUnit(
+                data = h264PFrame(),
+                isKeyFrame = false,
+                ptsUs = 100_000L,
+            )
+        )
+
+        assertEquals(3, packets.size)
+        val firstTimestamp = readRtpTimestampUnsigned(packets[0])
+        val secondTimestamp = readRtpTimestampUnsigned(packets[1])
+        val thirdTimestamp = readRtpTimestampUnsigned(packets[2])
+        assertEquals(3000L, rtpTimestampDeltaUnsigned(firstTimestamp, secondTimestamp))
+        assertEquals(3000L, rtpTimestampDeltaUnsigned(secondTimestamp, thirdTimestamp))
+    }
+
+    @Test
     fun normalizesHugePtsToSessionLocalRtpTimestamp() {
         DatagramSocket(0).use { receiver ->
             receiver.soTimeout = 1000
@@ -72,10 +134,27 @@ class RtpPacketizerTest {
             (packet[7].toInt() and 0xFF)
     }
 
+    private fun readRtpTimestampUnsigned(packet: ByteArray): Long {
+        return readRtpTimestamp(packet).toLong() and 0xFFFFFFFFL
+    }
+
+    private fun rtpTimestampDeltaUnsigned(previous: Long, current: Long): Long {
+        return (current - previous) and 0xFFFFFFFFL
+    }
+
     private fun h264PFrame(): ByteArray {
         return byteArrayOf(
             0x00, 0x00, 0x00, 0x01,
             0x61, 0x9A.toByte(), 0x10,
+        )
+    }
+
+    private fun h264TwoNalPFrame(): ByteArray {
+        return byteArrayOf(
+            0x00, 0x00, 0x00, 0x01,
+            0x61, 0x9A.toByte(), 0x10,
+            0x00, 0x00, 0x00, 0x01,
+            0x61, 0x40.toByte(),
         )
     }
 }
