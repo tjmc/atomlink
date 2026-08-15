@@ -348,6 +348,7 @@ class MissionDebugJsonlLogger(baseDir: File) {
             else -> "record_stop_tx"
         }
         frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == WaypointProtocol.SUB_TAKE_PHOTO -> "take_photo_tx"
+        frame.cmd == WaypointProtocol.CMD_MEDIA && frame.sub == WaypointProtocol.SUB_RC_PHOTO_KEY -> "remote_photo_key_tx"
         else -> "kframe_tx"
     }
 

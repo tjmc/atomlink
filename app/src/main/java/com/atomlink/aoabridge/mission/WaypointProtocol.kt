@@ -26,6 +26,10 @@ object WaypointProtocol {
     const val SUB_SET_PHOTO_RES = 0x09
     const val SUB_RECORD_VIDEO = 0x50
     const val SUB_TAKE_PHOTO = 0x51
+    // Decimal 83 / hex 0x53 is the stock RC photo-key response path; keep
+    // distinct from 0x83. Mission interval start uses normal take-photo
+    // after LAPSE mode is configured.
+    const val SUB_RC_PHOTO_KEY = 0x53
     const val SUB_GET_WB_EXPOSURE = 0x1B
     const val SUB_SET_WB_EXPOSURE = 0x1C
 
@@ -284,6 +288,9 @@ object WaypointProtocol {
 
     fun buildTakePhotoFrame(): ByteArray =
         buildKFrameWithSub(CMD_MEDIA, SUB_TAKE_PHOTO, byteArrayOf())
+
+    fun buildPhotoIntervalStartFrame(): ByteArray =
+        buildTakePhotoFrame()
 
     /**
      * Stock app set_photo_res path (cmd=0x1200, sub=0x09) sends a single-byte

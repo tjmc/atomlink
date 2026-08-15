@@ -277,8 +277,147 @@ class MissionProtocolHandlerTest {
 
         assertEquals(listOf(3000), uploader.enableCameraTriggerCalls)
         assertEquals(0, uploader.disableCameraTriggerCalls)
-        assertEquals(listOf("enable:3000", "start"), uploader.events)
+        assertEquals(1, uploader.startPhotoIntervalCalls)
+        assertEquals(listOf("enable:3000", "photo_start", "start"), uploader.events)
         assertEquals(1, uploader.startCalls.size)
+    }
+
+    @Test
+    fun intervalTriggerMissionStartAbortsWhenPhotoToggleFails() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true, startPhotoIntervalResult = false)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        awaitCondition("photo interval start attempted") { uploader.startPhotoIntervalCalls == 1 }
+        awaitCommandAcks(responder, 1)
+
+        assertEquals(listOf("enable:3000", "photo_start", "disable"), uploader.events)
+        assertEquals(0, uploader.startCalls.size)
+        assertEquals(1, uploader.disableCameraTriggerCalls)
+    }
+
+    @Test
+    fun intervalTriggerMissionStartFailureStopsStartedInterval() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = false)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        awaitCondition("cleanup completed") { uploader.disableCameraTriggerCalls == 1 }
+
+        assertEquals(listOf("enable:3000", "photo_start", "start", "disable"), uploader.events)
+        assertEquals(1, uploader.disableCameraTriggerCalls)
+    }
+
+    @Test
+    fun missionCompletionStopsStartedIntervalOnce() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        awaitCondition("interval started") { uploader.startPhotoIntervalCalls == 1 }
+
+        handler.onMissionComplete()
+        handler.onMissionComplete()
+
+        assertEquals(1, uploader.startPhotoIntervalCalls)
+        assertEquals(1, uploader.disableCameraTriggerCalls)
+        assertEquals(listOf("enable:3000", "photo_start", "start", "disable"), uploader.events)
+    }
+
+    @Test
+    fun pauseStopsStartedIntervalOnce() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true, lastWaypointIndex = 1)
+        val paused = mutableListOf<Boolean>()
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            onMissionPaused = { paused += true },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        awaitCondition("interval started") { uploader.startPhotoIntervalCalls == 1 }
+
+        handler.onFrame(frame(doPauseContinueCommand(pause = 0), systemId = 255u, componentId = 190u), responder)
+
+        assertEquals(1, uploader.stopCalls)
+        assertEquals(1, uploader.startPhotoIntervalCalls)
+        assertEquals(1, uploader.disableCameraTriggerCalls)
+        assertEquals(1, paused.size)
+        assertEquals(listOf("enable:3000", "photo_start", "start", "disable"), uploader.events)
     }
 
     @Test
@@ -314,6 +453,7 @@ class MissionProtocolHandlerTest {
         handler.onFrame(frame(missionCount(count = 1)), responder)
         handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         handler.onFrame(frame(doSetModeCommand(customMode = 4), systemId = 255u, componentId = 190u), responder)
         assertEquals(1, responder.commandAcks.size)
@@ -1005,6 +1145,7 @@ class MissionProtocolHandlerTest {
         private val uploadResult: Boolean,
         private val startResult: Boolean = true,
         private val lastWaypointIndex: Int? = null,
+        private val startPhotoIntervalResult: Boolean = true,
     ) : MissionUploader {
         data class UploadCall(val items: List<MissionItemIntLite>, val missionId: Long?, val cliSpeedMs: Double)
 
@@ -1017,6 +1158,7 @@ class MissionProtocolHandlerTest {
         var stopCalls = 0
         var clearCalls = 0
         var disableCameraTriggerCalls = 0
+        var startPhotoIntervalCalls = 0
         val enableCameraTriggerCalls = mutableListOf<Int>()
         val events = Collections.synchronizedList(mutableListOf<String>())
         val uploadLatch = CountDownLatch(1)
@@ -1086,6 +1228,15 @@ class MissionProtocolHandlerTest {
 
         override fun takePhoto(): Boolean = true
 
+        override fun startPhotoIntervalCapture(): Boolean {
+            events += "photo_start"
+            startPhotoIntervalCalls += 1
+            if (!startPhotoIntervalResult) {
+                lastError = "photo interval start failed"
+            }
+            return startPhotoIntervalResult
+        }
+
         override fun startRecordVideo(): Boolean = true
 
         override fun stopRecordVideo(): Boolean = true
@@ -1137,6 +1288,7 @@ class MissionProtocolHandlerTest {
         override fun enableCameraTrigger(intervalMs: Int): Boolean = true
         override fun disableCameraTrigger(): Boolean = true
         override fun takePhoto(): Boolean = true
+        override fun startPhotoIntervalCapture(): Boolean = true
         override fun startRecordVideo(): Boolean = true
         override fun stopRecordVideo(): Boolean = true
         override fun lastWaypointIndex(): Int? = null

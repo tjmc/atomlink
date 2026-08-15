@@ -333,6 +333,9 @@ class AoABridgeService : Service(), UsbSessionListener {
                     usbTxQueue?.offer(frame, source) == true
                 },
                 videoStreamUriProvider = { latestRtspUri ?: videoController?.getRtspUri() },
+                onMissionComplete = {
+                    missionProtocolHandler?.onMissionComplete()
+                },
             ).also { it.start() }
             telemetryObserver = TelemetryObserver(onSnapshot = { snapshot ->
                 missionTelemetryLatch?.onSnapshot(snapshot)

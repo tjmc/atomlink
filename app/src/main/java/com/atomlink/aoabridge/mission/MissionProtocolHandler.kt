@@ -88,6 +88,8 @@ interface MissionUploader {
 
     fun takePhoto(): Boolean
 
+    fun startPhotoIntervalCapture(): Boolean
+
     fun startRecordVideo(): Boolean
 
     fun stopRecordVideo(): Boolean
@@ -117,6 +119,12 @@ class MissionProtocolHandler(
 ) {
     private val lock = Any()
 
+    // Serializes the camera photo-interval start wire operation against
+    // its state flag. Prevents a concurrent stop path from reading the
+    // flag as false while a mission start thread is mid-way through
+    // sending the LAPSE start trigger.
+    private val intervalToggleLock = Any()
+
     private var pendingMissionItems: MutableList<MissionItemIntLite?> = mutableListOf()
     private var pendingMissionCount = 0
     private var pendingMissionId = 0L
@@ -128,6 +136,7 @@ class MissionProtocolHandler(
     private var storedMissionItems: List<MissionItemIntLite> = emptyList()
     private var storedMissionId = 0L
     private var storedMissionTriggerConfig: CameraTriggerConfig = CameraTriggerConfig()
+    private var missionPhotoIntervalActive = false
 
     // Pause/resume state — guarded by lock
     private var pausedMission = false
@@ -148,6 +157,20 @@ class MissionProtocolHandler(
         // MAV_COMP_ID_CAMERA (100). Must match MavlinkUdpServer.CAMERA_COMPONENT_ID
         // so camera command ACKs come from the component QGC actually tracks.
         private val CAMERA_COMPONENT_ID: UByte = 100u
+    }
+
+    private enum class IntervalStopResult {
+        NOT_ACTIVE,
+        STOPPED,
+        FAILED,
+    }
+
+    fun onMissionComplete() {
+        val uploader = uploaderProvider() ?: return
+        val stopResult = stopMissionPhotoIntervalCaptureIfNeeded(uploader, "Mission complete")
+        if (stopResult != IntervalStopResult.NOT_ACTIVE) {
+            uploader.disableCameraTrigger()
+        }
     }
 
     fun onFrame(frame: MavFrame<out MavMessage<*>>, responder: MissionMavlinkResponder) {
@@ -197,7 +220,10 @@ class MissionProtocolHandler(
                 clearStoredForTypeLocked(missionType)
             }
             if (missionType == MavMissionType.MISSION || missionType == MavMissionType.ALL) {
-                uploaderProvider()?.clearMission()
+                uploaderProvider()?.let { uploader ->
+                    stopMissionPhotoIntervalCaptureIfNeeded(uploader, "Mission clear")
+                    uploader.clearMission()
+                }
             }
             onStatus("MISSION_COUNT ${missionTypeName(missionType)}: empty upload accepted")
             responder.sendMissionAck(
@@ -317,6 +343,9 @@ class MissionProtocolHandler(
             clearPauseStateLocked()
             token = uploadToken
         }
+        uploaderProvider()?.let { uploader ->
+            stopMissionPhotoIntervalCaptureIfNeeded(uploader, "Mission upload superseded previous mission")
+        }
         onStatus("MISSION upload received (${completedItems.size} items); uploading to drone")
         startUploadThread(
             items = completedItems,
@@ -349,7 +378,10 @@ class MissionProtocolHandler(
             clearStoredForTypeLocked(missionType)
         }
         if (missionType == MavMissionType.MISSION || missionType == MavMissionType.ALL) {
-            uploaderProvider()?.clearMission()
+            uploaderProvider()?.let { uploader ->
+                stopMissionPhotoIntervalCaptureIfNeeded(uploader, "Mission clear")
+                uploader.clearMission()
+            }
         }
         onStatus("MISSION_CLEAR_ALL ${missionTypeName(missionType)}: cleared local state")
         responder.sendMissionAck(
@@ -506,21 +538,21 @@ class MissionProtocolHandler(
         }
 
         val label = if (isImage) "PHOTO" else "VIDEO"
-        var success: Boolean
-        if (isImage && java.lang.Float.isFinite(intervalS) && intervalS > 0f) {
-            // Interval lapse: enable trigger with interval, then take first photo
-            val intervalMs = (intervalS * 1000).toInt()
-            onStatus("Photo lapse interval=${intervalS}s")
-            if (!uploader.enableCameraTrigger(intervalMs)) {
-                onStatus("Photo lapse failed: ${uploader.lastError ?: "unknown error"}")
-                responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.FAILED, CAMERA_COMPONENT_ID)
-                return
-            }
-            success = uploader.takePhoto()
+        // Direct COMMAND_LONG IMAGE_START_CAPTURE / VIDEO_START_CAPTURE is
+        // owned by MavlinkUdpServer (see handleBuiltinCommandLocked), which
+        // consumes those commands before they reach here.  This handler is a
+        // defensive fallback for the (rare) case a camera frame is not
+        // consumed by the builtin handler.  Interval capture is not offered
+        // from this fallback path; interval capture is only started as part
+        // of a mission upload/start via prepareCameraForMissionStart.
+        val success: Boolean = if (isImage && java.lang.Float.isFinite(intervalS) && intervalS > 0f) {
+            onStatus("Direct interval IMAGE_START_CAPTURE unsupported outside mission trigger")
+            responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.UNSUPPORTED, CAMERA_COMPONENT_ID)
+            return
         } else if (isImage) {
-            success = uploader.takePhoto()
+            uploader.takePhoto()
         } else {
-            success = uploader.startRecordVideo()
+            uploader.startRecordVideo()
         }
 
         if (!success) {
@@ -546,9 +578,12 @@ class MissionProtocolHandler(
 
         val isVideo = command == MavCmd.VIDEO_STOP_CAPTURE
         val stopVideoOk = if (isVideo) uploader.stopRecordVideo() else true
+        // Mission-owned interval (if any) is stopped defensively so a stray
+        // direct STOP command doesn't leave the drone in LAPSE mode.
+        val stopPhotoIntervalOk = if (isVideo) true else stopMissionPhotoIntervalCaptureIfNeeded(uploader, "Camera stop") != IntervalStopResult.FAILED
         val disableOk = uploader.disableCameraTrigger()
 
-        if (!disableOk || !stopVideoOk) {
+        if (!disableOk || !stopVideoOk || !stopPhotoIntervalOk) {
             onStatus("Camera stop failed: ${uploader.lastError ?: "unknown error"}")
             responder.sendCommandAck(frame.systemId, frame.componentId, command, MavResult.FAILED, CAMERA_COMPONENT_ID)
         } else {
@@ -599,6 +634,7 @@ class MissionProtocolHandler(
         if (missionId != 0L) {
             uploader.stopMission(missionId)
         }
+        stopMissionPhotoIntervalCaptureIfNeeded(uploader, "Mission paused")
         uploader.disableCameraTrigger()
 
         onStatus("Mission paused (resume_index=$resumeIndex)")
@@ -896,11 +932,26 @@ class MissionProtocolHandler(
                 }
             }
             if (!shouldReply) {
+                // Defensive cleanup: our start was superseded (pause/clear/
+                // new upload). Those code paths already call
+                // stopMissionPhotoIntervalCaptureIfNeeded, but the interval
+                // lock ensures they either saw our start trigger and cleaned
+                // it up, or they will observe the flag we set and clean up on
+                // the next call. Calling it here is idempotent: it is a no-op
+                // when the flag is already false and safe when true.
+                if (triggerConfig.enabled && prepError == null) {
+                    stopMissionPhotoIntervalCaptureIfNeeded(uploader, "$statusPrefix superseded cleanup")
+                    uploader.disableCameraTrigger()
+                }
                 return@Thread
             }
             if (ok) {
                 onStatus("$statusPrefix confirmed: mission_id=$missionId")
             } else {
+                if (triggerConfig.enabled && prepError == null) {
+                    stopMissionPhotoIntervalCaptureIfNeeded(uploader, "$statusPrefix cleanup")
+                    uploader.disableCameraTrigger()
+                }
                 onStatus("$statusPrefix failed: ${error ?: "unknown error"}")
             }
         }, "MissionStart").start()
@@ -916,13 +967,21 @@ class MissionProtocolHandler(
                 WaypointProtocol.TRIGGER_INTERVAL_MIN_MS,
                 WaypointProtocol.TRIGGER_INTERVAL_MAX_MS,
             )
-            if (uploader.enableCameraTrigger(intervalMs)) {
-                onStatus("$statusPrefix camera trigger enabled: interval=${intervalMs}ms source=${triggerConfig.source}")
-                null
-            } else {
-                "camera trigger enable failed: ${uploader.lastError ?: "unknown error"}"
+            if (!uploader.enableCameraTrigger(intervalMs)) {
+                return "camera trigger enable failed: ${uploader.lastError ?: "unknown error"}"
             }
+            onStatus("$statusPrefix camera trigger enabled: interval=${intervalMs}ms source=${triggerConfig.source}")
+            // Send the LAPSE start trigger and set the active flag atomically
+            // so concurrent pause/clear callers cannot read the flag as false
+            // while the drone is being flipped into interval mode.
+            if (!startMissionPhotoIntervalCaptureUnderLock(uploader)) {
+                uploader.disableCameraTrigger()
+                return "camera interval start failed: ${uploader.lastError ?: "unknown error"}"
+            }
+            onStatus("$statusPrefix camera interval started")
+            null
         } else {
+            stopMissionPhotoIntervalCaptureIfNeeded(uploader, "$statusPrefix pre-start")
             if (uploader.disableCameraTrigger()) {
                 onStatus("$statusPrefix camera trigger disabled before mission start")
                 null
@@ -935,6 +994,44 @@ class MissionProtocolHandler(
     private fun resolveCruiseSpeedMs(): Double {
         val speedMs = defaultCruiseSpeedMsProvider()
         return if (speedMs.isFinite() && speedMs > 0.0) speedMs else 0.0
+    }
+
+    private fun stopMissionPhotoIntervalCaptureIfNeeded(
+        uploader: MissionUploader,
+        statusPrefix: String,
+    ): IntervalStopResult {
+        // Serialize against startPhotoIntervalCaptureUnderLock so the flag
+        // read happens atomically w.r.t. any in-flight start trigger.
+        synchronized(intervalToggleLock) {
+            val shouldStop = synchronized(lock) {
+                if (missionPhotoIntervalActive) {
+                    missionPhotoIntervalActive = false
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!shouldStop) {
+                return IntervalStopResult.NOT_ACTIVE
+            }
+            onStatus("$statusPrefix camera interval stopped")
+            return IntervalStopResult.STOPPED
+        }
+    }
+
+    /**
+     * Send the LAPSE start trigger and set the mission interval-active flag
+     * atomically w.r.t. [stopMissionPhotoIntervalCaptureIfNeeded]. Returns
+     * true when the drone ACKs the trigger.
+     */
+    private fun startMissionPhotoIntervalCaptureUnderLock(uploader: MissionUploader): Boolean {
+        synchronized(intervalToggleLock) {
+            val ok = uploader.startPhotoIntervalCapture()
+            if (ok) {
+                synchronized(lock) { missionPhotoIntervalActive = true }
+            }
+            return ok
+        }
     }
 
     private fun clearPendingLocked() {

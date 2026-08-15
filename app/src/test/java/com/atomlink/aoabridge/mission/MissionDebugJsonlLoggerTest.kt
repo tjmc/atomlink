@@ -38,6 +38,20 @@ class MissionDebugJsonlLoggerTest {
     }
 
     @Test
+    fun logTxLabelsPhotoIntervalStartAsTakePhoto() {
+        val dir = Files.createTempDirectory("mission-jsonl-test").toFile()
+        val logger = MissionDebugJsonlLogger(dir)
+
+        logger.logTx(WaypointProtocol.buildPhotoIntervalStartFrame())
+        logger.close()
+
+        val line = logger.path.readLines().single()
+        assertTrue(line.contains("\"event\":\"take_photo_tx\""))
+        assertTrue(line.contains("\"sub\":81"))
+        assertTrue(line.contains("\"payload_hex\":\"\""))
+    }
+
+    @Test
     fun onSnapshotAlwaysLogsEveryAck() {
         val dir = Files.createTempDirectory("mission-jsonl-test").toFile()
         val logger = MissionDebugJsonlLogger(dir)

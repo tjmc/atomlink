@@ -118,6 +118,7 @@ class MavlinkUdpServer(
     private val compatibilityParameters: CompatibilityParameterStore = CompatibilityParameterStore(SYSTEM_ID),
     sendPotensicFrame: ((ByteArray, String) -> Boolean)? = null,
     private val videoStreamUriProvider: () -> String? = { null },
+    private val onMissionComplete: () -> Unit = {},
 ) {
     /**
      * `sendPotensicFrame` wrapped to record the `source` tag into the current
@@ -864,7 +865,13 @@ class MavlinkUdpServer(
     private fun updateActiveMissionStateLocked(event: MissionProgressTracker.Event?) {
         when (event?.missionState) {
             MissionState.ACTIVE -> activeMissionInProgress = true
-            MissionState.COMPLETE -> activeMissionInProgress = false
+            MissionState.COMPLETE -> {
+                val wasActive = activeMissionInProgress
+                activeMissionInProgress = false
+                if (wasActive && event.completionSource != null) {
+                    onMissionComplete()
+                }
+            }
             null -> Unit
             else -> Unit
         }

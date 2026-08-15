@@ -147,6 +147,9 @@ class WaypointProtocolTest {
         val takePhoto = WaypointProtocol.buildTakePhotoFrame()
         assertEquals("fffd040000125147", takePhoto.toHex())
 
+        val photoIntervalStart = WaypointProtocol.buildPhotoIntervalStartFrame()
+        assertEquals("fffd040000125147", photoIntervalStart.toHex())
+
         val photoRes43 = WaypointProtocol.buildSetPhotoResolutionFrame(1)
         assertEquals("fffd0500001209011f", photoRes43.toHex())
 

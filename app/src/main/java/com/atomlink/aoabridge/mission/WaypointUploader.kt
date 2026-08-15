@@ -250,6 +250,9 @@ class WaypointUploader(
     override fun takePhoto(): Boolean =
         frameSender.sendFrame(WaypointProtocol.buildTakePhotoFrame())
 
+    override fun startPhotoIntervalCapture(): Boolean =
+        frameSender.sendFrame(WaypointProtocol.buildPhotoIntervalStartFrame())
+
     override fun startRecordVideo(): Boolean =
         frameSender.sendFrame(WaypointProtocol.buildRecordVideoFrame(start = true))
 
