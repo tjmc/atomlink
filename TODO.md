@@ -52,6 +52,8 @@ mission-control paths is still the main open item.
   - pause stops the mission and disables camera trigger
   - resume sends mission start with the expected `start_index`
   - pause → fresh `MISSION_START`/`AUTO` → later resume does **not** reuse a stale index
+  - see also parity tasks in `atom_docs/docs/plans/2026-07-29-android-waypoint-pause-resume-parity.md`
+    (trigger re-arm on resume, armed gating, photo-mode pre-start reset)
 - [ ] Validate `DO_SET_MISSION_CURRENT` on-device
   - `reset=0` is ACKed as a no-op
   - `reset>=1` routes through the pause path the same way as Python
@@ -60,6 +62,8 @@ mission-control paths is still the main open item.
 
 Do **not** focus on interval/timelapse first.
 The current focus is only **waypoint photo actions**.
+
+Audit note: QGC's timed photo interval mission action is `MAV_CMD_IMAGE_START_CAPTURE` with `param2=interval_s`, `param3=0` (`~/code/qgroundcontrol/src/MissionManager/CameraSection.cc`). Android/Python currently reject this in mission normalization; support it only after hardware validation of mission-wide lapse trigger behavior.
 
 Likely next parity item:
 
