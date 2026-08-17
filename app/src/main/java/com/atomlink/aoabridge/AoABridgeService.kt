@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.divpundir.mavlink.definitions.common.MavSeverity
 import com.atomlink.aoabridge.UsbAccessorySession.UsbSessionListener
 import com.atomlink.aoabridge.mavlink.CompatibilityParameterStore
 import com.atomlink.aoabridge.mavlink.MavlinkJsonlLogger
@@ -305,6 +306,10 @@ class AoABridgeService : Service(), UsbSessionListener {
                 },
                 armedStateProvider = {
                     mavlinkServer?.currentArmedState()
+                },
+                debugLogger = missionDebugLogger,
+                sendStatusText = { severity, text ->
+                    mavlinkServer?.broadcastStatusText(severity, text)
                 },
             )
             remoteIdManager = RemoteIdManager(

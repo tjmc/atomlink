@@ -373,6 +373,21 @@ class MavlinkUdpServer(
         }
     }
 
+    /**
+     * Broadcast a STATUSTEXT to the currently locked-on GCS peer. Used by
+     * background mission workers (e.g. camera-interval hard-gate failures)
+     * that outlive the per-frame [MissionMavlinkResponder] instance.
+     */
+    fun broadcastStatusText(severity: MavSeverity, text: String) {
+        synchronized(lock) {
+            val connection = activeConnection ?: return
+            sendUnsignedV2Locked(connection, Statustext {
+                this.severity = severity.wrap()
+                this.text = text
+            })
+        }
+    }
+
     private fun stopLocked() {
         running = false
         receiverThread?.interrupt()

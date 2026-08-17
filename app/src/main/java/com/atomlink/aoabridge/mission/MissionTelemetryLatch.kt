@@ -1,5 +1,6 @@
 package com.atomlink.aoabridge.mission
 
+import com.atomlink.aoabridge.telemetry.CameraModeStatusLite
 import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.TelemetrySnapshotLite
 import com.atomlink.aoabridge.telemetry.WaypointDataAckLite
@@ -40,12 +41,14 @@ class MissionTelemetryLatch {
     private var latestTaskAck: WaypointTaskAckLite? = null
     private var latestProgress: WaypointProgressLite? = null
     private var latestFlightState: FlightStateLite? = null
+    private var latestCameraModeStatus: CameraModeStatusLite? = null
 
     private var headAckVersion = 0L
     private var dataAckVersion = 0L
     private var taskAckVersion = 0L
     private var progressVersion = 0L
     private var flightStateVersion = 0L
+    private var cameraModeVersion = 0L
 
     fun reset() {
         lock.withLock {
@@ -54,11 +57,13 @@ class MissionTelemetryLatch {
             latestTaskAck = null
             latestProgress = null
             latestFlightState = null
+            latestCameraModeStatus = null
             headAckVersion = 0L
             dataAckVersion = 0L
             taskAckVersion = 0L
             progressVersion = 0L
             flightStateVersion = 0L
+            cameraModeVersion = 0L
             changed.signalAll()
         }
     }
@@ -102,6 +107,13 @@ class MissionTelemetryLatch {
                     didChange = true
                 }
             }
+            snapshot.cameraModeStatus?.let { status ->
+                if (status !== latestCameraModeStatus) {
+                    latestCameraModeStatus = status
+                    cameraModeVersion += 1
+                    didChange = true
+                }
+            }
 
             if (didChange) {
                 changed.signalAll()
@@ -118,6 +130,10 @@ class MissionTelemetryLatch {
     fun progressVersion(): Long = lock.withLock { progressVersion }
 
     fun flightStateVersion(): Long = lock.withLock { flightStateVersion }
+
+    fun cameraModeVersion(): Long = lock.withLock { cameraModeVersion }
+
+    fun latestCameraModeStatus(): CameraModeStatusLite? = lock.withLock { latestCameraModeStatus }
 
     fun latestProgress(): WaypointProgressLite? = lock.withLock { latestProgress }
 
@@ -144,6 +160,33 @@ class MissionTelemetryLatch {
 
     fun waitForFlightState(afterVersion: Long, timeoutMs: Long): FlightStateLite? =
         waitForVersion(afterVersion, timeoutMs, { flightStateVersion }, { latestFlightState })
+
+    /**
+     * Wait for a fresh camera-mode heartbeat (version strictly greater than
+     * [afterVersion]) that satisfies [predicate]. A version bump alone is not
+     * sufficient — the predicate must also accept the fresh status so that a
+     * stale-content heartbeat with a new instance does not falsely confirm.
+     * Returns the matching status, or null on timeout.
+     */
+    fun waitForCameraModeAfter(
+        afterVersion: Long,
+        timeoutMs: Long,
+        predicate: (CameraModeStatusLite) -> Boolean,
+    ): CameraModeStatusLite? {
+        lock.withLock {
+            var remainingNs = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            while (true) {
+                val status = latestCameraModeStatus
+                if (status != null && cameraModeVersion > afterVersion && predicate(status)) {
+                    return status
+                }
+                if (remainingNs <= 0L) {
+                    return null
+                }
+                remainingNs = changed.awaitNanos(remainingNs)
+            }
+        }
+    }
 
     fun waitForMissionStartConfirmation(
         taskId: Long,

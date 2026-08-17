@@ -1,5 +1,6 @@
 package com.atomlink.aoabridge.mission
 
+import com.atomlink.aoabridge.telemetry.CameraModeStatusLite
 import com.divpundir.mavlink.api.MavFrame
 import com.divpundir.mavlink.api.MavMessage
 import com.divpundir.mavlink.api.wrap
@@ -26,6 +27,8 @@ import org.junit.Test
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 class MissionProtocolHandlerTest {
 
@@ -253,6 +256,8 @@ class MissionProtocolHandlerTest {
     @Test
     fun intervalTriggerMissionStartEnablesTriggerBeforeStart() {
         val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        uploader.autoConfirmMode = true
+        uploader.autoConfirmActive = true
         val handler = MissionProtocolHandler(uploaderProvider = { uploader })
         val responder = FakeResponder()
 
@@ -286,7 +291,11 @@ class MissionProtocolHandlerTest {
     @Test
     fun intervalTriggerMissionStartAbortsWhenPhotoToggleFails() {
         val uploader = FakeMissionUploader(uploadResult = true, startResult = true, startPhotoIntervalResult = false)
-        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        uploader.autoConfirmMode = true
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            cameraIntervalActiveConfirmTimeoutMs = 100L,
+        )
         val responder = FakeResponder()
 
         handler.onFrame(frame(missionCount(count = 2)), responder)
@@ -307,10 +316,12 @@ class MissionProtocolHandlerTest {
         awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
-        awaitCondition("photo interval start attempted") { uploader.startPhotoIntervalCalls == 1 }
+        awaitCondition("photo interval start attempted") { uploader.startPhotoIntervalCalls == 2 }
         awaitCommandAcks(responder, 1)
 
-        assertEquals(listOf("enable:3000", "photo_start", "disable"), uploader.events)
+        // Two retry attempts, each posting photo_start before failing; then
+        // cleanup disables the trigger. No startMission call.
+        assertEquals(listOf("enable:3000", "photo_start", "photo_start", "disable"), uploader.events)
         assertEquals(0, uploader.startCalls.size)
         assertEquals(1, uploader.disableCameraTriggerCalls)
     }
@@ -318,6 +329,8 @@ class MissionProtocolHandlerTest {
     @Test
     fun intervalTriggerMissionStartFailureStopsStartedInterval() {
         val uploader = FakeMissionUploader(uploadResult = true, startResult = false)
+        uploader.autoConfirmMode = true
+        uploader.autoConfirmActive = true
         val handler = MissionProtocolHandler(uploaderProvider = { uploader })
         val responder = FakeResponder()
 
@@ -349,6 +362,8 @@ class MissionProtocolHandlerTest {
     @Test
     fun missionCompletionStopsStartedIntervalOnce() {
         val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        uploader.autoConfirmMode = true
+        uploader.autoConfirmActive = true
         val handler = MissionProtocolHandler(uploaderProvider = { uploader })
         val responder = FakeResponder()
 
@@ -384,6 +399,8 @@ class MissionProtocolHandlerTest {
     @Test
     fun pauseStopsStartedIntervalOnce() {
         val uploader = FakeMissionUploader(uploadResult = true, startResult = true, lastWaypointIndex = 1)
+        uploader.autoConfirmMode = true
+        uploader.autoConfirmActive = true
         val paused = mutableListOf<Boolean>()
         val handler = MissionProtocolHandler(
             uploaderProvider = { uploader },
@@ -419,6 +436,258 @@ class MissionProtocolHandlerTest {
         assertEquals(1, uploader.disableCameraTriggerCalls)
         assertEquals(1, paused.size)
         assertEquals(listOf("enable:3000", "photo_start", "start", "disable"), uploader.events)
+    }
+
+    // ── Hard-gated camera interval mission start ──────────────────────
+
+    @Test
+    fun triggerMissionWaitsForModeAndActiveBeforeWaypointStart() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+
+        // Mode confirmation: should not start mission yet.
+        awaitCondition("enable sent") { uploader.enableCameraTriggerCalls.isNotEmpty() }
+        assertEquals(0, uploader.startCalls.size)
+        uploader.postCameraHeartbeat(
+            CameraModeStatusLite(
+                workModeCode = WaypointProtocol.CAML_MODE_PHOTO,
+                subModeCode = WaypointProtocol.CAML_SUB_LAPSE,
+                active = false,
+            )
+        )
+
+        // Active confirmation: wait for photo_start before posting so the
+        // worker has already captured its active baseline.
+        awaitCondition("photo_start sent") { uploader.startPhotoIntervalCalls == 1 }
+        assertEquals(0, uploader.startCalls.size)
+        uploader.postCameraHeartbeat(
+            CameraModeStatusLite(
+                workModeCode = WaypointProtocol.CAML_MODE_PHOTO,
+                subModeCode = WaypointProtocol.CAML_SUB_LAPSE,
+                active = true,
+            )
+        )
+
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        assertEquals(1, uploader.startCalls.size)
+    }
+
+    @Test
+    fun triggerMissionFailsWhenIntervalModeNotConfirmed() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        val statusTexts = Collections.synchronizedList(mutableListOf<Pair<MavSeverity, String>>())
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            cameraIntervalModeConfirmTimeoutMs = 100L,
+            sendStatusText = { sev, text -> statusTexts += sev to text },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        awaitCondition("disable cleanup") { uploader.disableCameraTriggerCalls == 1 }
+
+        assertEquals(0, uploader.startCalls.size)
+        assertEquals(1, uploader.disableCameraTriggerCalls)
+        assertTrue(statusTexts.any { it.first == MavSeverity.CRITICAL && it.second.contains("mode not confirmed") })
+    }
+
+    @Test
+    fun triggerMissionFailsWhenIntervalActiveNotConfirmed() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        uploader.autoConfirmMode = true
+        val statusTexts = Collections.synchronizedList(mutableListOf<Pair<MavSeverity, String>>())
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            cameraIntervalActiveConfirmTimeoutMs = 100L,
+            sendStatusText = { sev, text -> statusTexts += sev to text },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        awaitCondition("disable cleanup") { uploader.disableCameraTriggerCalls == 1 }
+
+        assertEquals(0, uploader.startCalls.size)
+        assertTrue(uploader.startPhotoIntervalCalls >= 1)
+        assertEquals(1, uploader.disableCameraTriggerCalls)
+        assertTrue(statusTexts.any { it.first == MavSeverity.CRITICAL && it.second.contains("active not confirmed") })
+    }
+
+    @Test
+    fun intervalActiveConfirmRetryClearsPreviousActiveFlag() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        uploader.autoConfirmMode = true
+        val statuses = Collections.synchronizedList(mutableListOf<String>())
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            onStatus = { statuses += it },
+            cameraIntervalActiveConfirmTimeoutMs = 100L,
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+
+        // Attempt 1 fails (no active heartbeat). Wait for attempt 2 to send
+        // photo_start, which happens after the retry cleanup has cleared the
+        // stale interval-active flag.
+        awaitCondition("second photo_start sent") { uploader.startPhotoIntervalCalls == 2 }
+        assertEquals(0, uploader.startCalls.size)
+        assertTrue(statuses.any { it.contains("retry camera interval stopped") })
+
+        // Confirm the second attempt so the mission starts exactly once.
+        uploader.postCameraHeartbeat(
+            CameraModeStatusLite(
+                workModeCode = WaypointProtocol.CAML_MODE_PHOTO,
+                subModeCode = WaypointProtocol.CAML_SUB_LAPSE,
+                active = true,
+            )
+        )
+
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        assertEquals(1, uploader.startCalls.size)
+        assertEquals(2, uploader.startPhotoIntervalCalls)
+        assertEquals(0, uploader.disableCameraTriggerCalls)
+    }
+
+    @Test
+    fun staleCameraHeartbeatDoesNotConfirmIntervalMode() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        // Pre-existing photo/lapse status before baseline.
+        uploader.postCameraHeartbeat(
+            CameraModeStatusLite(
+                workModeCode = WaypointProtocol.CAML_MODE_PHOTO,
+                subModeCode = WaypointProtocol.CAML_SUB_LAPSE,
+                active = false,
+            )
+        )
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            cameraIntervalModeConfirmTimeoutMs = 100L,
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        // No fresh heartbeat posted after baseline — must time out.
+        awaitCondition("disable cleanup") { uploader.disableCameraTriggerCalls == 1 }
+        assertEquals(0, uploader.startCalls.size)
+    }
+
+    @Test
+    fun nonTriggerMissionPathUnchanged() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_IMAGE_START_CAPTURE,
+                    param3 = 1f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+
+        assertEquals(0, uploader.enableCameraTriggerCalls.size)
+        assertEquals(1, uploader.disableCameraTriggerCalls)
+        assertEquals(1, uploader.startCalls.size)
     }
 
     @Test
@@ -1249,6 +1518,31 @@ class MissionProtocolHandlerTest {
         val uploadLatch = CountDownLatch(1)
         val startLatch = CountDownLatch(1)
 
+        // Camera-mode heartbeat scripting.
+        private val camLock = ReentrantLock()
+        private val camChanged = camLock.newCondition()
+        private var camVersion = 0L
+        private var camStatus: CameraModeStatusLite? = null
+        /**
+         * Optionally auto-confirm the next enable/start by posting a matching
+         * heartbeat when the corresponding TX method is called. Used by tests
+         * that just want the happy path without manual posting.
+                 */
+        var autoConfirmMode: Boolean = false
+        var autoConfirmActive: Boolean = false
+
+        /**
+         * Post a fresh camera heartbeat from the test thread. Bumps the
+         * version and wakes any waiter in [waitForCameraModeAfter].
+         */
+        fun postCameraHeartbeat(status: CameraModeStatusLite) {
+            camLock.withLock {
+                camStatus = status
+                camVersion += 1
+                camChanged.signalAll()
+            }
+        }
+
         override fun upload(
             missionItems: List<MissionItemIntLite>,
             missionId: Long?,
@@ -1302,6 +1596,15 @@ class MissionProtocolHandlerTest {
         override fun enableCameraTrigger(intervalMs: Int): Boolean {
             events += "enable:$intervalMs"
             enableCameraTriggerCalls += intervalMs
+            if (autoConfirmMode) {
+                postCameraHeartbeat(
+                    CameraModeStatusLite(
+                        workModeCode = WaypointProtocol.CAML_MODE_PHOTO,
+                        subModeCode = WaypointProtocol.CAML_SUB_LAPSE,
+                        active = false,
+                    )
+                )
+            }
             return true
         }
 
@@ -1319,12 +1622,45 @@ class MissionProtocolHandlerTest {
             if (!startPhotoIntervalResult) {
                 lastError = "photo interval start failed"
             }
+            if (startPhotoIntervalResult && autoConfirmActive) {
+                postCameraHeartbeat(
+                    CameraModeStatusLite(
+                        workModeCode = WaypointProtocol.CAML_MODE_PHOTO,
+                        subModeCode = WaypointProtocol.CAML_SUB_LAPSE,
+                        active = true,
+                    )
+                )
+            }
             return startPhotoIntervalResult
         }
 
         override fun startRecordVideo(): Boolean = true
 
         override fun stopRecordVideo(): Boolean = true
+
+        override fun cameraModeVersion(): Long = camLock.withLock { camVersion }
+
+        override fun latestCameraModeStatus(): CameraModeStatusLite? = camLock.withLock { camStatus }
+
+        override fun waitForCameraModeAfter(
+            baselineVersion: Long,
+            timeoutMs: Long,
+            predicate: (CameraModeStatusLite) -> Boolean,
+        ): CameraModeStatusLite? {
+            camLock.withLock {
+                var remainingNs = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+                while (true) {
+                    val status = camStatus
+                    if (status != null && camVersion > baselineVersion && predicate(status)) {
+                        return status
+                    }
+                    if (remainingNs <= 0L) {
+                        return null
+                    }
+                    remainingNs = camChanged.awaitNanos(remainingNs)
+                }
+            }
+        }
 
         override fun lastWaypointIndex(): Int? = lastWaypointIndex
     }
@@ -1376,6 +1712,13 @@ class MissionProtocolHandlerTest {
         override fun startPhotoIntervalCapture(): Boolean = true
         override fun startRecordVideo(): Boolean = true
         override fun stopRecordVideo(): Boolean = true
+        override fun cameraModeVersion(): Long = 0L
+        override fun latestCameraModeStatus(): CameraModeStatusLite? = null
+        override fun waitForCameraModeAfter(
+            baselineVersion: Long,
+            timeoutMs: Long,
+            predicate: (CameraModeStatusLite) -> Boolean,
+        ): CameraModeStatusLite? = null
         override fun lastWaypointIndex(): Int? = null
     }
 
