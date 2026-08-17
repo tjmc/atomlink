@@ -1,6 +1,7 @@
 package com.atomlink.aoabridge.mission
 
 import android.util.Log
+import com.atomlink.aoabridge.telemetry.CameraModeStatusLite
 import com.atomlink.aoabridge.telemetry.EmptyMarkerLite
 import com.atomlink.aoabridge.telemetry.FlightSettingsLite
 import com.atomlink.aoabridge.telemetry.FpvFreqParamsLite
@@ -41,6 +42,7 @@ class MissionDebugJsonlLogger(baseDir: File) {
     private var lastEmptyMarker: EmptyMarkerLite? = null
     private var lastFpvLinkDebug: FpvLinkDebugLite? = null
     private var lastFpvFreqParams: FpvFreqParamsLite? = null
+    private var lastCameraModeStatus: CameraModeStatusLite? = null
 
     init {
         val logDir = File(baseDir, "logs")
@@ -258,6 +260,21 @@ class MissionDebugJsonlLogger(baseDir: File) {
                         "rx_5g_chan_snr_db" to it.rx5gChanSnrDb,
                         "rx_5g_gain_a" to it.rx5gGainA,
                         "rx_5g_gain_b" to it.rx5gGainB,
+                    ),
+                )
+            }
+        }
+        snapshot.cameraModeStatus?.let {
+            if (it != lastCameraModeStatus) {
+                lastCameraModeStatus = it
+                writeInboundRecord(
+                    event = "camera_mode_status",
+                    fields = linkedMapOf(
+                        "work_mode" to it.workModeCode,
+                        "sub_mode" to it.subModeCode,
+                        "active" to it.active,
+                        "operation_counter" to it.operationCounter,
+                        "sd_card_state" to it.sdCardStateCode,
                     ),
                 )
             }

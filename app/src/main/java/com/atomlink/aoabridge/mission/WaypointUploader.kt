@@ -1,5 +1,7 @@
 package com.atomlink.aoabridge.mission
 
+import com.atomlink.aoabridge.telemetry.CameraModeStatusLite
+
 fun interface MissionFrameSender {
     fun sendFrame(frame: ByteArray): Boolean
 }
@@ -258,6 +260,19 @@ class WaypointUploader(
 
     override fun stopRecordVideo(): Boolean =
         frameSender.sendFrame(WaypointProtocol.buildRecordVideoFrame(start = false))
+
+    override fun cameraModeVersion(): Long =
+        telemetryLatch?.cameraModeVersion() ?: 0L
+
+    override fun latestCameraModeStatus(): CameraModeStatusLite? =
+        telemetryLatch?.latestCameraModeStatus()
+
+    override fun waitForCameraModeAfter(
+        baselineVersion: Long,
+        timeoutMs: Long,
+        predicate: (CameraModeStatusLite) -> Boolean,
+    ): CameraModeStatusLite? =
+        telemetryLatch?.waitForCameraModeAfter(baselineVersion, timeoutMs, predicate)
 
     override fun lastWaypointIndex(): Int? =
         telemetryLatch?.latestProgress()?.wpIndex

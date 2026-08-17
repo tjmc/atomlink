@@ -1,5 +1,6 @@
 package com.atomlink.aoabridge.mission
 
+import com.atomlink.aoabridge.telemetry.CameraModeStatusLite
 import com.divpundir.mavlink.api.MavFrame
 import com.divpundir.mavlink.api.MavMessage
 import com.divpundir.mavlink.definitions.common.CommandInt
@@ -102,6 +103,34 @@ interface MissionUploader {
     fun stopRecordVideo(): Boolean
 
     /**
+     * Current monotonic version of the latest camera-mode heartbeat, or 0
+     * when no telemetry latch is wired. Used as a baseline before sending a
+     * camera interval config so a stale pre-start heartbeat cannot satisfy a
+     * hard-gate confirmation.
+     */
+    fun cameraModeVersion(): Long
+
+    /**
+     * Latest camera-mode heartbeat, or null when none has been observed.
+     */
+    fun latestCameraModeStatus(): CameraModeStatusLite?
+
+    /**
+     * Block until a fresh camera-mode heartbeat (version strictly greater
+     * than [baselineVersion]) satisfying [predicate] arrives, or until
+     * [timeoutMs] elapses. Returns the matching status, or null on timeout.
+     *
+     * Implementations without a telemetry latch must return null immediately
+     * (do not sleep) so trigger missions hard-fail when confirmation is
+     * impossible.
+     */
+    fun waitForCameraModeAfter(
+        baselineVersion: Long,
+        timeoutMs: Long,
+        predicate: (CameraModeStatusLite) -> Boolean,
+    ): CameraModeStatusLite?
+
+    /**
      * Return the last observed waypoint index from telemetry, or null if
      * no progress has been seen. Used by pause to save the resume index.
      */
@@ -134,6 +163,24 @@ class MissionProtocolHandler(
      * [onFrame], and the provider acquires that same lock.
      */
     private val armedStateProvider: () -> Boolean? = { null },
+    /**
+     * Optional mission JSONL logger used to emit camera-interval hard-gate
+     * lifecycle records (`camera_interval_mode_confirmed`, etc.). Mirrors the
+     * `debugLogger` already passed to `WaypointUploader` / `RemoteIdManager`.
+     */
+    private val debugLogger: MissionDebugJsonlLogger? = null,
+    /**
+     * Broadcast a STATUSTEXT to the connected GCS peer. Used by the mission
+     * start worker thread to report hard-gate camera-interval failures as
+     * CRITICAL, since `MISSION_START` is ACKed `ACCEPTED` immediately and
+     * the failure surfaces later from the background thread.
+     */
+    private val sendStatusText: (MavSeverity, String) -> Unit = { _, _ -> },
+    // Camera interval hard-gate tuning. Overridable for tests so failure-path
+    // tests do not block for the full production timeout.
+    private val cameraIntervalModeConfirmTimeoutMs: Long = CAMERA_INTERVAL_MODE_CONFIRM_TIMEOUT_MS,
+    private val cameraIntervalActiveConfirmTimeoutMs: Long = CAMERA_INTERVAL_ACTIVE_CONFIRM_TIMEOUT_MS,
+    private val cameraIntervalConfirmAttempts: Int = CAMERA_INTERVAL_CONFIRM_ATTEMPTS,
 ) {
     private val lock = Any()
 
@@ -172,6 +219,12 @@ class MissionProtocolHandler(
         private const val MISSION_UPLOAD_KEEPALIVE_MS = 750L
         private const val ARMED_OVERRIDE_ARM_MS = 30_000L
         private const val ARMED_OVERRIDE_DISARM_MS = 10_000L
+        // Hard-gate camera interval confirmation. Per-attempt timeout assumes
+        // camera heartbeats (media 0xC0) arrive at >=1 Hz; tune from runtime
+        // captures if real rate is lower.
+        private const val CAMERA_INTERVAL_MODE_CONFIRM_TIMEOUT_MS = 3_000L
+        private const val CAMERA_INTERVAL_ACTIVE_CONFIRM_TIMEOUT_MS = 3_000L
+        private const val CAMERA_INTERVAL_CONFIRM_ATTEMPTS = 2
         // MAV_COMP_ID_CAMERA (100). Must match MavlinkUdpServer.CAMERA_COMPONENT_ID
         // so camera command ACKs come from the component QGC actually tracks.
         private val CAMERA_COMPONENT_ID: UByte = 100u
@@ -1001,33 +1054,132 @@ class MissionProtocolHandler(
         triggerConfig: CameraTriggerConfig,
         statusPrefix: String,
     ): String? {
-        return if (triggerConfig.enabled) {
-            val intervalMs = triggerConfig.intervalMs.coerceIn(
-                WaypointProtocol.TRIGGER_INTERVAL_MIN_MS,
-                WaypointProtocol.TRIGGER_INTERVAL_MAX_MS,
-            )
-            if (!uploader.enableCameraTrigger(intervalMs)) {
-                return "camera trigger enable failed: ${uploader.lastError ?: "unknown error"}"
-            }
-            onStatus("$statusPrefix camera trigger enabled: interval=${intervalMs}ms source=${triggerConfig.source}")
-            // Send the LAPSE start trigger and set the active flag atomically
-            // so concurrent pause/clear callers cannot read the flag as false
-            // while the drone is being flipped into interval mode.
-            if (!startMissionPhotoIntervalCaptureUnderLock(uploader)) {
-                uploader.disableCameraTrigger()
-                return "camera interval start failed: ${uploader.lastError ?: "unknown error"}"
-            }
-            onStatus("$statusPrefix camera interval started")
-            null
-        } else {
+        if (!triggerConfig.enabled) {
             stopMissionPhotoIntervalCaptureIfNeeded(uploader, "$statusPrefix pre-start")
-            if (uploader.disableCameraTrigger()) {
+            return if (uploader.disableCameraTrigger()) {
                 onStatus("$statusPrefix camera trigger disabled before mission start")
                 null
             } else {
                 "camera trigger disable failed: ${uploader.lastError ?: "unknown error"}"
             }
         }
+
+        val intervalMs = triggerConfig.intervalMs.coerceIn(
+            WaypointProtocol.TRIGGER_INTERVAL_MIN_MS,
+            WaypointProtocol.TRIGGER_INTERVAL_MAX_MS,
+        )
+
+        // Phase 1: confirm interval-photo mode (workMode=1 subMode=1).
+        var modeConfirmed: Boolean = false
+        for (attempt in 1..cameraIntervalConfirmAttempts) {
+            // Capture baseline before sending so a heartbeat that arrives as
+            // a synchronous side effect of enableCameraTrigger still counts.
+            val modeBaseline = uploader.cameraModeVersion()
+            if (!uploader.enableCameraTrigger(intervalMs)) {
+                onStatus("$statusPrefix camera trigger enable failed (attempt $attempt): ${uploader.lastError ?: "unknown error"}")
+                continue
+            }
+            onStatus("$statusPrefix camera trigger enabled: interval=${intervalMs}ms source=${triggerConfig.source} (attempt $attempt)")
+            val confirmed = uploader.waitForCameraModeAfter(
+                modeBaseline,
+                cameraIntervalModeConfirmTimeoutMs,
+            ) { it.isPhotoIntervalMode() }
+            if (confirmed != null) {
+                debugLogger?.logInternalEvent(
+                    event = "camera_interval_mode_confirmed",
+                    source = statusPrefix,
+                    fields = linkedMapOf(
+                        "attempt" to attempt,
+                        "work_mode" to confirmed.workModeCode,
+                        "sub_mode" to confirmed.subModeCode,
+                    ),
+                )
+                modeConfirmed = true
+                break
+            }
+            debugLogger?.logInternalEvent(
+                event = "camera_interval_confirm_timeout",
+                source = statusPrefix,
+                fields = linkedMapOf(
+                    "phase" to "mode",
+                    "attempt" to attempt,
+                    "timeout_ms" to cameraIntervalModeConfirmTimeoutMs,
+                ),
+            )
+        }
+        if (!modeConfirmed) {
+            // disableCameraTrigger sends mode=photo/sub=single. Acceptable for
+            // trigger missions (always photo-mode entries) even if the drone
+            // was in recording mode before the attempt.
+            uploader.disableCameraTrigger()
+            debugLogger?.logInternalEvent(
+                event = "camera_interval_start_failed",
+                source = statusPrefix,
+                fields = linkedMapOf("phase" to "mode", "error" to "mode not confirmed"),
+            )
+            val msg = "Camera interval mode not confirmed; mission not started"
+            onStatus("$statusPrefix $msg")
+            sendStatusText(MavSeverity.CRITICAL, msg)
+            return msg
+        }
+
+        // Phase 2: confirm active interval capture (workMode=1 subMode=1 active=true).
+        var activeConfirmed: Boolean = false
+        for (attempt in 1..cameraIntervalConfirmAttempts) {
+            // Clear stale interval-active flag between attempts so retry does
+            // not observe leftover state from a previous failed confirmation.
+            if (attempt > 1) {
+                stopMissionPhotoIntervalCaptureIfNeeded(uploader, "$statusPrefix retry")
+            }
+            val activeBaseline = uploader.cameraModeVersion()
+            // startPhotoIntervalCaptureUnderLock sends the LAPSE start trigger
+            // and sets the active flag atomically w.r.t. stop paths.
+            if (!startMissionPhotoIntervalCaptureUnderLock(uploader)) {
+                onStatus("$statusPrefix camera interval start failed (attempt $attempt): ${uploader.lastError ?: "unknown error"}")
+                continue
+            }
+            val confirmed = uploader.waitForCameraModeAfter(
+                activeBaseline,
+                cameraIntervalActiveConfirmTimeoutMs,
+            ) { it.isPhotoIntervalMode() && it.active }
+            if (confirmed != null) {
+                debugLogger?.logInternalEvent(
+                    event = "camera_interval_active_confirmed",
+                    source = statusPrefix,
+                    fields = linkedMapOf(
+                        "attempt" to attempt,
+                        "operation_counter" to confirmed.operationCounter,
+                    ),
+                )
+                activeConfirmed = true
+                break
+            }
+            debugLogger?.logInternalEvent(
+                event = "camera_interval_confirm_timeout",
+                source = statusPrefix,
+                fields = linkedMapOf(
+                    "phase" to "active",
+                    "attempt" to attempt,
+                    "timeout_ms" to cameraIntervalActiveConfirmTimeoutMs,
+                ),
+            )
+        }
+        if (!activeConfirmed) {
+            stopMissionPhotoIntervalCaptureIfNeeded(uploader, "$statusPrefix active-confirm timeout")
+            uploader.disableCameraTrigger()
+            debugLogger?.logInternalEvent(
+                event = "camera_interval_start_failed",
+                source = statusPrefix,
+                fields = linkedMapOf("phase" to "active", "error" to "active not confirmed"),
+            )
+            val msg = "Camera interval active not confirmed; mission not started"
+            onStatus("$statusPrefix $msg")
+            sendStatusText(MavSeverity.CRITICAL, msg)
+            return msg
+        }
+
+        onStatus("$statusPrefix camera interval started")
+        return null
     }
 
     private fun resolveCruiseSpeedMs(): Double {
