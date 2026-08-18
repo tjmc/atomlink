@@ -559,6 +559,19 @@ class MissionNormalizerTest {
         assertTrue(mission.error!!.contains("VIDEO_CAPTURE"))
     }
 
+    @Test
+    fun normalizeClampsWaypointAltitudeBelowPotensicLimit() {
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4, alt = 121.92),
+            )
+        )
+
+        assertTrue(mission.success)
+        assertEquals(1, mission.waypoints.size)
+        assertEquals(MissionNormalizer.MAX_WAYPOINT_ALT_M, mission.waypoints.single().altM, 0.0001)
+    }
+
     private fun item(
         command: Int,
         lat: Double = 0.0,
