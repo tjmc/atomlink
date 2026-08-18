@@ -2670,6 +2670,12 @@ class MavlinkUdpServer(
             ) {
                 synchronized(lock) {
                     if (activeConnection !== connection) return
+                    // TODO(cleanup): drop the legacy MissionRequest (40) below and
+                    // keep only MissionRequestInt (51). Both variants are sent today
+                    // for GCS compatibility (mirrors Python's _request_mission_item),
+                    // but QGC answers each request, so every MISSION_ITEM_INT is
+                    // re-sent twice. Remove the legacy send once no legacy-only GCS
+                    // needs it.
                     sendUnsignedV2Locked(connection, MissionRequestInt {
                         this.targetSystem = targetSystem
                         this.targetComponent = targetComponent

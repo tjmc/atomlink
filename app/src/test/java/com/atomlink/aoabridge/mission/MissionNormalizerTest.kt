@@ -403,6 +403,59 @@ class MissionNormalizerTest {
     }
 
     @Test
+    fun normalizeAcceptsTerminalTriggerDisableBeforeFinalTransitWaypointThenRtl() {
+        // QGC survey output can place the final DO_SET_CAM_TRIGG_DIST 0 BEFORE the
+        // last transit waypoint (with RTL right after) instead of after all waypoints.
+        // Accept this as terminal-disable intent so normal mission-completion cleanup
+        // can stop the active interval at final waypoint completion.
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(
+                    command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT,
+                    lat = 39.9602846,
+                    lng = -82.9261887,
+                    alt = 243.0,
+                    current = 1,
+                    frame = MissionNormalizer.MAV_FRAME_GLOBAL,
+                ),
+                item(command = MissionNormalizer.MAV_CMD_NAV_TAKEOFF, alt = 60.96),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9602777, lng = -82.9262255, alt = 60.96),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 10.9728, param3 = 1.0, frame = 2),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9600462, lng = -82.9262036, alt = 60.96),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 0.0, param3 = 1.0, frame = 2),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9600190, lng = -82.9262079, alt = 60.96),
+                item(command = MissionNormalizer.MAV_CMD_NAV_RETURN_TO_LAUNCH, frame = 2),
+            )
+        )
+
+        assertTrue(mission.success)
+        assertTrue(mission.requiresTakeoff)
+        assertEquals(3, mission.waypoints.size)
+        assertEquals(WaypointProtocol.FINISH_RETURN, mission.finishAction)
+        assertTrue(mission.triggerConfig.enabled)
+        assertEquals(10.9728, mission.triggerConfig.triggerDistM, 0.0001)
+        assertTrue(mission.triggerConfig.disableOnLastWaypoint)
+    }
+
+    @Test
+    fun normalizeRejectsTriggerDisableBeforeMultipleRemainingWaypoints() {
+        val mission = normalizer.normalizeMissionItems(
+            listOf(
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.9, lng = 116.4),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 10.9728),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.91, lng = 116.41),
+                item(command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_DIST, param1 = 0.0),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.92, lng = 116.42),
+                item(command = MissionNormalizer.MAV_CMD_NAV_WAYPOINT, lat = 39.93, lng = 116.43),
+                item(command = MissionNormalizer.MAV_CMD_NAV_RETURN_TO_LAUNCH),
+            )
+        )
+
+        assertFalse(mission.success)
+        assertTrue(mission.error!!.contains("Camera trigger disable before remaining navigation waypoints"))
+    }
+
+    @Test
     fun parseMissionTriggerConfigUsesChangeSpeedThenCliThenDefault() {
         val withSpeed = normalizer.parseMissionTriggerConfig(
             listOf(
