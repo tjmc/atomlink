@@ -193,6 +193,7 @@ class MissionProtocolHandler(
     private var pendingMissionItems: MutableList<MissionItemIntLite?> = mutableListOf()
     private var pendingMissionCount = 0
     private var pendingMissionId = 0L
+    private var pendingRequestToken = 0L
     private var uploadInProgress = false
     private var uploadToken = 0L
     private var startInProgress = false
@@ -217,6 +218,8 @@ class MissionProtocolHandler(
         private const val MODE_OVERRIDE_GUIDED_MS = 5_000L
         private const val MODE_OVERRIDE_AUTO_MS = 10_000L
         private const val MISSION_UPLOAD_KEEPALIVE_MS = 750L
+        private const val MISSION_ITEM_REQUEST_RETRY_MS = 400L
+        private const val MISSION_ITEM_REQUEST_MAX_RETRIES = 4
         private const val ARMED_OVERRIDE_ARM_MS = 30_000L
         private const val ARMED_OVERRIDE_DISARM_MS = 10_000L
         // Hard-gate camera interval confirmation. Per-attempt timeout assumes
@@ -334,7 +337,7 @@ class MissionProtocolHandler(
         }
 
         onStatus("MISSION_COUNT: $count items — requesting first")
-        responder.requestMissionItem(frame.systemId, frame.componentId, 0, MavMissionType.MISSION)
+        requestMissionItemWithRetry(frame.systemId, frame.componentId, 0, MavMissionType.MISSION, responder)
     }
 
     private fun handleMissionItemInt(
@@ -380,7 +383,7 @@ class MissionProtocolHandler(
         }
 
         if (completedItems == null) {
-            responder.requestMissionItem(requestTargetSystem, requestTargetComponent, nextSeq!!, MavMissionType.MISSION)
+            requestMissionItemWithRetry(requestTargetSystem, requestTargetComponent, nextSeq!!, MavMissionType.MISSION, responder)
             return
         }
 
@@ -1225,10 +1228,53 @@ class MissionProtocolHandler(
         }
     }
 
+    private fun requestMissionItemWithRetry(
+        targetSystem: UByte,
+        targetComponent: UByte,
+        seq: Int,
+        missionType: MavMissionType,
+        responder: MissionMavlinkResponder,
+    ) {
+        val token = synchronized(lock) {
+            pendingRequestToken += 1L
+            pendingRequestToken
+        }
+        responder.requestMissionItem(targetSystem, targetComponent, seq, missionType)
+
+        Thread({
+            var retries = 0
+            while (retries < MISSION_ITEM_REQUEST_MAX_RETRIES) {
+                try {
+                    Thread.sleep(MISSION_ITEM_REQUEST_RETRY_MS)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+
+                val shouldRetry = synchronized(lock) {
+                    pendingRequestToken == token &&
+                        pendingMissionCount > 0 &&
+                        seq in pendingMissionItems.indices &&
+                        pendingMissionItems[seq] == null
+                }
+                if (!shouldRetry) {
+                    return@Thread
+                }
+
+                retries += 1
+                onStatus("MISSION_ITEM seq=$seq request retry $retries")
+                responder.requestMissionItem(targetSystem, targetComponent, seq, missionType)
+            }
+        }, "MissionItemRequestRetry-$seq").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun clearPendingLocked() {
         pendingMissionItems = mutableListOf()
         pendingMissionCount = 0
         pendingMissionId = 0L
+        pendingRequestToken += 1L
     }
 
     private fun clearPauseStateLocked() {

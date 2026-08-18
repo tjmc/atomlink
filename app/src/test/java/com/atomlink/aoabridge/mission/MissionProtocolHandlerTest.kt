@@ -83,6 +83,36 @@ class MissionProtocolHandlerTest {
     }
 
     @Test
+    fun missionUploadRetriesMissingItemRequest() {
+        val uploader = FakeMissionUploader(uploadResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+
+        awaitCondition("missing seq 0 request retried") {
+            responder.requestedSeqs.count { it == 0 } >= 2
+        }
+        assertTrue(responder.missionAcks.isEmpty())
+    }
+
+    @Test
+    fun missionUploadItemRequestRetryStopsWhenItemArrives() {
+        val uploader = FakeMissionUploader(uploadResult = true)
+        val handler = MissionProtocolHandler(uploaderProvider = { uploader })
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+
+        awaitCondition("seq 1 requested after seq 0 arrives") {
+            responder.requestedSeqs.contains(1)
+        }
+        Thread.sleep(600)
+        assertEquals("seq 0 retry must stop after item arrives", 1, responder.requestedSeqs.count { it == 0 })
+    }
+
+    @Test
     fun missionUploadDelaysFinalAckAndKeepsQgcAliveUntilDroneUploadCompletes() {
         val uploader = SlowFakeMissionUploader(uploadResult = true)
         val handler = MissionProtocolHandler(uploaderProvider = { uploader })
