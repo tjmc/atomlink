@@ -7,10 +7,10 @@ class MissionNormalizer {
     companion object {
         const val DEFAULT_SURVEY_SPEED_MS = 5.0
         // Keep uploaded waypoint altitudes below the Atom 2 flight-height ceiling.
-        // Runtime evidence: QGC survey items at 121.92m clamped to the exact
-        // 120m Potensic limit caused the drone to climb to ~119m and stall
-        // waiting to reach the first waypoint. Leave a small margin.
-        const val MAX_WAYPOINT_ALT_M = 119.0
+        // Runtime evidence: QGC survey items clamped to the exact 120m Potensic
+        // limit caused the drone to climb to ~118m and stall mid-leg (flight
+        // controller aborts, gimbal resets to level). 2m margin below the 120m limit.
+        const val MAX_WAYPOINT_ALT_M = 120.0 - 2.0
 
         const val MAV_CMD_NAV_WAYPOINT = 16
         const val MAV_CMD_NAV_RETURN_TO_LAUNCH = 20
