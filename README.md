@@ -115,9 +115,9 @@ This mirrors the Python bridge's semantics. Highlights:
   `COMPONENT_ARM_DISARM`, `MISSION_START`, `DO_PAUSE_CONTINUE`,
   `DO_SET_MISSION_CURRENT`, `NAV_TAKEOFF`, `NAV_LAND`,
   `NAV_RETURN_TO_LAUNCH`, gimbal pitch presets, camera trigger control.
-- **Mission protocol:** `MISSION_ITEM_INT` / legacy `MISSION_ITEM`,
-  `MISSION_REQUEST_INT` / legacy `MISSION_REQUEST`, with `mission_type`
-  preservation for the QGC FENCE/RALLY follow-up phases.
+- **Mission protocol:** `MISSION_ITEM_INT` / legacy `MISSION_ITEM`, outbound
+  `MISSION_REQUEST_INT`, with `mission_type` preservation for the QGC
+  FENCE/RALLY follow-up phases.
 - **Mission lifecycle:** upload, start, pause/resume (telemetry-sourced resume
   index), progress emission (`MISSION_CURRENT`, `MISSION_ITEM_REACHED`), and
   completion corroboration.

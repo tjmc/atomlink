@@ -211,12 +211,14 @@ by one of:
 - timeout fallback
 
 ### Mission upload compatibility
-Keep support for:
+Keep support for incoming/upload items:
 
 - `MISSION_ITEM_INT`
 - legacy `MISSION_ITEM`
-- `MISSION_REQUEST_INT`
-- legacy `MISSION_REQUEST`
+
+Outbound item requests intentionally use only `MISSION_REQUEST_INT`; sending both
+`MISSION_REQUEST_INT` and legacy `MISSION_REQUEST` makes QGC answer twice and
+resend every mission item.
 
 ### `mission_type` compatibility matters
 QGC performs follow-up empty uploads for:

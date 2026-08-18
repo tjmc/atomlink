@@ -80,7 +80,6 @@ import com.divpundir.mavlink.definitions.common.MissionCount
 import com.divpundir.mavlink.definitions.common.MissionCurrent
 import com.divpundir.mavlink.definitions.common.MissionItemInt
 import com.divpundir.mavlink.definitions.common.MissionItemReached
-import com.divpundir.mavlink.definitions.common.MissionRequest
 import com.divpundir.mavlink.definitions.common.MissionRequestInt
 import com.divpundir.mavlink.definitions.common.MissionSetCurrent
 import com.divpundir.mavlink.definitions.common.MissionState
@@ -2670,19 +2669,10 @@ class MavlinkUdpServer(
             ) {
                 synchronized(lock) {
                     if (activeConnection !== connection) return
-                    // TODO(cleanup): drop the legacy MissionRequest (40) below and
-                    // keep only MissionRequestInt (51). Both variants are sent today
-                    // for GCS compatibility (mirrors Python's _request_mission_item),
-                    // but QGC answers each request, so every MISSION_ITEM_INT is
-                    // re-sent twice. Remove the legacy send once no legacy-only GCS
-                    // needs it.
+                    // Request mission items using the MAVLink 2 INT variant only.
+                    // QGC answers both MISSION_REQUEST_INT and legacy MISSION_REQUEST,
+                    // so sending both causes duplicate MISSION_ITEM_INT uploads.
                     sendUnsignedV2Locked(connection, MissionRequestInt {
-                        this.targetSystem = targetSystem
-                        this.targetComponent = targetComponent
-                        this.seq = seq.toUShort()
-                        this.missionType = missionType.wrap()
-                    })
-                    sendUnsignedV2Locked(connection, MissionRequest {
                         this.targetSystem = targetSystem
                         this.targetComponent = targetComponent
                         this.seq = seq.toUShort()
