@@ -1,5 +1,84 @@
 # Changelog
 
+## 1.4.0 — 2026-08-18
+
+Mission reliability and camera-interval gating release. Hardens waypoint upload
+ACK handling, adds a camera-interval confirmation gate before mission start,
+and clamps waypoint altitude below the flight ceiling.
+
+### New features
+
+**Mission — camera interval (timelapse)**
+
+- Camera-interval mission start is now hard-gated: the bridge confirms the
+  drone actually entered interval-photo mode (`workMode=1/subMode=1`) and that
+  capture is active before starting the mission. On failure it sends a CRITICAL
+  `STATUSTEXT` and does not start the mission (the optimistic `MISSION_START`
+  ACK is preserved; the gate result surfaces asynchronously).
+- Interval capture now starts via the `0x51` take-photo trigger.
+
+**Mission — upload reliability**
+
+- Delay the final `MISSION_ACK` until the Potensic waypoint upload is accepted
+  by the drone, with `MISSION_REQUEST_INT` keepalives so QGC does not time out
+  before the truthful ACK.
+- Retry dropped `MISSION_ITEM` requests (400 ms interval, up to 4 retries,
+  token-invalidated on new uploads).
+
+**Observability**
+
+- `mavlink_command_dispatched` JSONL records: per-inbound-command correlation of
+  `consumed_by_builtin`, `COMMAND_ACK`/`MISSION_ACK`, and Potensic frame source
+  tags.
+- `camera_mode_status` JSONL records (work mode, sub mode, active, operation
+  counter, SD state).
+
+### Improvements
+
+**QGC / MissionPlanner compatibility**
+
+- Allow setup commands (gimbal, speed, camera-trigger config) before takeoff.
+- Accept QGC Survey terminal trigger-disable placed before the final transit
+  waypoint (with RTL after).
+- Treat `MAV_CMD_CONDITION_GATE` as a navigation waypoint.
+- Gate pause/resume resume on armed state; conditionally reset the camera
+  trigger on pause only when the stored mission had one configured.
+
+### Bug fixes
+
+**Safety**
+
+- Clamp uploaded waypoint altitudes 2 m below the 120 m flight ceiling —
+  prevents the flight controller from stalling mid-leg near the ceiling.
+- Avoid a stale flight-settings safety cache by force-resenting after 30 s of
+  telemetry age.
+
+**Mission**
+
+- Send only `MISSION_REQUEST_INT` for outbound item requests — sending the
+  legacy `MISSION_REQUEST` too made QGC answer twice and duplicate every
+  `MISSION_ITEM_INT` upload.
+
+**Video**
+
+- Enforce monotonically increasing RTP timestamps per access unit (fixes
+  timestamp regression on repeated or backward PTS).
+
+### Tests
+
+- Expand `MissionProtocolHandlerTest` (46 tests) and `MissionNormalizerTest`
+  (22 tests) with camera-interval hard-gate, item-request retry, terminal
+  trigger-disable, and altitude-clamp coverage.
+- Add `MavlinkUdpServerDispatchTraceTest` and `MavlinkJsonlLoggerDispatchTest`.
+- 323 unit tests passing, 0 failures.
+
+### Documentation
+
+- Update AGENTS/README/TODO for `MISSION_REQUEST_INT`-only requests, the
+  dispatch trace, and camera-interval gating behavior.
+
+---
+
 ## 1.3.0 — 2026-07-09
 
 Video streaming and preview release. Adds in-app live preview, H.264 passthrough RTSP, interleaved TCP transport, and smarter video recovery.
