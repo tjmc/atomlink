@@ -6,6 +6,11 @@ import kotlin.math.roundToInt
 class MissionNormalizer {
     companion object {
         const val DEFAULT_SURVEY_SPEED_MS = 5.0
+        // Keep uploaded waypoint altitudes below the Atom 2 flight-height ceiling.
+        // Runtime evidence: QGC survey items at 121.92m clamped to the exact
+        // 120m Potensic limit caused the drone to climb to ~119m and stall
+        // waiting to reach the first waypoint. Leave a small margin.
+        const val MAX_WAYPOINT_ALT_M = 119.0
 
         const val MAV_CMD_NAV_WAYPOINT = 16
         const val MAV_CMD_NAV_RETURN_TO_LAUNCH = 20
@@ -132,7 +137,7 @@ class MissionNormalizer {
                     waypoints += NormalizedWaypoint(
                         latE7 = item.x,
                         lngE7 = item.y,
-                        altM = item.z,
+                        altM = normalizeWaypointAltitude(item.z),
                         speedMs = speedMs,
                         yawDeg = safeYaw(item.param4),
                         gimbalPitchDeg = gimbalPitchDeg,
@@ -486,6 +491,13 @@ class MissionNormalizer {
             return 0.0
         }
         return value
+    }
+
+    private fun normalizeWaypointAltitude(value: Double): Double = when {
+        value.isNaN() || value.isInfinite() -> 0.0
+        value < 0.0 -> 0.0
+        value > MAX_WAYPOINT_ALT_M -> MAX_WAYPOINT_ALT_M
+        else -> value
     }
 
     private fun nearlyEqual(a: Double, b: Double): Boolean = abs(a - b) <= 1e-3
