@@ -204,6 +204,15 @@ class MissionNormalizer {
                                 // original trigger distance instead of rejecting normal QGC output.
                                 continue
                             }
+                            if (isTerminalTriggerDisableBeforeLastWaypoint(items, index + 1)) {
+                                // QGC can also disable the camera trigger just before the final
+                                // transit waypoint and then append RTL. Potensic cannot gate the
+                                // trigger per-leg, but this carries terminal-disable intent, so
+                                // accept it and record that intent. Runtime mission-completion
+                                // cleanup still performs the actual interval stop today.
+                                triggerDisableOnLastWaypoint = true
+                                continue
+                            }
                             return NormalizedMission(
                                 finishAction = finishAction,
                                 lostAction = lostAction,
@@ -239,6 +248,10 @@ class MissionNormalizer {
                                     triggerIntervalEnabledVal,
                                 )
                             ) {
+                                continue
+                            }
+                            if (isTerminalTriggerDisableBeforeLastWaypoint(items, index + 1)) {
+                                triggerDisableOnLastWaypoint = true
                                 continue
                             }
                             return NormalizedMission(
@@ -380,11 +393,34 @@ class MissionNormalizer {
 
     private fun hasRemainingNavWaypoints(items: List<MissionItemIntLite>, startIndex: Int): Boolean {
         for (i in startIndex until items.size) {
-            if (items[i].command == MAV_CMD_NAV_WAYPOINT) {
+            val cmd = items[i].command
+            if (cmd == MAV_CMD_NAV_WAYPOINT || cmd == MAV_CMD_CONDITION_GATE) {
                 return true
             }
         }
         return false
+    }
+
+    private fun isTerminalTriggerDisableBeforeLastWaypoint(items: List<MissionItemIntLite>, startIndex: Int): Boolean {
+        var remainingNavWaypoints = 0
+        var lastNavigationCommand: Int? = null
+        for (i in startIndex until items.size) {
+            val cmd = items[i].command
+            if (cmd == MAV_CMD_NAV_WAYPOINT || cmd == MAV_CMD_CONDITION_GATE) {
+                remainingNavWaypoints += 1
+                if (remainingNavWaypoints > 1) {
+                    return false
+                }
+            }
+            when (cmd) {
+                MAV_CMD_NAV_WAYPOINT,
+                MAV_CMD_CONDITION_GATE,
+                MAV_CMD_NAV_TAKEOFF,
+                MAV_CMD_NAV_RETURN_TO_LAUNCH,
+                -> lastNavigationCommand = cmd
+            }
+        }
+        return remainingNavWaypoints == 1 && lastNavigationCommand == MAV_CMD_NAV_RETURN_TO_LAUNCH
     }
 
     private fun hasFutureMatchingTriggerDistanceEnable(

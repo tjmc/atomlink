@@ -324,3 +324,13 @@ If resuming immediately, do this first:
 - [ ] Validate **pause/resume + set-current** from QGC on-device
 - [ ] Retry a **mission with waypoint photo actions** and compare Android
       behavior with Python's pre-start photo-mode priming
+
+## Future cleanup (not urgent)
+
+- [ ] Remove the dual `MISSION_REQUEST_INT` (51) + legacy `MISSION_REQUEST` (40)
+      send in `MavlinkUdpServer.requestMissionItem`; keep only `MISSION_REQUEST_INT`.
+  - sent today for GCS compatibility (mirrors Python's `_request_mission_item`)
+  - side effect: QGC answers each request, so every `MISSION_ITEM_INT` arrives twice
+    (the "sequence number requested which has already been sent, sending again"
+    console spam); harmless because the bridge dedupes by seq, but wasteful.
+  - do this only once we've confirmed no legacy-only GCS needs msg 40.
