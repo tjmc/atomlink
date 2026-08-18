@@ -327,10 +327,8 @@ If resuming immediately, do this first:
 
 ## Future cleanup (not urgent)
 
-- [ ] Remove the dual `MISSION_REQUEST_INT` (51) + legacy `MISSION_REQUEST` (40)
+- [x] Remove the dual `MISSION_REQUEST_INT` (51) + legacy `MISSION_REQUEST` (40)
       send in `MavlinkUdpServer.requestMissionItem`; keep only `MISSION_REQUEST_INT`.
-  - sent today for GCS compatibility (mirrors Python's `_request_mission_item`)
-  - side effect: QGC answers each request, so every `MISSION_ITEM_INT` arrives twice
-    (the "sequence number requested which has already been sent, sending again"
-    console spam); harmless because the bridge dedupes by seq, but wasteful.
-  - do this only once we've confirmed no legacy-only GCS needs msg 40.
+  - QGC answers each request, so the old dual send made every `MISSION_ITEM_INT`
+    arrive twice (the "sequence number requested which has already been sent,
+    sending again" console spam).
