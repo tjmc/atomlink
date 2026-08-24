@@ -179,7 +179,6 @@ class MissionProtocolHandler(
     // Camera interval hard-gate tuning. Overridable for tests so failure-path
     // tests do not block for the full production timeout.
     private val cameraIntervalModeConfirmTimeoutMs: Long = CAMERA_INTERVAL_MODE_CONFIRM_TIMEOUT_MS,
-    private val cameraIntervalActiveConfirmTimeoutMs: Long = CAMERA_INTERVAL_ACTIVE_CONFIRM_TIMEOUT_MS,
     private val cameraIntervalConfirmAttempts: Int = CAMERA_INTERVAL_CONFIRM_ATTEMPTS,
 ) {
     private val lock = Any()
@@ -222,11 +221,11 @@ class MissionProtocolHandler(
         private const val MISSION_ITEM_REQUEST_MAX_RETRIES = 4
         private const val ARMED_OVERRIDE_ARM_MS = 30_000L
         private const val ARMED_OVERRIDE_DISARM_MS = 10_000L
-        // Hard-gate camera interval confirmation. Per-attempt timeout assumes
-        // camera heartbeats (media 0xC0) arrive at >=1 Hz; tune from runtime
-        // captures if real rate is lower.
+        // Hard-gate camera interval mode confirmation. Relies on the camera
+        // status echo of the 0x1A enable frame (arrival within ~1s in runtime
+        // captures), not on periodic 0xC0 heartbeats — those are only ~1 Hz
+        // while the camera is actively capturing and far sparser when idle.
         private const val CAMERA_INTERVAL_MODE_CONFIRM_TIMEOUT_MS = 3_000L
-        private const val CAMERA_INTERVAL_ACTIVE_CONFIRM_TIMEOUT_MS = 3_000L
         private const val CAMERA_INTERVAL_CONFIRM_ATTEMPTS = 2
         // MAV_COMP_ID_CAMERA (100). Must match MavlinkUdpServer.CAMERA_COMPONENT_ID
         // so camera command ACKs come from the component QGC actually tracks.
@@ -1126,60 +1125,37 @@ class MissionProtocolHandler(
             return msg
         }
 
-        // Phase 2: confirm active interval capture (workMode=1 subMode=1 active=true).
-        var activeConfirmed: Boolean = false
-        for (attempt in 1..cameraIntervalConfirmAttempts) {
-            // Clear stale interval-active flag between attempts so retry does
-            // not observe leftover state from a previous failed confirmation.
-            if (attempt > 1) {
-                stopMissionPhotoIntervalCaptureIfNeeded(uploader, "$statusPrefix retry")
-            }
-            val activeBaseline = uploader.cameraModeVersion()
-            // startPhotoIntervalCaptureUnderLock sends the LAPSE start trigger
-            // and sets the active flag atomically w.r.t. stop paths.
-            if (!startMissionPhotoIntervalCaptureUnderLock(uploader)) {
-                onStatus("$statusPrefix camera interval start failed (attempt $attempt): ${uploader.lastError ?: "unknown error"}")
-                continue
-            }
-            val confirmed = uploader.waitForCameraModeAfter(
-                activeBaseline,
-                cameraIntervalActiveConfirmTimeoutMs,
-            ) { it.isPhotoIntervalMode() && it.active }
-            if (confirmed != null) {
-                debugLogger?.logInternalEvent(
-                    event = "camera_interval_active_confirmed",
-                    source = statusPrefix,
-                    fields = linkedMapOf(
-                        "attempt" to attempt,
-                        "operation_counter" to confirmed.operationCounter,
-                    ),
-                )
-                activeConfirmed = true
-                break
-            }
-            debugLogger?.logInternalEvent(
-                event = "camera_interval_confirm_timeout",
-                source = statusPrefix,
-                fields = linkedMapOf(
-                    "phase" to "active",
-                    "attempt" to attempt,
-                    "timeout_ms" to cameraIntervalActiveConfirmTimeoutMs,
-                ),
-            )
-        }
-        if (!activeConfirmed) {
-            stopMissionPhotoIntervalCaptureIfNeeded(uploader, "$statusPrefix active-confirm timeout")
+        // Phase 2: send exactly ONE LAPSE start trigger (media 0x51).
+        //
+        // Evidence (atom_captures/aoa_photo_interval_2s.log, official app):
+        // 0x51 is a START/STOP TOGGLE in lapse mode — the official app's
+        // second 0x51 froze the photo counter and stopped autonomous capture.
+        // A 2026-08-24 bridge session retried 0x51 after a 3s active-confirm
+        // timeout (< one interval period) and produced exactly one photo.
+        // Therefore: never re-send 0x51. sendFrame only enqueues on the USB TX
+        // queue (no drone ACK wait); a successful enqueue plus confirmed lapse
+        // mode (0x1A echo) counts as started. `active` pulses and the
+        // operation counter are telemetry only, not a start gate.
+        if (!startMissionPhotoIntervalCaptureUnderLock(uploader)) {
             uploader.disableCameraTrigger()
             debugLogger?.logInternalEvent(
                 event = "camera_interval_start_failed",
                 source = statusPrefix,
-                fields = linkedMapOf("phase" to "active", "error" to "active not confirmed"),
+                fields = linkedMapOf(
+                    "phase" to "trigger",
+                    "error" to (uploader.lastError ?: "start trigger not sent"),
+                ),
             )
-            val msg = "Camera interval active not confirmed; mission not started"
+            val msg = "Camera interval start trigger send failed; mission not started"
             onStatus("$statusPrefix $msg")
             sendStatusText(MavSeverity.CRITICAL, msg)
             return msg
         }
+        debugLogger?.logInternalEvent(
+            event = "camera_interval_start_sent",
+            source = statusPrefix,
+            fields = linkedMapOf("attempts" to 1),
+        )
 
         onStatus("$statusPrefix camera interval started")
         return null
