@@ -340,7 +340,10 @@ class AoABridgeService : Service(), UsbSessionListener {
                     missionDebugLogger?.logTx(frame, source)
                     usbTxQueue?.offer(frame, source) == true
                 },
-                videoStreamUriProvider = { latestRtspUri ?: videoController?.getRtspUri() },
+                videoStreamUriProvider = {
+                    latestRtspUri?.takeIf { it.isNotBlank() }
+                        ?: videoController?.getRtspUri()?.takeIf { it.isNotBlank() }
+                },
                 onMissionComplete = {
                     missionProtocolHandler?.onMissionComplete()
                 },
@@ -773,10 +776,10 @@ class AoABridgeService : Service(), UsbSessionListener {
     private fun publishStatus(state: String, text: String, rtspUri: String? = null) {
         latestStatus = text
         latestState = state
-        if (rtspUri != null) {
+        if (!rtspUri.isNullOrBlank()) {
             latestRtspUri = rtspUri
         }
-        val effectiveRtspUri = rtspUri ?: latestRtspUri
+        val effectiveRtspUri = rtspUri?.takeIf { it.isNotBlank() } ?: latestRtspUri
         val intent = Intent(ACTION_STATUS_UPDATE).apply {
             putExtra(EXTRA_STATUS_TEXT, text)
             putExtra(EXTRA_STATUS_STATE, state)
@@ -790,7 +793,7 @@ class AoABridgeService : Service(), UsbSessionListener {
 
     private fun updateNotification(state: String, text: String, rtspUri: String? = null) {
         publishStatus(state, text, rtspUri)
-        notification = buildNotification(text, rtspUri ?: latestRtspUri)
+        notification = buildNotification(text, rtspUri?.takeIf { it.isNotBlank() } ?: latestRtspUri)
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIFICATION_ID, notification!!)
     }

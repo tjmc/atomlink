@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.wifi.WifiManager
 import android.util.Log
 import android.view.Surface
+import java.net.Inet4Address
+import java.net.NetworkInterface
 
 /**
  * Central owner for the phone-side video pipeline.
@@ -536,17 +538,21 @@ class PhoneVideoController(
         pipelineReady = true
         val rtspUri = getRtspUri()
         val modeLabel = if (pipelineMode == PipelineMode.PASSTHROUGH) "passthrough" else "transcode"
+        val statusText = if (rtspUri.isBlank()) "RTSP: waiting for IP ($modeLabel)" else "RTSP: $rtspUri ($modeLabel)"
         Log.i(TAG, "Video pipeline ready: $rtspUri (mode=$modeLabel, preview_attached=${previewSurface != null})")
-        onStatus("video_streaming", "RTSP: $rtspUri ($modeLabel)", rtspUri)
+        onStatus("video_streaming", statusText, rtspUri)
     }
 
     /**
-     * Return the RTSP URI for clients to connect to. Never null: even before
-     * the pipeline is up we can report the URI QGC will use once RTSP starts.
+     * Return the RTSP URI for clients to connect to.
+     *
+     * If Android cannot currently report a usable non-wildcard IPv4 address,
+     * return an empty URI rather than advertising rtsp://0.0.0.0:8554/atom2
+     * to QGC via VIDEO_STREAM_INFORMATION.
      */
     fun getRtspUri(): String {
         val phoneIp = getPhoneIpAddress()
-        return "rtsp://$phoneIp:8554/atom2"
+        return if (phoneIp.isNullOrBlank()) "" else "rtsp://$phoneIp:8554/atom2"
     }
 
     private fun recordInputFrame(frame: H12Frame) {
@@ -638,23 +644,91 @@ class PhoneVideoController(
         val linkSpeedMbps: Int?,
     )
 
-    private fun getPhoneIpAddress(): String {
+    private fun getPhoneIpAddress(): String? {
+        // Prefer interface enumeration over WifiManager.connectionInfo: in the
+        // production topology the phone is usually the hotspot/AP serving QGC,
+        // and connectionInfo returns 0 (or an unreachable upstream IP) in that
+        // mode. Enumerating interfaces surfaces the correct ap0/swlan0/rndis0
+        // address. WifiManager is kept only as a final fallback.
+        return getNetworkInterfaceIpAddress() ?: getWifiManagerIpAddress()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getWifiManagerIpAddress(): String? {
         return try {
             val wm = context.applicationContext.getSystemService(WifiManager::class.java)
-            val ipInt = wm?.connectionInfo?.getIpAddress() ?: 0
+            val ipInt = wm?.connectionInfo?.ipAddress ?: 0
             if (ipInt > 0) {
-                String.format("%d.%d.%d.%d",
-                    (ipInt and 0xFF),
-                    (ipInt shr 8 and 0xFF),
-                    (ipInt shr 16 and 0xFF),
-                    (ipInt shr 24 and 0xFF))
+                ipv4StringOrNull(
+                    ipInt and 0xFF,
+                    ipInt shr 8 and 0xFF,
+                    ipInt shr 16 and 0xFF,
+                    ipInt shr 24 and 0xFF,
+                )
             } else {
-                "0.0.0.0"
+                null
             }
         } catch (e: Exception) {
-            "0.0.0.0"
+            null
         }
     }
+
+    private fun getNetworkInterfaceIpAddress(): String? {
+        return try {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { iface ->
+                    runCatching { iface.isUp && !iface.isLoopback }.getOrDefault(false)
+                }
+                .flatMap { iface ->
+                    iface.inetAddresses.toList()
+                        .filterIsInstance<Inet4Address>()
+                        .mapNotNull { addr ->
+                            val host = addr.hostAddress ?: return@mapNotNull null
+                            if (!isUsableRtspHostIp(host)) return@mapNotNull null
+                            val name = iface.name.orEmpty()
+                            InterfaceAddressCandidate(name, host, interfacePriority(name))
+                        }
+                }
+                .minByOrNull { it.priority }
+                ?.hostAddress
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Lower = more likely to be the address QGC should use to reach the phone.
+     * Hotspot/tether interfaces serving QGC rank highest, then wlan client
+     * mode, then generic prefixes, then anything else (cellular/VPN last).
+     */
+    private fun interfacePriority(name: String): Int {
+        return when {
+            name == "ap0" || name == "swlan0" || name == "softap0" -> 0
+            name == "rndis0" || name == "usb0" -> 1
+            name == "wlan0" -> 2
+            name.startsWith("ap") -> 3
+            name.startsWith("wlan") -> 4
+            name.startsWith("rndis") || name.startsWith("usb") -> 5
+            else -> 100
+        }
+    }
+
+    private fun ipv4StringOrNull(a: Int, b: Int, c: Int, d: Int): String? {
+        val host = "$a.$b.$c.$d"
+        return if (isUsableRtspHostIp(host)) host else null
+    }
+
+    private fun isUsableRtspHostIp(host: String): Boolean {
+        return host != "0.0.0.0" &&
+            !host.startsWith("127.") &&
+            !host.startsWith("169.254.")
+    }
+
+    private data class InterfaceAddressCandidate(
+        val interfaceName: String,
+        val hostAddress: String,
+        val priority: Int,
+    )
 
     private fun getWifiLinkMetrics(): WifiLinkMetrics {
         return try {
