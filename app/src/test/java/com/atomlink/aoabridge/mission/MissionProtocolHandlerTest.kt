@@ -587,6 +587,145 @@ class MissionProtocolHandlerTest {
     }
 
     @Test
+    fun firstPhotoWatchdogFiresCriticalWhenCounterDoesNotAdvance() {
+        // Interval starts successfully (mode confirmed, 0x51 enqueued) but
+        // no photos are taken — operationCounter never advances. Watchdog
+        // must emit CRITICAL STATUSTEXT and NOT re-send 0x51.
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        uploader.autoConfirmMode = true
+        val statusTexts = Collections.synchronizedList(mutableListOf<Pair<MavSeverity, String>>())
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            cameraIntervalFirstPhotoTimeoutMs = 150L,
+            sendStatusText = { sev, text -> statusTexts += sev to text },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+
+        awaitCondition("watchdog CRITICAL fired") {
+            statusTexts.any { it.first == MavSeverity.CRITICAL && it.second.contains("Interval capture not producing photos") }
+        }
+
+        // Toggle-safety invariants: exactly one 0x51 send, never a disable,
+        // mission NOT aborted (Option A).
+        assertEquals(1, uploader.startPhotoIntervalCalls)
+        assertEquals(1, uploader.startCalls.size)
+        assertEquals(0, uploader.disableCameraTriggerCalls)
+    }
+
+    @Test
+    fun firstPhotoWatchdogSilentWhenCounterAdvances() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        uploader.autoConfirmMode = true
+        val statusTexts = Collections.synchronizedList(mutableListOf<Pair<MavSeverity, String>>())
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            cameraIntervalFirstPhotoTimeoutMs = 500L,
+            sendStatusText = { sev, text -> statusTexts += sev to text },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        awaitCondition("photo_start sent") { uploader.startPhotoIntervalCalls == 1 }
+
+        // Advance operationCounter before the watchdog timeout.
+        uploader.postCameraHeartbeat(
+            CameraModeStatusLite(
+                workModeCode = WaypointProtocol.CAML_MODE_PHOTO,
+                subModeCode = WaypointProtocol.CAML_SUB_LAPSE,
+                active = true,
+                operationCounter = 1,
+            )
+        )
+
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+        // Wait past the watchdog window and confirm no CRITICAL fired.
+        Thread.sleep(700L)
+        assertFalse(statusTexts.any { it.first == MavSeverity.CRITICAL })
+        assertEquals(0, uploader.disableCameraTriggerCalls)
+        assertEquals(1, uploader.startPhotoIntervalCalls)
+    }
+
+    @Test
+    fun firstPhotoWatchdogCancelledOnMissionComplete() {
+        val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
+        uploader.autoConfirmMode = true
+        val statusTexts = Collections.synchronizedList(mutableListOf<Pair<MavSeverity, String>>())
+        val handler = MissionProtocolHandler(
+            uploaderProvider = { uploader },
+            cameraIntervalFirstPhotoTimeoutMs = 300L,
+            sendStatusText = { sev, text -> statusTexts += sev to text },
+        )
+        val responder = FakeResponder()
+
+        handler.onFrame(frame(missionCount(count = 2)), responder)
+        handler.onFrame(frame(missionItemInt(seq = 0, lat = 39.9, lng = 116.3)), responder)
+        handler.onFrame(
+            frame(
+                missionItemInt(
+                    seq = 1,
+                    lat = 39.901,
+                    lng = 116.301,
+                    command = MissionNormalizer.MAV_CMD_DO_SET_CAM_TRIGG_INTERVAL,
+                    param1 = 3f,
+                )
+            ),
+            responder,
+        )
+        assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
+
+        handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
+        assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
+
+        // Simulate mission completion before the watchdog timeout expires.
+        handler.onMissionComplete()
+
+        Thread.sleep(500L)
+        assertFalse(
+            "watchdog must not fire after mission complete",
+            statusTexts.any { it.first == MavSeverity.CRITICAL && it.second.contains("not producing photos") },
+        )
+        assertEquals(1, uploader.startPhotoIntervalCalls)
+    }
+
+    @Test
     fun staleCameraHeartbeatDoesNotConfirmIntervalMode() {
         val uploader = FakeMissionUploader(uploadResult = true, startResult = true)
         // Pre-existing photo/lapse status before baseline.

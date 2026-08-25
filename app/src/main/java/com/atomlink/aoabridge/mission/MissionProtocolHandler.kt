@@ -180,6 +180,13 @@ class MissionProtocolHandler(
     // tests do not block for the full production timeout.
     private val cameraIntervalModeConfirmTimeoutMs: Long = CAMERA_INTERVAL_MODE_CONFIRM_TIMEOUT_MS,
     private val cameraIntervalConfirmAttempts: Int = CAMERA_INTERVAL_CONFIRM_ATTEMPTS,
+    /**
+     * Optional override for the first-photo watchdog timeout. When null,
+     * derived per-mission as `intervalMs * CAMERA_INTERVAL_FIRST_PHOTO_MULT +
+     * CAMERA_INTERVAL_FIRST_PHOTO_SLACK_MS`. Tests pin this to a small value
+     * so failure-path assertions do not block for a full production timeout.
+     */
+    private val cameraIntervalFirstPhotoTimeoutMs: Long? = null,
 ) {
     private val lock = Any()
 
@@ -202,6 +209,10 @@ class MissionProtocolHandler(
     private var storedMissionId = 0L
     private var storedMissionTriggerConfig: CameraTriggerConfig = CameraTriggerConfig()
     private var missionPhotoIntervalActive = false
+    // First-photo watchdog handle. Non-null while a watchdog thread is
+    // pending; cancelled (interrupted + cleared) whenever the interval is
+    // stopped for any reason (mission complete, pause, clear, superseded).
+    private var intervalWatchdogThread: Thread? = null
 
     // Pause/resume state — guarded by lock
     private var pausedMission = false
@@ -227,6 +238,17 @@ class MissionProtocolHandler(
         // while the camera is actively capturing and far sparser when idle.
         private const val CAMERA_INTERVAL_MODE_CONFIRM_TIMEOUT_MS = 3_000L
         private const val CAMERA_INTERVAL_CONFIRM_ATTEMPTS = 2
+        // First-photo watchdog. After the single 0x51 start trigger we
+        // passively wait for `operationCounter` (CamHeartbeat 0xC0 bytes
+        // [10..11]) to advance from its pre-start baseline. If it does not
+        // within `intervalMs * MULT + SLACK`, emit a CRITICAL STATUSTEXT so
+        // the pilot sees the failure in QGC. The watchdog NEVER re-sends
+        // 0x51 (that is a start/stop toggle — see commit 5b2510c) and does
+        // NOT abort the mission (Option A: let the flight continue so a
+        // photo-less survey still returns to home). Multiplier is
+        // conservative pending first-photo latency data from JSONL.
+        private const val CAMERA_INTERVAL_FIRST_PHOTO_MULT = 2
+        private const val CAMERA_INTERVAL_FIRST_PHOTO_SLACK_MS = 1_500L
         // MAV_COMP_ID_CAMERA (100). Must match MavlinkUdpServer.CAMERA_COMPONENT_ID
         // so camera command ACKs come from the component QGC actually tracks.
         private val CAMERA_COMPONENT_ID: UByte = 100u
@@ -1157,8 +1179,105 @@ class MissionProtocolHandler(
             fields = linkedMapOf("attempts" to 1),
         )
 
+        startFirstPhotoWatchdog(uploader, intervalMs, statusPrefix)
+
         onStatus("$statusPrefix camera interval started")
         return null
+    }
+
+    /**
+     * Passive watchdog: after the single 0x51 start trigger, wait for
+     * `operationCounter` to advance. On timeout, emit a CRITICAL STATUSTEXT
+     * so the pilot sees the failure. Does NOT re-send 0x51 and does NOT
+     * abort the mission (Option A). Cancellable via [cancelIntervalWatchdog]
+     * from any mission-end path.
+     */
+    private fun startFirstPhotoWatchdog(
+        uploader: MissionUploader,
+        intervalMs: Int,
+        statusPrefix: String,
+    ) {
+        val baseline = uploader.latestCameraModeStatus()
+        val baselineOpCounter = baseline?.operationCounter ?: 0
+        val baselineVersion = uploader.cameraModeVersion()
+        val baselineSdCard = baseline?.sdCardStateCode
+        // NOTE: sdCardStateCode value mapping ("ready" vs "not ready") is
+        // not yet decoded from captures. Logged here for post-flight triage
+        // but not used as a precondition. TODO: once mapping is known, add
+        // an early failure for the "card missing / full" case in phase 2.
+        val timeoutMs = cameraIntervalFirstPhotoTimeoutMs
+            ?: (intervalMs.toLong() * CAMERA_INTERVAL_FIRST_PHOTO_MULT + CAMERA_INTERVAL_FIRST_PHOTO_SLACK_MS)
+
+        val worker = Thread({
+            val startNs = System.nanoTime()
+            val confirmed = try {
+                uploader.waitForCameraModeAfter(baselineVersion, timeoutMs) {
+                    it.operationCounter != baselineOpCounter
+                }
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            if (Thread.currentThread().isInterrupted) {
+                return@Thread
+            }
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            // Only act if we are still the current watchdog. Prevents a
+            // late-firing timeout from a superseded start from stomping on
+            // fresh state.
+            val stillCurrent = synchronized(lock) {
+                intervalWatchdogThread === Thread.currentThread()
+            }
+            if (!stillCurrent) {
+                return@Thread
+            }
+            if (confirmed != null) {
+                debugLogger?.logInternalEvent(
+                    event = "camera_interval_first_photo_confirmed",
+                    source = statusPrefix,
+                    fields = linkedMapOf(
+                        "latency_ms" to elapsedMs,
+                        "operation_counter" to confirmed.operationCounter,
+                        "baseline_op_counter" to baselineOpCounter,
+                    ),
+                )
+            } else {
+                debugLogger?.logInternalEvent(
+                    event = "camera_interval_no_photos",
+                    source = statusPrefix,
+                    fields = linkedMapOf(
+                        "timeout_ms" to timeoutMs,
+                        "interval_ms" to intervalMs,
+                        "baseline_op_counter" to baselineOpCounter,
+                        "sd_card_state" to (baselineSdCard ?: -1),
+                    ),
+                )
+                onStatus("$statusPrefix camera interval: no photos detected within ${timeoutMs}ms")
+                // CRITICAL — but do not abort the mission. Pilot sees the
+                // warning in QGC and can decide to abort/RTL manually.
+                sendStatusText(MavSeverity.CRITICAL, "Interval capture not producing photos")
+            }
+            synchronized(lock) {
+                if (intervalWatchdogThread === Thread.currentThread()) {
+                    intervalWatchdogThread = null
+                }
+            }
+        }, "CameraIntervalFirstPhotoWatchdog").apply { isDaemon = true }
+
+        synchronized(lock) {
+            // Defensive: cancel any prior watchdog before installing ours.
+            intervalWatchdogThread?.interrupt()
+            intervalWatchdogThread = worker
+        }
+        worker.start()
+    }
+
+    private fun cancelIntervalWatchdog() {
+        val t = synchronized(lock) {
+            val current = intervalWatchdogThread
+            intervalWatchdogThread = null
+            current
+        }
+        t?.interrupt()
     }
 
     private fun resolveCruiseSpeedMs(): Double {
@@ -1182,8 +1301,14 @@ class MissionProtocolHandler(
                 }
             }
             if (!shouldStop) {
+                // Still cancel any pending watchdog. A watchdog may have
+                // been armed even when the flag was already cleared by a
+                // racing stop path; interrupting a null-or-dead thread is
+                // a no-op.
+                cancelIntervalWatchdog()
                 return IntervalStopResult.NOT_ACTIVE
             }
+            cancelIntervalWatchdog()
             onStatus("$statusPrefix camera interval stopped")
             return IntervalStopResult.STOPPED
         }
