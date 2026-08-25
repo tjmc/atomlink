@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.wifi.WifiManager
 import android.util.Log
 import android.view.Surface
+import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
@@ -49,6 +50,10 @@ class PhoneVideoController(
         // gets a clean recovery point instead of waiting for the periodic GOP.
         private const val SYNC_RECOVERY_CLEAN_FRAMES = 3
         private const val SYNC_RECOVERY_MIN_INTERVAL_MS = 500L
+        // How long a recovery reason stays sticky in the compact video_status
+        // line. Without this, a one-off gap 60s ago is reported as if it were
+        // ongoing, misleading operators into believing loss is constant.
+        private const val RECOVERY_REASON_STICKY_MS = 15_000L
     }
 
     /**
@@ -109,6 +114,21 @@ class PhoneVideoController(
     @Volatile private var h12LongInterFrameGaps = 0L
     @Volatile private var sourceIdrRequests = 0L
 
+    // ── Compact status log state ──
+    @Volatile private var compactLastLogMs = 0L
+    @Volatile private var compactWindowStartMs = 0L
+    @Volatile private var compactWindowStartBytes = 0L
+    @Volatile private var lastKeyframeAtMs = 0L
+    @Volatile private var lastRecoveryReason: String? = null
+    @Volatile private var lastRecoveryReasonAtMs: Long = 0L
+    @Volatile private var lastNoMarkerDiscards: Long = 0L
+    @Volatile private var lastNoMarkerBytes: Long = 0L
+
+    // ── Debug raw source-video dump (disabled by default) ──
+    @Volatile private var rawDumpWriter: RawSourceDumpWriter? = null
+    @Volatile private var rawDumpEnabled: Boolean = false
+    @Volatile private var rawDumpFilesDir: File? = null
+
     // ── Recovery keyframe (transcode-specific) ──
     @Volatile private var pendingSyncAfterGap = false
     @Volatile private var cleanFramesSinceGap = 0
@@ -138,6 +158,21 @@ class PhoneVideoController(
             Log.i(TAG, "setPreviewSurface: prev=${prev != null} new=${surface != null}")
             glRelay?.setPreviewSurface(surface)
         }
+    }
+
+    /**
+     * Enable or disable the debug raw source-video dump. When enabled, the
+     * writer is opened lazily once the source codec is detected so the file
+     * extension matches (.h264 / .h265). Off by default.
+     */
+    fun setRawDumpEnabled(enabled: Boolean, filesDir: File?) {
+        rawDumpEnabled = enabled
+        rawDumpFilesDir = filesDir
+        if (!enabled) {
+            rawDumpWriter?.stop()
+            rawDumpWriter = null
+        }
+        Log.i(TAG, "Raw source dump toggle: enabled=$enabled")
     }
 
     /**
@@ -261,6 +296,9 @@ class PhoneVideoController(
 
             passthroughController = null
 
+            rawDumpWriter?.stop()
+            rawDumpWriter = null
+
             rtspServer?.stop()
             rtspServer = null
 
@@ -367,7 +405,81 @@ class PhoneVideoController(
                 "usbq_dropped=${txQueue.dropped} " +
                 "wifi_rssi_dbm=${wifi.rssiDbm ?: -127} " +
                 "wifi_link_mbps=${wifi.linkSpeedMbps ?: 0}")
+            logCompactStatus(now)
         }
+    }
+
+    /**
+     * Compact single-line video status, emitted alongside the verbose
+     * `Video stats:` line. Intentionally minimal: fields not trivially
+     * derivable from the verbose line, chosen so a failure class can be
+     * identified from one grep.
+     *
+     * See atom_docs/docs/plans/2026-08-25-minimal-rtsp-stability-plan.md.
+     */
+    private fun logCompactStatus(nowMs: Long) {
+        val windowStartMs = compactWindowStartMs
+        val windowStartBytes = compactWindowStartBytes
+        val elapsedMs = if (windowStartMs == 0L) 0L else nowMs - windowStartMs
+        val deltaBytes = totalVideoBytesReceived - windowStartBytes
+        val bytesPerSec = if (elapsedMs > 0) (deltaBytes * 1000L) / elapsedMs else 0L
+        compactWindowStartMs = nowMs
+        compactWindowStartBytes = totalVideoBytesReceived
+
+        val pts = passthroughController?.stats()
+        val hasCodecConfig = when {
+            pipelineMode == PipelineMode.PASSTHROUGH -> pts?.hasParameterSets == true
+            else -> decoderController?.stats()?.state == DecoderState.READY
+        }
+        val idrAgeMs = if (lastKeyframeAtMs == 0L) -1L else nowMs - lastKeyframeAtMs
+        val rtspClients = rtspServer?.stats()?.activeClientCount ?: 0
+        val reasonAgeMs = if (lastRecoveryReasonAtMs == 0L) Long.MAX_VALUE else nowMs - lastRecoveryReasonAtMs
+        val reason = when {
+            lastRecoveryReason != null && reasonAgeMs <= RECOVERY_REASON_STICKY_MS -> lastRecoveryReason
+            else -> idrCoordinator?.snapshot()?.lastStopReason
+                ?: decoderController?.stats()?.lastCodecReleaseReason
+                ?: "-"
+        }
+
+        val h12s = h12Assembler?.stats()
+        val noMarkerDiscards = h12s?.noMarkerDiscards ?: 0L
+        val noMarkerBytes = h12s?.noMarkerBytesDiscarded ?: 0L
+        // max(0, …): H12FrameAssembler.reset() zeroes its counters while our
+        // last* fields keep the old totals, so the first window after a reset
+        // would otherwise report a large negative delta.
+        val noMarkerDeltaDiscards = (noMarkerDiscards - lastNoMarkerDiscards).coerceAtLeast(0L)
+        val noMarkerDeltaBytes = (noMarkerBytes - lastNoMarkerBytes).coerceAtLeast(0L)
+        lastNoMarkerDiscards = noMarkerDiscards
+        lastNoMarkerBytes = noMarkerBytes
+
+        Log.i(TAG, "video_status: bytes_per_sec=$bytesPerSec " +
+            "codec_config=$hasCodecConfig " +
+            "last_idr_age_ms=$idrAgeMs " +
+            "rtsp_client_connected=${rtspClients > 0} " +
+            "last_reason=$reason " +
+            "reason_age_ms=${if (reasonAgeMs == Long.MAX_VALUE) -1 else reasonAgeMs} " +
+            "no_marker_window=$noMarkerDeltaDiscards " +
+            "no_marker_bytes_window=$noMarkerDeltaBytes " +
+            "mode=${pipelineMode.name.lowercase()} " +
+            "source_codec=${sourceCodec?.name?.lowercase() ?: "unknown"}")
+    }
+
+    private fun maybeWriteRawDump(payload: ByteArray) {
+        if (!rawDumpEnabled) return
+        var writer = rawDumpWriter
+        if (writer == null) {
+            // Defer opening until codec is detected so the extension matches.
+            val dir = rawDumpFilesDir ?: return
+            val ext = when (sourceCodec) {
+                SourceCodec.H264 -> "h264"
+                SourceCodec.H265 -> "h265"
+                else -> return
+            }
+            writer = RawSourceDumpWriter(filesDir = dir, extension = ext)
+            writer.start()
+            rawDumpWriter = writer
+        }
+        writer.offer(payload)
     }
 
     /**
@@ -379,6 +491,10 @@ class PhoneVideoController(
     private fun onH12Frame(frame: H12Frame) {
         recordInputFrame(frame)
         idrCoordinator?.onVideoInputSeen()
+        if (frame.intraFlag == 1) {
+            lastKeyframeAtMs = System.currentTimeMillis()
+        }
+        maybeWriteRawDump(frame.nalBytes)
 
         // Capture dimensions on first valid frame.
         if (streamWidth == 0 && frame.width > 0 && frame.height > 0) {
@@ -395,9 +511,15 @@ class PhoneVideoController(
                 sourceCodecDetected = true
                 Log.i(TAG, "Source codec detected: $detected")
 
-                // If H.264, switch RTSP to passthrough mode.
+                // Keep RTSP on the transcode path for QGC compatibility.
+                // The source H.264 passthrough stream requires at least a tiny
+                // client reorder/jitter buffer; QGC's near-zero-buffer pipeline
+                // can tear/stall on it. The in-phone decoder preview is clean,
+                // so feed QGC from Android's decoder→encoder path instead.
+                // TODO: replace this hard override with a runtime video mode
+                // toggle: passthrough / transcode / auto.
                 if (detected == SourceCodec.H264) {
-                    switchToPassthrough()
+                    Log.i(TAG, "H.264 passthrough disabled; keeping RTSP in transcode mode for QGC compatibility")
                 }
             }
         }
@@ -512,6 +634,8 @@ class PhoneVideoController(
                 idrCoordinator?.onDecoderInitialized()
             },
             onDecoderRecoveryRequested = { reason ->
+                lastRecoveryReason = reason
+                lastRecoveryReasonAtMs = System.currentTimeMillis()
                 idrCoordinator?.onDecoderRecoveryRequested(reason)
             },
         )
@@ -580,9 +704,11 @@ class PhoneVideoController(
                     h12FramesMissingEstimate += gap.toLong()
                     Log.w(TAG, "H12 sequence gap: last=$lastH12Sequence current=${frame.sequence} missing=$gap intra=${frame.intraFlag}")
                     passthroughController?.resetAssembler()
-                    if (isRemoteFrameLossRecoveryReady()) {
+                    if (pipelineMode == PipelineMode.PASSTHROUGH && isRemoteFrameLossRecoveryReady()) {
                         idrCoordinator?.onFrameLossDetected("h12_gap")
                     }
+                    lastRecoveryReason = "h12_gap"
+                    lastRecoveryReasonAtMs = System.currentTimeMillis()
                     pendingSyncAfterGap = true
                     cleanFramesSinceGap = 0
                 }
@@ -593,9 +719,11 @@ class PhoneVideoController(
                         h12FramesMissingEstimate += gap.toLong()
                         Log.w(TAG, "H12 sequence wrap: last=$lastH12Sequence current=${frame.sequence} missing=$gap intra=${frame.intraFlag}")
                         passthroughController?.resetAssembler()
-                        if (isRemoteFrameLossRecoveryReady()) {
+                        if (pipelineMode == PipelineMode.PASSTHROUGH && isRemoteFrameLossRecoveryReady()) {
                             idrCoordinator?.onFrameLossDetected("h12_wrap")
                         }
+                        lastRecoveryReason = "h12_wrap"
+                        lastRecoveryReasonAtMs = System.currentTimeMillis()
                         pendingSyncAfterGap = true
                         cleanFramesSinceGap = 0
                     }

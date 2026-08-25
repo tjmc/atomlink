@@ -39,9 +39,26 @@ class EncoderController(
     companion object {
         private const val TAG = "EncoderController"
         private const val MIME = "video/avc"
+        // MediaCodec KEY_FRAME_RATE hint for rate control. Not the actual
+        // output cadence — a surface-input encoder emits at whatever rate the
+        // GL relay pushes frames.
         private const val FPS = 30
+        // Advertised source frame rate: used for SDP a=framerate and the SPS
+        // VUI timing_info. Measured 2026-08-25: camera usually emits 30 fps
+        // (h12 ~150 frames/5s) but is exposure/scene adaptive — one session
+        // measured ~24 fps (120/5s). This constant describes the typical
+        // source clock, not a guaranteed cadence; see TODO.md (finding 2)
+        // for dynamic-rate handling.
+        internal const val SOURCE_FPS = 30
+        // Max allowed drift between the virtual RTP clock and wall clock before
+        // snapping back to wall time.
+        private const val PTS_RESYNC_THRESHOLD_US = 100_000L
         private const val DEFAULT_BITRATE_BPS = 6_000_000  // 6 Mbps
-        private const val IFRAME_INTERVAL_SEC = 1
+        // Shortened from 1s. QGC's HW-accelerated GStreamer pipeline recovers
+        // from any decode transient only at the next IDR; halving the GOP
+        // halves worst-case artifact duration without materially changing
+        // bandwidth at 6 Mbps.
+        private const val IFRAME_INTERVAL_SEC = 0.5f
     }
 
     private var codec: MediaCodec? = null
@@ -70,6 +87,8 @@ class EncoderController(
     @Volatile private var latencySumUs = 0L
     @Volatile private var latencyMinUs = Long.MAX_VALUE
     @Volatile private var latencyMaxUs = 0L
+    // Virtual RTP clock state for constant-rate PTS (see dequeue loop).
+    private var lastVirtualPtsUs: Long = 0L
 
     /**
      * Start the encoder: create MediaCodec, input surface, and dequeue thread.
@@ -91,10 +110,42 @@ class EncoderController(
             val format = MediaFormat.createVideoFormat(MIME, w, h).apply {
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBitsPerSecond)
                 setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, IFRAME_INTERVAL_SEC)
+                setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, IFRAME_INTERVAL_SEC)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT,
                         MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    // Constant bitrate. VBR (Android's default on many
+                    // devices) produces large IDR spikes that starve HW-decode
+                    // pipelines like QGC's GStreamer path, showing as
+                    // pixelize/smear despite the bytes being intact for
+                    // ffplay/libav.
+                    setInteger(MediaFormat.KEY_BITRATE_MODE,
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                    // Force H.264 Baseline @ Level 4.0. Baseline has no
+                    // B-frames and is the safest profile for HW decoders in
+                    // low-latency mode. Some Android encoders default to
+                    // Main/High and enable features that QGC's GStreamer HW
+                    // decode path handles poorly.
+                    setInteger(MediaFormat.KEY_PROFILE,
+                        MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                    setInteger(MediaFormat.KEY_LEVEL,
+                        MediaCodecInfo.CodecProfileLevel.AVCLevel4)
+                }
+                // Prepend SPS/PPS to every IDR. Required for GStreamer-based
+                // clients (QGC via rtph264depay + avdec_h264/vaapih264dec)
+                // which need in-band parameter sets at each keyframe to
+                // recover from any transient. ffplay caches SPS/PPS from SDP
+                // and does not need this. Symptom without it: pixelizing/
+                // smearing on QGC but clean on ffplay from the same RTSP URL.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                }
+                // Encoder low-latency mode (no lookahead / B-frame reorder).
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    setInteger(MediaFormat.KEY_LATENCY, 0)
                 }
             }
 
@@ -104,6 +155,8 @@ class EncoderController(
             codec?.start()
             codecInitialized = true
             encoderInitCount++
+            // New codec instance → restart the virtual RTP clock.
+            lastVirtualPtsUs = 0L
 
             // Start dequeue thread.
             running = true
@@ -193,14 +246,30 @@ class EncoderController(
                     val csd1 = newFormat.getByteBuffer("csd-1")
 
                     if (csd0 != null) {
-                        encoderSps = extractNalFromCsd(csd0)
+                        val rawSps = extractNalFromCsd(csd0)
+                        // Patch VUI timing info in-place so downstream
+                        // h264parse (in QGC's GStreamer pipeline and any other
+                        // GStreamer-based client) reports framerate=FPS/1 on
+                        // the caps instead of 0/1. Without this, qgcqvideosink
+                        // running sync=TRUE + max-lateness=5ms cannot compute
+                        // buffer running-time correctly and drops frames,
+                        // corrupting the decoder reference chain and producing
+                        // visible pixelize/smear on QGC (while ffplay's more
+                        // tolerant sync path stays clean).
+                        val patched = H264SpsVuiPatcher.patchAddVuiTimingIfMissing(rawSps, SOURCE_FPS)
+                        encoderSps = patched ?: rawSps
+                        if (patched != null) {
+                            Log.i(TAG, "SPS: injected VUI timing (fps=$SOURCE_FPS, orig=${rawSps.size}B, new=${patched.size}B)")
+                        } else {
+                            Log.i(TAG, "SPS: no VUI patch applied (already has VUI or parse failed)")
+                        }
                         // Derive profile-level-id from SPS.
                         // CSDB layout: [0x01][NAL_header 0x67][profile_idc][constraint_set][level_idc]...
-                        if (encoderSps != null && encoderSps!!.size >= 4) {
-                            val sps = encoderSps!!
-                            val profileIdc = sps[1].toInt() and 0xFF
-                            val constraintSet = sps[2].toInt() and 0xFF
-                            val levelIdc = sps[3].toInt() and 0xFF
+                        val cachedSps = encoderSps
+                        if (cachedSps != null && cachedSps.size >= 4) {
+                            val profileIdc = cachedSps[1].toInt() and 0xFF
+                            val constraintSet = cachedSps[2].toInt() and 0xFF
+                            val levelIdc = cachedSps[3].toInt() and 0xFF
                             profileLevelId = String.format("%02X%02X%02X", profileIdc, constraintSet, levelIdc)
                             Log.d(TAG, "profile-level-id=$profileLevelId")
                         }
@@ -231,18 +300,34 @@ class EncoderController(
                             val isKeyFrame = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                             val outputData = if (isKeyFrame) prependParameterSetsIfNeeded(data) else data
 
+                            // Live-stream PTS convention: RTP timestamps run
+                            // on a constant-rate virtual clock (SOURCE_FPS),
+                            // gently resynced to wall clock. Rationale:
+                            //  - MediaCodec dequeues frames in bursts, so raw
+                            //    wall-clock PTS compresses several frames into
+                            //    a few ms → QGC sync=TRUE sink renders bursts
+                            //    (choppiness), and ffmpeg/Emby derive a garbage
+                            //    r_frame_rate (observed 60/1 and 90000/1) from
+                            //    the irregular RTP deltas → Emby rejects the
+                            //    stream with NoCompatibleStream.
+                            //  - Constant 1/SOURCE_FPS deltas give every client
+                            //    a clean 30/1 caps framerate.
+                            //  - Resync when the virtual clock drifts >100ms
+                            //    from wall clock (encoder stall or burst) so
+                            //    latency stays bounded.
+                            val nowUs = System.nanoTime() / 1000
+                            val ptsUs = nextPtsUs(nowUs)
                             val au = EncodedAccessUnit(
                                 data = outputData,
                                 isKeyFrame = isKeyFrame,
-                                ptsUs = info.presentationTimeUs,
+                                ptsUs = ptsUs,
                             )
 
                             accessUnitsEmitted++
                             if (isKeyFrame) keyframesEmitted++
 
-                            // Measure transcode latency: input PTS was the frame's
-                            // receivedAtNs (nanoTime) flowing through the pipeline.
-                            val nowUs = System.nanoTime() / 1000
+                            // Measure transcode latency against the original
+                            // source-input PTS carried through by MediaCodec.
                             val latUs = nowUs - info.presentationTimeUs
                             if (latUs in 0..10_000_000L) {
                                 latencySamples++
@@ -295,6 +380,46 @@ class EncoderController(
             }
             else -> data
         }
+    }
+
+    /**
+     * Constant-rate virtual clock for RTP PTS: advance 1/SOURCE_FPS per AU,
+     * clamped to a ±PTS_RESYNC_THRESHOLD_US band around wall clock. Keeps
+     * every client's framerate math clean (constant 1/SOURCE_FPS deltas in the
+     * normal case) while bounding drift in *both* directions:
+     *
+     *  - If the encoder stalls (or the codec re-inits), `candidate` falls
+     *    behind wall clock. When the gap exceeds the threshold, snap FORWARD
+     *    to `nowUs` so latency stays bounded.
+     *  - If the encoder consistently emits slower than SOURCE_FPS (observed
+     *    ~27 fps vs configured 30, TODO.md finding 2), `candidate` advances
+     *    faster than wall clock and runs ahead unboundedly. Cap forward
+     *    advance at `nowUs + PTS_RESYNC_THRESHOLD_US` so "virtual future"
+     *    lateness at QGC's `sync=TRUE` sink stays bounded too.
+     *
+     * Monotonicity: RTP timestamps must never regress or a downstream
+     * jitterbuffer will reset. Enforce `pts > lastVirtualPtsUs` after clamping
+     * in case the ahead-cap would otherwise pull us back below the previous
+     * PTS (only possible on a large wall-clock step backwards, which
+     * `System.nanoTime()` does not do — this is a belt-and-suspenders floor).
+     */
+    internal fun nextPtsUs(nowUs: Long): Long {
+        val frameDurUs = 1_000_000L / SOURCE_FPS
+        if (lastVirtualPtsUs == 0L) {
+            lastVirtualPtsUs = nowUs
+            return nowUs
+        }
+        val candidate = lastVirtualPtsUs + frameDurUs
+        val floor = nowUs - PTS_RESYNC_THRESHOLD_US
+        val ceil = nowUs + PTS_RESYNC_THRESHOLD_US
+        val clamped = when {
+            candidate < floor -> nowUs   // fell behind: snap forward
+            candidate > ceil -> ceil     // ran ahead: cap advance
+            else -> candidate            // in-band: constant cadence
+        }
+        val pts = maxOf(clamped, lastVirtualPtsUs + 1)
+        lastVirtualPtsUs = pts
+        return pts
     }
 
     /**

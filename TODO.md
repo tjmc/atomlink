@@ -252,6 +252,69 @@ Categorized as **done**, **QGC-side / not actionable**, or **still open**.
   - confirm retries stop on `video_input_idle` during hard disconnect / idle input
 - [ ] Investigate remaining tearing during movement (if still noticeable)
 
+### RTSP flakiness — join-gate retry parity (likely root cause)
+
+Full analysis and evidence in [`RTSP_HANDOFF.md`](RTSP_HANDOFF.md).
+Investigation summary (all runtime/code-verified):
+
+- **No natural source GOP.** Drone emits IDRs only on explicit request; verified
+  across six 2026-07-07 sessions (`corr(delta pass_keyframes, delta src_idr) =
+  1.000`). Late-join is entirely dependent on a bridge-requested IDR being
+  honored.
+- **RTSP join-gate retry is anomalously weak.** `RtspServer.kt`:
+  `PLAY_SOURCE_IDR_BURST_DELAYS_MS = longArrayOf(0L, 150L, 350L)` → 3 requests in
+  350 ms, then stop; `waitForJoinKeyframe` is cleared only by a keyframe
+  arriving — no periodic retry, so the gate waits forever after the burst.
+- **The bridge's own preview path does it right.** `VideoIdrCoordinator` retries
+  at 1 req/sec, 15 attempts (bootstrap) / unlimited-while-input-flows
+  (recovery) — matching the stock app's `BootstrapIdrLoop`/`RecoveryIdrLoop`/
+  `GIdrLoop` (1 req/sec, terminated by `IdrReceivedHandler` on SPS/VPS).
+- **Option F (configure periodic source IDRs) is closed.** `LiveViewParams`
+  (`0xD8`) = 4 fields (resolution+bitrate only); `CameraFunction` (`0x16`) = flag
+  toggles; `0xD9` is null-body on-demand; `VIDEO_VALIDATION.md`: "No GOP size
+  control." No keyframe-interval command exists.
+
+Tasks (ranked):
+
+- [ ] **Option A (likely fix, do first):** make the RTSP join gate retry at
+      1 req/sec until the fresh IDR arrives (gate release) or a sane cap,
+      reusing `RetryScheduler` — replacing the 350 ms burst. ~10-line fix; parity
+      with the bridge's own preview-recovery cadence and the stock app.
+  - verify against a captured bad run: `source_idr_requests` stops incrementing
+    ≤350 ms after PLAY while the join gate is still armed
+    (`Dropping pre-IDR passthrough AU` continuing)
+  - add a focused test: join gate retries at 1 req/sec until fresh IDR (fake AU
+    source + fake clock), stops on gate release
+- [ ] **Option E (enhancement, after A):** hybrid GOP cache-and-serve for
+      first-paint only — serve cached SPS+PPS+IDR to exit "Waiting for video",
+      fire `requestIdr()` unconditionally, keep the gate armed until the fresh
+      IDR lands. Cosmetic only (does NOT reduce time-to-live-video; that's A's
+      job). See `RTSP_HANDOFF.md` §8 for the correctness shape and §12
+      invariants.
+  - never release live AUs against a cached-IDR decode context (a served stale
+    IDR puts one picture in the DPB; the first live P-frame references a frame
+    the client never received → motion-smeared garbage with no terminator)
+  - stale-first-paint safety decision needed (flag/blank/suppress above age)
+
+- [ ] **Finding 2 — constant-rate RTP PTS vs real encoder emission (2026-08-26, COME BACK TO THIS):**
+      `EncoderController.nextPtsUs()` runs RTP timestamps on a fixed
+      33.3 ms (SOURCE_FPS=30) virtual clock, snap-forward-only resync at 100 ms
+      drift. This fixed Emby (`r_frame_rate` was garbage 60/1–90000/1 from
+      bursty wall-clock deltas → `NoCompatibleStream`) but risks QGC:
+      the GL relay drops ~10% of frames in 30 fps sessions (encoder emits ~27
+      fps, bursty), so the virtual clock falls behind wall clock and QGC's
+      `sync=TRUE + max-lateness=5ms` sink may drop "late" frames in periodic
+      bursts → tearing.
+  - **First step: retest QGC** on a session and check for recurring
+    pixelize/drop bursts; if clean, close as non-issue
+  - If confirmed: preferred fix is the GL relay frame drops (root cause — makes
+    emission truly constant-rate, helps every client); fallback is tightening
+    `PTS_RESYNC_THRESHOLD_US` (~40 ms), which shrinks but does not eliminate
+    QGC damage
+  - Related: `SOURCE_FPS` is hardcoded 30 but the camera is exposure-adaptive
+    (observed both 30 and 24 fps sessions); measuring rate at stream start
+    only helps if emission is stable, which it currently isn't
+
 ### Official-app video parity work
 
 Track the stock-app parity series here. Detailed behavior notes live in
@@ -299,6 +362,8 @@ Behavior invariants to preserve while doing this work:
 - [ ] Keep local encoder sync-frame recovery after clean post-gap resume
 - [ ] Keep `0x1200 / 0xD9` wire bytes unchanged
 - [ ] Keep `LiveViewParams` short endianness little-endian
+- [ ] Never forward live AUs against a cached-IDR decode context (Option E correctness invariant)
+- [ ] Stale first-paint frame is a safety decision, not cosmetic — flag/blank/suppress by policy; never silently show arbitrary-age cached frames to a pilot
 
 ---
 

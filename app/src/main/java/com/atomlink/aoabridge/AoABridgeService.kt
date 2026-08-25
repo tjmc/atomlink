@@ -44,6 +44,8 @@ class AoABridgeService : Service(), UsbSessionListener {
         const val ACTION_STOP = "com.atomlink.aoabridge.STOP"
         const val ACTION_STATUS_UPDATE = "com.atomlink.aoabridge.STATUS_UPDATE"
         const val ACTION_REMOTE_ID_READ = "com.atomlink.aoabridge.REMOTE_ID_READ"
+        const val ACTION_VIDEO_DUMP_TOGGLE = "com.atomlink.aoabridge.VIDEO_DUMP_TOGGLE"
+        const val EXTRA_VIDEO_DUMP_ENABLED = "video_dump_enabled"
         const val EXTRA_STATUS_TEXT = "status_text"
         const val EXTRA_STATUS_STATE = "status_state"
         const val EXTRA_CLIENT_COUNT = "client_count"
@@ -210,6 +212,11 @@ class AoABridgeService : Service(), UsbSessionListener {
             }
             ACTION_REMOTE_ID_READ -> {
                 remoteIdManager?.requestRead()
+                return START_STICKY
+            }
+            ACTION_VIDEO_DUMP_TOGGLE -> {
+                val enabled = intent.getBooleanExtra(EXTRA_VIDEO_DUMP_ENABLED, false)
+                videoController?.setRawDumpEnabled(enabled, filesDir)
                 return START_STICKY
             }
         }

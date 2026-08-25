@@ -877,6 +877,7 @@ class RtspServer(
             b=AS:6000
             a=rtpmap:96 H264/90000
             $fmtp
+            a=framerate:${EncoderController.SOURCE_FPS}
             a=control:track1
         """.trimIndent()
     }

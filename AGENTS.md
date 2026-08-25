@@ -282,6 +282,50 @@ Use one of:
 
 Plain `adb pull /data/user/0/...` will fail with permission denied.
 
+### Compact video status log
+
+`PhoneVideoController` emits a compact `video_status:` line every ~5s alongside
+the verbose `Video stats:` line. Fields: `bytes_per_sec`, `codec_config`,
+`last_idr_age_ms`, `rtsp_client_connected`, `last_reason`, `reason_age_ms`,
+`no_marker_window`, `no_marker_bytes_window`, `mode`, `source_codec`.
+
+```bash
+adb logcat -v time PhoneVideoController:I '*:S' | grep video_status
+```
+
+Use this first to classify a video failure before reading verbose stats:
+
+- `bytes_per_sec=0` → source not sending / RC-drone link.
+- `codec_config=false` with `bytes_per_sec>0` → h12/param-set problem.
+- `rtsp_client_connected=false` → client-side problem, not source.
+- `last_reason=h12_gap|h12_wrap|queue_overflow|stall_timeout|video_input_idle`
+  → which recovery path last fired.
+
+### Debug raw source-video dump
+
+Disabled by default. Bounded to 256 MiB per session, written on a dedicated
+writer thread so it cannot block USB RX. Extension picked from detected codec
+(`.h264` / `.h265`).
+
+Enable/disable at runtime:
+
+```bash
+adb shell am startservice -a com.atomlink.aoabridge.VIDEO_DUMP_TOGGLE --ez video_dump_enabled true com.atomlink.aoabridge/.AoABridgeService
+adb shell am startservice -a com.atomlink.aoabridge.VIDEO_DUMP_TOGGLE --ez video_dump_enabled false com.atomlink.aoabridge/.AoABridgeService
+```
+
+Pull + inspect (must use `run-as`):
+
+```bash
+adb shell run-as com.atomlink.aoabridge ls -l files/video-dump
+adb exec-out run-as com.atomlink.aoabridge sh -c 'cat files/video-dump/source-*.h264' > /tmp/source.h264
+ffprobe -v error -show_streams /tmp/source.h264
+ffplay -autoexit /tmp/source.h264
+```
+
+Use this to answer "is the source H.264/H.265 stream valid before RTSP?" See
+`atom_docs/docs/plans/2026-08-25-minimal-rtsp-stability-plan.md`.
+
 ### Log types
 - `mavlink-*.jsonl`
   - inbound/outbound MAVLink
@@ -475,6 +519,7 @@ heartbeat based on this detection (`true` in Mode 1, `false` in Mode 2).
 - Do not reintroduce app-owned RID config UI unless explicitly requested.
 - Do not assume app-private logs are directly pullable without `run-as` or Share Logs.
 - Do not remove RTSP `PLAY` → source keyframe request behavior or the local post-gap encoder sync-frame recovery without replacement runtime evidence.
+- Do not enable the raw video dump by default; it must stay off outside debug sessions and must never run on the USB reader thread's blocking path.
 
 ---
 
