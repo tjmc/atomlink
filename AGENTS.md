@@ -317,11 +317,26 @@ adb shell am startservice -a com.atomlink.aoabridge.VIDEO_DUMP_TOGGLE --ez video
 Pull + inspect (must use `run-as`):
 
 ```bash
+adb shell run-as com.atomlink.aoabridge sh -c 'rm -f files/video-dump/*'
+adb shell am startservice -a com.atomlink.aoabridge.VIDEO_DUMP_TOGGLE --ez video_dump_enabled true com.atomlink.aoabridge/.AoABridgeService
+# ... reproduce the failure (~30s) ...
+adb shell am startservice -a com.atomlink.aoabridge.VIDEO_DUMP_TOGGLE --ez video_dump_enabled false com.atomlink.aoabridge/.AoABridgeService
 adb shell run-as com.atomlink.aoabridge ls -l files/video-dump
 adb exec-out run-as com.atomlink.aoabridge sh -c 'cat files/video-dump/source-*.h264' > /tmp/source.h264
 ffprobe -v error -show_streams /tmp/source.h264
 ffplay -autoexit /tmp/source.h264
 ```
+
+Two gotchas that cost us a session (2026-08-26):
+
+- **Clear `files/video-dump/*` before enabling.** `cat source-*.h264` globs
+  every file in the dir, so stale captures from earlier sessions get
+  concatenated into one blob; frame indices then no longer map to a single
+  capture and the analysis lies. The `rm -f` above is mandatory.
+- **Pull logcat in the same window.** The gap/drop timestamps you need to
+  correlate against the dump live in logcat, and the buffer rotates them out
+  within minutes. Run `tools/adb-pull-logs.sh` immediately after disabling
+  the dump.
 
 Use this to answer "is the source H.264/H.265 stream valid before RTSP?" See
 `atom_docs/docs/plans/2026-08-25-minimal-rtsp-stability-plan.md`.
