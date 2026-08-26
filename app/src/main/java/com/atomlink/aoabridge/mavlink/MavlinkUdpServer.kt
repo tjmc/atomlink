@@ -1683,6 +1683,8 @@ class MavlinkUdpServer(
             currentConsumed = -1
             energyConsumed = -1
             batteryRemaining = remaining.toByte()
+            // Drone reports remainTimeMin in telemetry; QGC expects seconds.
+            timeRemaining = if (battery.remainTimeMin > 0) battery.remainTimeMin * 60 else -1
         }
     }
 
