@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Debug-only overlay: allow `adb shell am startservice` to reach the
+         bridge service so the runtime video-dump toggle
+         (com.atomlink.aoabridge.VIDEO_DUMP_TOGGLE) can be driven from adb
+         without root. Release builds keep the service non-exported. -->
+    <application>
+        <service
+            android:name=".AoABridgeService"
+            android:exported="true"
+            tools:replace="android:exported"
+            tools:ignore="ExportedService" />
+    </application>
+
+</manifest>
