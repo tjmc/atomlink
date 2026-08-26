@@ -54,6 +54,15 @@ class PhoneVideoController(
         // line. Without this, a one-off gap 60s ago is reported as if it were
         // ongoing, misleading operators into believing loss is constant.
         private const val RECOVERY_REASON_STICKY_MS = 15_000L
+
+        // Params watchdog: if h12 frames are arriving but the decoder is still
+        // in WAITING_FOR_PARAMS (source SPS/PPS never made it through), re-run
+        // PreviewBootstrapper. The drone only re-emits SPS/PPS on stream
+        // start, so IDR requests alone cannot recover from lost startup
+        // params. See atom_docs/plans + logs/android_video_debug (2026-08-26).
+        private const val PARAM_WATCHDOG_MIN_WAIT_MS = 3_000L
+        private const val PARAM_WATCHDOG_INTERVAL_MS = 3_000L
+        private const val PARAM_WATCHDOG_MAX_RESTARTS = 3
     }
 
     /**
@@ -145,6 +154,11 @@ class PhoneVideoController(
     // ── Startup source-IDR retry policy ──
     // Owned by VideoIdrCoordinator as of Patch 1.
 
+    // ── Params watchdog state ──
+    @Volatile private var firstH12FrameAtMs = 0L
+    @Volatile private var lastParamRestartAtMs = 0L
+    @Volatile private var paramRestartCount = 0
+
     /**
      * Set/replace/clear the preview Surface from the UI.
      *
@@ -202,6 +216,9 @@ class PhoneVideoController(
         rxMaxInterCallGapMs = 0L
         rxMaxHandlerMs = 0L
         rxLongHandlerEvents = 0L
+        firstH12FrameAtMs = 0L
+        lastParamRestartAtMs = 0L
+        paramRestartCount = 0
         Log.i(TAG, "Video controller starting (preview + RTSP) isReconnect=$isReconnect")
         onStatus("video_starting", "Video pipeline starting", null)
 
@@ -495,6 +512,10 @@ class PhoneVideoController(
             lastKeyframeAtMs = System.currentTimeMillis()
         }
         maybeWriteRawDump(frame.nalBytes)
+        if (firstH12FrameAtMs == 0L) {
+            firstH12FrameAtMs = System.currentTimeMillis()
+        }
+        maybeRestartPreviewForMissingParams()
 
         // Capture dimensions on first valid frame.
         if (streamWidth == 0 && frame.width > 0 && frame.height > 0) {
@@ -545,6 +566,34 @@ class PhoneVideoController(
                 }
             }
         }
+    }
+
+    /**
+     * Params watchdog: if h12 frames have been arriving for a while but the
+     * decoder has not seen SPS/PPS (H.264) or VPS/SPS/PPS (H.265), the drone
+     * probably lost its startup parameter sets to RF/h12 noise. IDR requests
+     * do not cause the drone to re-emit parameter sets on this hardware — only
+     * a fresh preview stream start does. Re-run PreviewBootstrapper, throttled.
+     */
+    private fun maybeRestartPreviewForMissingParams() {
+        val bs = bootstrapper ?: return
+        val dec = decoderController ?: return
+        if (dec.getState() != DecoderState.WAITING_FOR_PARAMS) return
+        if (paramRestartCount >= PARAM_WATCHDOG_MAX_RESTARTS) return
+        val now = System.currentTimeMillis()
+        if (firstH12FrameAtMs == 0L) return
+        if (now - firstH12FrameAtMs < PARAM_WATCHDOG_MIN_WAIT_MS) return
+        if (lastParamRestartAtMs != 0L && now - lastParamRestartAtMs < PARAM_WATCHDOG_INTERVAL_MS) return
+
+        paramRestartCount++
+        lastParamRestartAtMs = now
+        val preferH265 = sourceCodec == SourceCodec.H265
+        Log.w(
+            TAG,
+            "Params watchdog: decoder stuck WAITING_FOR_PARAMS while h12 flowing; " +
+                "restarting preview (attempt=$paramRestartCount/$PARAM_WATCHDOG_MAX_RESTARTS, preferH265=$preferH265)"
+        )
+        bs.bootstrap(preferH265 = preferH265)
     }
 
     /**
