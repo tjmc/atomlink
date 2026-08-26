@@ -46,6 +46,8 @@ class AoABridgeService : Service(), UsbSessionListener {
         const val ACTION_REMOTE_ID_READ = "com.atomlink.aoabridge.REMOTE_ID_READ"
         const val ACTION_VIDEO_DUMP_TOGGLE = "com.atomlink.aoabridge.VIDEO_DUMP_TOGGLE"
         const val EXTRA_VIDEO_DUMP_ENABLED = "video_dump_enabled"
+        const val ACTION_VIDEO_BITRATE_SET = "com.atomlink.aoabridge.VIDEO_BITRATE_SET"
+        const val EXTRA_VIDEO_BITRATE_KBPS = "video_bitrate_kbps"
         const val EXTRA_STATUS_TEXT = "status_text"
         const val EXTRA_STATUS_STATE = "status_state"
         const val EXTRA_CLIENT_COUNT = "client_count"
@@ -217,6 +219,15 @@ class AoABridgeService : Service(), UsbSessionListener {
             ACTION_VIDEO_DUMP_TOGGLE -> {
                 val enabled = intent.getBooleanExtra(EXTRA_VIDEO_DUMP_ENABLED, false)
                 videoController?.setRawDumpEnabled(enabled, filesDir)
+                return START_STICKY
+            }
+            ACTION_VIDEO_BITRATE_SET -> {
+                val kbps = intent.getIntExtra(EXTRA_VIDEO_BITRATE_KBPS, 0)
+                if (kbps in 1000..20480) {
+                    videoController?.setLiveViewBitrate(kbps)
+                } else {
+                    Log.w(TAG, "Ignoring VIDEO_BITRATE_SET: kbps=$kbps out of range 1000..20480")
+                }
                 return START_STICKY
             }
         }

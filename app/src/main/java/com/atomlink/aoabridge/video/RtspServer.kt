@@ -468,13 +468,14 @@ class RtspServer(
         val reader = RtspFrameReader(socket.getInputStream())
         val writer = RtspConnectionWriter(socket.getOutputStream())
 
-        // Single-client policy: reject or replace.
-        synchronized(clientLock) {
-            if (activeClient != null) {
-                Log.w(TAG, "Replacing existing RTSP client")
-                activeClient?.disconnect()
-            }
-        }
+        // Single-client policy: only replace on SETUP, NOT on TCP accept.
+        // Some clients (QGC, ffprobe, mpv configuration-testing) open probe
+        // connections that do OPTIONS/DESCRIBE and close without SETUP.
+        // Kicking the active client on TCP accept caused the real player to
+        // die whenever any probe touched the URL. The replace decision now
+        // happens in the SETUP path once we know the new connection actually
+        // wants a media session.
+        //
 
         var sessionActive = false
         var sessionId = generateSessionId()
@@ -506,9 +507,19 @@ class RtspServer(
                     "OPTIONS" -> handleOptions(writer, sessionId, cseq)
                     "DESCRIBE" -> handleDescribe(writer, uri, sessionId, cseq)
                     "SETUP" -> {
+                        val previousClient = synchronized(clientLock) {
+                            val existing = activeClient
+                            if (existing != null && existing.sessionId != sessionId) {
+                                Log.w(TAG, "Replacing existing RTSP client on SETUP")
+                            }
+                            existing
+                        }
                         val setupResult = handleSetup(writer, socket, sessionId, headers, cseq)
                         if (setupResult != null) {
                             synchronized(clientLock) {
+                                if (previousClient != null && previousClient.sessionId != sessionId) {
+                                    previousClient.disconnect()
+                                }
                                 activeClient = setupResult
                             }
                             onClientCountChanged(1)

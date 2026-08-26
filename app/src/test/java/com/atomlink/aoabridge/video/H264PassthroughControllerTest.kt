@@ -72,7 +72,7 @@ class H264PassthroughControllerTest {
     }
 
     @Test
-    fun resetAssemblerDropsPendingPartialAccessUnit() {
+    fun resetAssemblerDropsPendingPartialAccessUnitButForwardsCompleteFrames() {
         val accessUnits = mutableListOf<EncodedAccessUnit>()
         val controller = H264PassthroughController(
             onAccessUnit = { accessUnits += it },
@@ -101,8 +101,22 @@ class H264PassthroughControllerTest {
                 receivedAtNs = 3000L,
             )
         )
+        controller.feedH264Frame(
+            H12Frame(
+                nalBytes = h264PFrame(),
+                width = 1920,
+                height = 1080,
+                sequence = 4,
+                dataType = 0,
+                intraFlag = 0,
+                receivedAtNs = 4000L,
+            )
+        )
 
-        assertEquals(0, accessUnits.size)
+        // The partial AU straddling the reset is dropped, but the complete
+        // post-gap P-frame is forwarded (client conceals; intra-refresh heals).
+        assertEquals(1, accessUnits.size)
+        assertFalse(accessUnits.single().isKeyFrame)
     }
 
     @Test
@@ -126,6 +140,90 @@ class H264PassthroughControllerTest {
 
         assertEquals(0, accessUnits.size)
         assertEquals(0, controller.stats().keyframesForwarded)
+    }
+
+    @Test
+    fun phantomIdrIsForwardedButNotVerified() {
+        // A corrupted NAL header (type 1 → 5) after loss fakes an IDR. The
+        // AU is forwarded (passthrough is a faithful pipe; the client decoder
+        // conceals), but it must NOT signal onVerifiedIdr - that signal stops
+        // the recovery IDR loop and must only fire on keyframe AUs that carry
+        // SPS+PPS (the drone's real keyframe layout).
+        val accessUnits = mutableListOf<EncodedAccessUnit>()
+        var verifiedIdrSignals = 0
+        val controller = H264PassthroughController(
+            onAccessUnit = { accessUnits += it },
+            onVerifiedIdr = { verifiedIdrSignals++ },
+        )
+
+        controller.resetAssembler()
+
+        // Phantom IDR: NAL type 5 but no SPS/PPS in the frame or AU.
+        controller.feedH264Frame(
+            H12Frame(
+                nalBytes = h264LoneIdrFrame(),
+                width = 1920,
+                height = 1080,
+                sequence = 100,
+                dataType = 0,
+                intraFlag = 1,
+                receivedAtNs = 10_000L,
+            )
+        )
+        // Trailing P-frame flushes the pending phantom IDR AU out of the
+        // assembler (AUs complete when the next one starts).
+        controller.feedH264Frame(
+            H12Frame(
+                nalBytes = h264PFrame(),
+                width = 1920,
+                height = 1080,
+                sequence = 101,
+                dataType = 0,
+                intraFlag = 0,
+                receivedAtNs = 15_000L,
+            )
+        )
+
+        assertEquals(1, accessUnits.size)
+        assertTrue(accessUnits.single().isKeyFrame)
+        assertEquals(0, verifiedIdrSignals)
+
+        // Real IDR: SPS+PPS+IDR together — verified, forwarded.
+        controller.feedH264Frame(
+            H12Frame(
+                nalBytes = h264SpsPpsIdrFrame(),
+                width = 1920,
+                height = 1080,
+                sequence = 102,
+                dataType = 0,
+                intraFlag = 1,
+                receivedAtNs = 20_000L,
+            )
+        )
+        // Flush the real IDR AU.
+        controller.feedH264Frame(
+            H12Frame(
+                nalBytes = h264PFrame(),
+                width = 1920,
+                height = 1080,
+                sequence = 103,
+                dataType = 0,
+                intraFlag = 0,
+                receivedAtNs = 25_000L,
+            )
+        )
+
+        // phantom + intervening P + real IDR AU (trailing P stays pending)
+        assertEquals(3, accessUnits.size)
+        assertTrue(accessUnits.last().isKeyFrame)
+        assertEquals(1, verifiedIdrSignals)
+    }
+
+    private fun h264LoneIdrFrame(): ByteArray {
+        return byteArrayOf(
+            0x00, 0x00, 0x00, 0x01,
+            0x65, 0x88.toByte(), 0x84.toByte(),
+        )
     }
 
     private fun h264SpsPpsIdrFrame(): ByteArray {

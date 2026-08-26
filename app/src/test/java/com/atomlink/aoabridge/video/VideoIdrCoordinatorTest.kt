@@ -234,7 +234,7 @@ class VideoIdrCoordinatorTest {
     }
 
     @Test
-    fun spsOrVpsSeen_stopsRecoveryLoop() {
+    fun spsOrVpsSeen_doesNotStopRecoveryLoop() {
         val scheduler = FakeScheduler()
         val sent = mutableListOf<String>()
         val coordinator = VideoIdrCoordinator(
@@ -246,14 +246,21 @@ class VideoIdrCoordinatorTest {
             logger = NoOpLogger(),
         )
 
-        coordinator.onDecoderRecoveryRequested("stall_timeout")
+        // Post-loss recovery: an SPS sighting (possibly a corrupted-NAL
+        // phantom) must NOT stop the loop — only a verified IDR may.
+        coordinator.onFrameLossDetected("h12_gap")
         coordinator.onSpsOrVpsSeen()
         scheduler.tick()
 
+        assertFalse(scheduler.canceled)
+        assertTrue(coordinator.snapshot().recoveryActive)
+        assertEquals(1, sent.size)
+
+        // A verified IDR stops it.
+        coordinator.onIdrSeen()
         assertTrue(scheduler.canceled)
         assertFalse(coordinator.snapshot().recoveryActive)
-        assertTrue(sent.isEmpty())
-        assertEquals("sps_or_vps_seen", coordinator.snapshot().lastStopReason)
+        assertEquals("verified_idr_seen", coordinator.snapshot().lastStopReason)
     }
 
     @Test

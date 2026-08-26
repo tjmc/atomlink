@@ -61,6 +61,26 @@ class PreviewBootstrapper(private val txQueue: UsbTxQueue) {
     }
 
     /**
+     * Send a LiveViewParams frame at runtime (without the full stop/restart
+     * bootstrap). Used to change the drone's live-view encoder bitrate on
+     * the fly; the drone applies it live and re-emits parameter sets.
+     */
+    fun sendLiveViewParams(
+        h264Level: Int = 0,
+        h264Rate: Int = 5000,
+        h265Level: Int = 0,
+        h265Rate: Int = 5000,
+    ): Boolean {
+        val frame = buildLiveviewParamFrame(h264Level, h264Rate, h265Level, h265Rate)
+        val offered = txQueue.offer(frame, "video_liveview_params")
+        debugLogInfo(
+            "Sent LiveViewParams h264=${if (h264Level == 0) "1080P" else "720P"}@$h264Rate " +
+                "h265=${if (h265Level == 0) "1080P" else "720P"}@$h265Rate offered=$offered"
+        )
+        return offered
+    }
+
+    /**
      * Request a fresh source IDR frame from the drone.
      */
     fun requestIdr(source: String = "video_idr_request"): Boolean {

@@ -7,6 +7,8 @@ import android.view.Surface
 import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /**
  * Central owner for the phone-side video pipeline.
@@ -44,7 +46,21 @@ class PhoneVideoController(
         private const val STARTUP_IDR_MAX_ATTEMPTS = 15
         // Reader-thread stall threshold: onAoAVideoPayload runs on the USB reader
         // thread, so time spent here directly gates USB RX. Warn above this.
+        // With the videoInQueue decoupling, onAoAVideoPayload only enqueues,
+        // so anything above this threshold should be treated as pathological
+        // (GC pause, monitor contention, etc.) — the actual h12/decoder work
+        // now runs on the videoInWorker thread and is bounded there.
         private const val RX_HANDLER_WARN_MS = 40L
+        // Video-in worker-thread stall threshold: h12 parse + downstream
+        // dispatch used to run on the reader thread and produced 40–90 ms
+        // stalls during mission upload. On the worker it can spike without
+        // starving USB RX, but we still surface it.
+        private const val VIDEO_IN_WORKER_WARN_MS = 60L
+        // Bounded queue between USB reader and video-in worker. Each entry
+        // is one AoA type=0x06 payload (typically a few KB up to ~64 KB).
+        // 64 entries ≈ 4 MB worst-case footprint; deep enough to ride out a
+        // 200–300 ms GC pause at typical drone bitrates without dropping.
+        private const val VIDEO_IN_QUEUE_CAPACITY = 64
         // Recovery keyframe: after a source gap, once the stream resumes cleanly
         // for this many consecutive frames, force ONE encoder sync frame so QGC
         // gets a clean recovery point instead of waiting for the periodic GOP.
@@ -151,6 +167,18 @@ class PhoneVideoController(
     @Volatile private var rxMaxHandlerMs = 0L
     @Volatile private var rxLongHandlerEvents = 0L
 
+    // ── Video-in decoupling queue + worker ──
+    // The USB reader thread only enqueues raw payloads here; the worker
+    // thread drains and runs h12 parse + downstream dispatch. This keeps
+    // GC pauses / lock waits / log flushes off the USB read cadence.
+    private val videoInQueue = ArrayBlockingQueue<ByteArray>(VIDEO_IN_QUEUE_CAPACITY)
+    @Volatile private var videoInWorker: Thread? = null
+    @Volatile private var videoInWorkerRunning = false
+    @Volatile private var videoInQueueMaxDepth = 0
+    @Volatile private var videoInQueueDropped = 0L
+    @Volatile private var videoInWorkerMaxIterMs = 0L
+    @Volatile private var videoInWorkerLongIters = 0L
+
     // ── Startup source-IDR retry policy ──
     // Owned by VideoIdrCoordinator as of Patch 1.
 
@@ -216,6 +244,12 @@ class PhoneVideoController(
         rxMaxInterCallGapMs = 0L
         rxMaxHandlerMs = 0L
         rxLongHandlerEvents = 0L
+        videoInQueue.clear()
+        videoInQueueMaxDepth = 0
+        videoInQueueDropped = 0L
+        videoInWorkerMaxIterMs = 0L
+        videoInWorkerLongIters = 0L
+        startVideoInWorker()
         firstH12FrameAtMs = 0L
         lastParamRestartAtMs = 0L
         paramRestartCount = 0
@@ -232,6 +266,9 @@ class PhoneVideoController(
             },
             onParameterSetsSeen = {
                 idrCoordinator?.onSpsOrVpsSeen()
+            },
+            onVerifiedIdr = {
+                idrCoordinator?.onIdrSeen()
             },
         )
 
@@ -288,6 +325,7 @@ class PhoneVideoController(
         if (!started) return
         started = false
         Log.i(TAG, "Video controller stopping")
+        stopVideoInWorker()
         idrCoordinator?.stop()
         idrCoordinator = null
         synchronized(pipelineLock) {
@@ -328,6 +366,11 @@ class PhoneVideoController(
 
     /**
      * Feed an AoA type=0x06 video payload into the pipeline.
+     *
+     * Runs on the USB reader thread. Must return quickly — any time spent
+     * here directly gates USB RX. This method only enqueues into
+     * [videoInQueue]; the actual h12 parse and downstream dispatch run on
+     * the video-in worker thread.
      */
     fun onAoAVideoPayload(payload: ByteArray) {
         if (!started) return
@@ -339,8 +382,17 @@ class PhoneVideoController(
         }
         rxCalls++
 
-        totalVideoBytesReceived += payload.size
-        h12Assembler?.feed(payload)
+        // Drop-newest on overflow: dropping oldest would leave the h12
+        // assembler with a partial frame it can never complete, guaranteeing
+        // a resync. Dropping the newest lets the assembler finish the
+        // in-flight frame; the next h12 marker will resync any tail loss.
+        val accepted = videoInQueue.offer(payload)
+        if (!accepted) {
+            videoInQueueDropped++
+        } else {
+            val depth = videoInQueue.size
+            if (depth > videoInQueueMaxDepth) videoInQueueMaxDepth = depth
+        }
 
         val handlerMs = (System.nanoTime() - enterNs) / 1_000_000L
         if (handlerMs > rxMaxHandlerMs) rxMaxHandlerMs = handlerMs
@@ -349,6 +401,75 @@ class PhoneVideoController(
             Log.w(TAG, "RX handler stall: ${handlerMs}ms (reader thread blocked; may drop USB RX)")
         }
         lastRxCallAtNs = System.nanoTime()
+    }
+
+    private fun startVideoInWorker() {
+        val existing = videoInWorker
+        if (existing != null && existing.isAlive) return
+        videoInWorkerRunning = true
+        val t = Thread({
+            // URGENT_AUDIO ≈ -19; set inside the worker so it applies to the
+            // worker's own tid, not the starting thread.
+            try {
+                android.os.Process.setThreadPriority(
+                    android.os.Process.THREAD_PRIORITY_URGENT_AUDIO
+                )
+            } catch (_: Throwable) {
+                // Priority hint failure is not fatal.
+            }
+            videoInWorkerLoop()
+        }, "atom2-video-in")
+        t.isDaemon = true
+        videoInWorker = t
+        t.start()
+    }
+
+    private fun stopVideoInWorker() {
+        videoInWorkerRunning = false
+        val t = videoInWorker
+        videoInWorker = null
+        t?.interrupt()
+        // Best-effort join; short bound so stop() never hangs.
+        try {
+            t?.join(200)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        videoInQueue.clear()
+    }
+
+    private fun videoInWorkerLoop() {
+        while (videoInWorkerRunning) {
+            val payload: ByteArray = try {
+                videoInQueue.poll(50, TimeUnit.MILLISECONDS) ?: continue
+            } catch (e: InterruptedException) {
+                if (!videoInWorkerRunning) break
+                continue
+            }
+            if (!started) continue
+            val startNs = System.nanoTime()
+            try {
+                processVideoPayload(payload)
+            } catch (t: Throwable) {
+                Log.e(TAG, "video-in worker: exception draining payload", t)
+            }
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            if (elapsedMs > videoInWorkerMaxIterMs) videoInWorkerMaxIterMs = elapsedMs
+            if (elapsedMs >= VIDEO_IN_WORKER_WARN_MS) {
+                videoInWorkerLongIters++
+                Log.w(TAG, "video-in worker slow iter: ${elapsedMs}ms (h12+downstream)")
+            }
+        }
+    }
+
+    /**
+     * Runs on the video-in worker thread. Performs the h12 parse, downstream
+     * dispatch, and periodic verbose stats block that previously ran on the
+     * USB reader thread. Isolated from USB RX cadence.
+     */
+    private fun processVideoPayload(payload: ByteArray) {
+        totalVideoBytesReceived += payload.size
+        h12Assembler?.feed(payload)
 
         // Periodic stats logging (every 5 seconds).
         val now = System.currentTimeMillis()
@@ -416,8 +537,14 @@ class PhoneVideoController(
                 "passthrough_frames=${pts?.framesForwarded ?: 0} " +
                 "passthrough_keyframes=${pts?.keyframesForwarded ?: 0} " +
                 "passthrough_has_params=${pts?.hasParameterSets ?: false} " +
+                "passthrough_drop_awaiting_idr=${pts?.ausDroppedAwaitingIdr ?: 0} " +
                 "gl_frames=${glRelay?.framesRendered ?: 0L} " +
                 "preview_attached=${previewSurface != null} " +
+                "videoinq_depth=${videoInQueue.size} " +
+                "videoinq_max_depth=$videoInQueueMaxDepth " +
+                "videoinq_dropped=$videoInQueueDropped " +
+                "videoin_worker_max_iter_ms=$videoInWorkerMaxIterMs " +
+                "videoin_worker_long_iters=$videoInWorkerLongIters " +
                 "usbq_depth=${txQueue.size} " +
                 "usbq_dropped=${txQueue.dropped} " +
                 "wifi_rssi_dbm=${wifi.rssiDbm ?: -127} " +
@@ -481,6 +608,31 @@ class PhoneVideoController(
             "source_codec=${sourceCodec?.name?.lowercase() ?: "unknown"}")
     }
 
+    /**
+     * Set the drone live-view encoder bitrate (Kbps) at runtime.
+     *
+     * Sends the stock app's LiveViewParams frame (cmd 0x1200, sub 0xD8,
+     * level 0 = 1080P) with the requested rate for both codecs, followed by
+     * an IDR request. The stock app hard-codes 5120/10240 Kbps depending on
+     * drone model; the drone applies the change live (its encoder
+     * reconfigures and emits fresh parameter sets + IDR).
+     *
+     * Lower bitrate = fewer bytes over the 2.4 GHz link = fewer h12 gaps and
+     * post-gap freezes under motion, at the cost of image quality.
+     */
+    fun setLiveViewBitrate(kbps: Int) {
+        Log.i(TAG, "Setting live-view bitrate to ${kbps} Kbps")
+        bootstrapper?.sendLiveViewParams(
+            h264Level = 0,
+            h264Rate = kbps,
+            h265Level = 0,
+            h265Rate = kbps,
+        )
+        // Ask for a fresh IDR so the encoder reconfiguration takes effect
+        // promptly and any mid-GOP discontinuity is masked.
+        bootstrapper?.requestIdr(source = "video_bitrate_change")
+    }
+
     private fun maybeWriteRawDump(payload: ByteArray) {
         if (!rawDumpEnabled) return
         var writer = rawDumpWriter
@@ -532,15 +684,22 @@ class PhoneVideoController(
                 sourceCodecDetected = true
                 Log.i(TAG, "Source codec detected: $detected")
 
-                // Keep RTSP on the transcode path for QGC compatibility.
-                // The source H.264 passthrough stream requires at least a tiny
-                // client reorder/jitter buffer; QGC's near-zero-buffer pipeline
-                // can tear/stall on it. The in-phone decoder preview is clean,
-                // so feed QGC from Android's decoder→encoder path instead.
-                // TODO: replace this hard override with a runtime video mode
-                // toggle: passthrough / transcode / auto.
+                // For H.264 sources, prefer passthrough for RTSP. The
+                // transcode chain (decoder → GL → encoder) on Android has
+                // observed steady-state issues that visibly hurt QGC:
+                //   - GL relay drops ~5–10% of decoded frames (SurfaceTexture
+                //     is drop-latest) so output fps < input fps.
+                //   - Encoder latency avg ~65 ms with 300 ms–1.2 s spikes,
+                //     larger than QGC's default rtpjitterbuffer latency.
+                //   - SDP framerate is fixed at start, in-band VUI churns
+                //     when the source rate isn't 30 fps.
+                //   - Full HW decode+encode per frame for no gain — the
+                //     source is already H.264 that QGC can consume.
+                // Passthrough forwards source NAL units directly to RTP with
+                // the drone's own SPS/PPS and PTS.
                 if (detected == SourceCodec.H264) {
-                    Log.i(TAG, "H.264 passthrough disabled; keeping RTSP in transcode mode for QGC compatibility")
+                    Log.i(TAG, "H.264 source detected: enabling RTSP passthrough")
+                    switchToPassthrough()
                 }
             }
         }

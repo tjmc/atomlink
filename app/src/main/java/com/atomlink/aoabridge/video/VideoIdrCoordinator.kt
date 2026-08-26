@@ -169,7 +169,22 @@ internal class VideoIdrCoordinator(
     fun onSpsOrVpsSeen() {
         spsOrVpsSeen = true
         stopBootstrapLoop("sps_or_vps_seen")
-        stopRecoveryLoop("sps_or_vps_seen")
+        // NOTE: intentionally does NOT stop the recovery loop. An SPS sighting
+        // is not evidence that an IDR followed — after source loss a corrupted
+        // NAL header (type 1 → 7) can fake an SPS, and the drone's stream has
+        // no periodic IDRs, so recovery must continue until a VERIFIED IDR
+        // (keyframe AU with SPS+PPS) actually arrives (see [onIdrSeen]).
+    }
+
+    /**
+     * A verified IDR access unit was emitted by the passthrough controller
+     * (keyframe AU carrying SPS+PPS — the drone's real keyframe layout). This
+     * is the only trustworthy signal that the reference chain is intact
+     * again, so it is what stops the post-loss recovery loop.
+     */
+    @Synchronized
+    fun onIdrSeen() {
+        stopRecoveryLoop("verified_idr_seen")
     }
 
     @Synchronized
@@ -246,10 +261,9 @@ internal class VideoIdrCoordinator(
             stopRecoveryLoop("stopped")
             return
         }
-        if (spsOrVpsSeen) {
-            stopRecoveryLoop("sps_or_vps_seen")
-            return
-        }
+        // Do NOT stop on spsOrVpsSeen here: SPS sightings (especially
+        // corrupted-NAL phantoms right after loss) are not evidence an IDR
+        // arrived. Keep requesting until onIdrSeen() confirms a verified IDR.
         if (!isRecoveryInputAlive(nowMs())) {
             stopRecoveryLoop("video_input_idle")
             return

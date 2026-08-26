@@ -22,6 +22,17 @@ class H264PassthroughController(
     private val onAccessUnit: (EncodedAccessUnit) -> Unit,
     /** Callback when SPS/PPS parameter sets are seen in the source stream. */
     private val onParameterSetsSeen: () -> Unit = {},
+    /**
+     * Invoked when a *verified* IDR access unit is emitted: a keyframe AU that
+     * carries (or is preceded in the same h12 frame by) SPS+PPS. This is the
+     * drone's real keyframe layout (SPS+PPS+SEI+IDR together — verified from
+     * raw dumps: 5 IDR / 5 SPS / 5 PPS / 5 SEI NALs, always paired). Used to
+     * confirm loss recovery. A lone NAL type-5 sighting is NOT verification:
+     * after source loss, a single corrupted NAL header byte (type 1 → 5)
+     * produces a phantom IDR that clears the post-loss gate and leaks
+     * corrupted P-frames to the RTSP client as tearing.
+     */
+    private val onVerifiedIdr: () -> Unit = {},
 ) {
 
     companion object {
@@ -43,6 +54,7 @@ class H264PassthroughController(
     @Volatile private var framesForwarded = 0L
     @Volatile private var keyframesForwarded = 0L
     @Volatile private var parameterSetUpdates = 0L
+    @Volatile private var ausDroppedAwaitingIdr = 0L
 
     /**
      * Feed a parsed h12 frame containing H.264 Annex-B data.
@@ -84,14 +96,58 @@ class H264PassthroughController(
             ptsUs = frame.receivedAtNs / 1000,
         )
         for (au in completeAus) {
+            // Forward every complete AU. At an h12 gap the assembler discards
+            // the incomplete frame and resyncs, so only structurally complete
+            // frames ever reach here; post-gap P-frames reference a missing
+            // frame, which the client decoder conceals and the drone's
+            // intra-refresh heals within seconds (verified: the phone preview
+            // path consumes the same stream through MediaCodec and stays
+            // smooth through gaps). Frame-level censorship here made QGC
+            // worse than the phone (freeze-jump choppiness). Gap recovery is
+            // handled upstream by requesting an IDR (VideoIdrCoordinator).
+            if (au.isKeyFrame &&
+                (sps != null || auContainsParameterSets(au.data))
+            ) {
+                onVerifiedIdr()
+            }
             onAccessUnit(au)
             framesForwarded++
             if (au.isKeyFrame) keyframesForwarded++
         }
     }
 
+    /** True when the Annex-B payload contains both SPS (7) and PPS (8) NALs. */
+    private fun auContainsParameterSets(annexB: ByteArray): Boolean {
+        var hasSps = false
+        var hasPps = false
+        var i = 0
+        val n = annexB.size
+        while (i < n - 3) {
+            if (annexB[i] == 0.toByte() && annexB[i + 1] == 0.toByte() && annexB[i + 2] == 1.toByte()) {
+                val nalOffset = i + 3
+                if (nalOffset < n) {
+                    when (annexB[nalOffset].toInt() and 0x1F) {
+                        7 -> hasSps = true
+                        8 -> hasPps = true
+                    }
+                }
+                i = nalOffset
+            } else {
+                i++
+            }
+        }
+        return hasSps && hasPps
+    }
+
     /**
      * Drop any partially assembled H.264 access unit after source frame loss.
+     *
+     * The partial AU is discarded (it is structurally incomplete); subsequent
+     * complete frames are forwarded as-is. Post-gap P-frames reference a
+     * missing frame — the client decoder conceals this and the drone's
+     * intra-refresh heals it, exactly as the phone preview path does.
+     * [onVerifiedIdr] still keys off keyframe AUs carrying SPS/PPS so the
+     * recovery IDR loop stops on real keyframes only.
      */
     fun resetAssembler() {
         accessUnitAssembler.reset()
@@ -200,6 +256,7 @@ class H264PassthroughController(
         val keyframesForwarded: Long,
         val parameterSetUpdates: Long,
         val hasParameterSets: Boolean,
+        val ausDroppedAwaitingIdr: Long,
     )
 
     fun stats(): Stats {
@@ -208,6 +265,7 @@ class H264PassthroughController(
             keyframesForwarded = keyframesForwarded,
             parameterSetUpdates = parameterSetUpdates,
             hasParameterSets = hasParameterSets,
+            ausDroppedAwaitingIdr = ausDroppedAwaitingIdr,
         )
     }
 }
