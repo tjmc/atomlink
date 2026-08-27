@@ -306,6 +306,7 @@ class MissionProtocolHandlerTest {
             responder,
         )
         assertTrue(uploader.uploadLatch.await(2, TimeUnit.SECONDS))
+        awaitMissionAck(responder, MavMissionResult.MAV_MISSION_ACCEPTED)
 
         handler.onFrame(frame(missionStartCommand(startIndex = 0), systemId = 255u, componentId = 190u), responder)
         assertTrue(uploader.startLatch.await(2, TimeUnit.SECONDS))
