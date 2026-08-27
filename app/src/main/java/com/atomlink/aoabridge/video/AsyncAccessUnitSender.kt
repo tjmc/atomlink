@@ -113,14 +113,21 @@ internal class AsyncAccessUnitSender(
         )
     }
 
-    fun close() {
+    fun close(closeTransport: Boolean = true) {
         if (closed) return
         closed = true
         synchronized(lock) {
             queue.clear()
             lock.notifyAll()
         }
-        closeSendTarget()
+        // Detach mode (closeTransport=false) stops the worker and drains the
+        // queue but leaves the transport open. Used when a same-connection
+        // re-SETUP replaces a client that shares the TCP control socket with
+        // its replacement; closing the transport there would kill the new
+        // client's interleaved RTP path.
+        if (closeTransport) {
+            closeSendTarget()
+        }
         workerThread.interrupt()
         if (Thread.currentThread() !== workerThread) {
             try {

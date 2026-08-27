@@ -95,7 +95,7 @@ class PassthroughReplayTest {
             96, first[1].toInt() and 0x7F)
 
         // 4) PLAY on the passthrough source must request a source keyframe.
-        val playResult = rtspServer.requestJoinKeyframeForPlay()
+        val playResult = rtspServer.requestJoinKeyframeForPlay("TESTPLAY")
         assertEquals("source:true", playResult)
         assertEquals(1, keyframeRequests)
     }

@@ -234,8 +234,9 @@ class RtspServer(
     private var serverSocket: ServerSocket? = null
     @Volatile private var running = false
 
-    // Single active client.
-    private var activeClient: RtspClient? = null
+    // Active RTSP clients keyed by RTSP session id. Each client owns its own
+    // AU sender/packetizer so slow clients backpressure independently.
+    private val activeClients = LinkedHashMap<String, RtspClient>()
     private val clientLock = Any()
 
     @Volatile private var playbackSource = PlaybackSource.ENCODER
@@ -303,12 +304,12 @@ class RtspServer(
                 playbackSource = PlaybackSource.PASSTHROUGH
                 safeLogDebug("RTSP playback source set to passthrough")
             }
-            val client = activeClient
-            if (passthrough == null || client == null || !client.isPlaybackEnabled()) {
+            val clients = activeClients.values.filter { it.isPlaybackEnabled() }
+            if (passthrough == null || clients.isEmpty()) {
                 null
             } else {
-                client.armJoinKeyframeGateForPassthrough()
-                client.sessionId
+                clients.forEach { it.armJoinKeyframeGateForPassthrough() }
+                clients.firstOrNull()?.sessionId
             }
         } ?: return null
         val pt = passthrough ?: return null
@@ -325,7 +326,7 @@ class RtspServer(
     fun feedEncoderAccessUnit(au: EncodedAccessUnit) {
         synchronized(clientLock) {
             if (playbackSource == PlaybackSource.ENCODER) {
-                activeClient?.feedAccessUnit(au)
+                activeClients.values.forEach { it.feedAccessUnit(au) }
             }
         }
     }
@@ -336,26 +337,27 @@ class RtspServer(
     fun feedPassthroughAccessUnit(au: EncodedAccessUnit) {
         synchronized(clientLock) {
             if (playbackSource == PlaybackSource.PASSTHROUGH) {
-                activeClient?.feedAccessUnit(au)
+                activeClients.values.forEach { it.feedAccessUnit(au) }
             }
         }
     }
 
-    /** Current active client count (0 or 1 in v1). */
+    /** Current active RTSP media session count. */
     fun getClientCount(): Int {
         synchronized(clientLock) {
-            return if (activeClient != null) 1 else 0
+            return activeClients.size
         }
     }
 
     internal fun stats(): Stats {
         synchronized(clientLock) {
-            val client = activeClient
+            val clients = activeClients.values.toList()
+            val firstClient = clients.firstOrNull()
             return Stats(
-                activeClientCount = if (client != null) 1 else 0,
-                activeSessionId = client?.sessionId,
+                activeClientCount = clients.size,
+                activeSessionId = firstClient?.sessionId,
                 playbackSource = playbackSource,
-                senderStats = client?.accessUnitSender?.stats(),
+                senderStats = firstClient?.accessUnitSender?.stats(),
             )
         }
     }
@@ -396,8 +398,8 @@ class RtspServer(
     fun stop() {
         running = false
         synchronized(clientLock) {
-            activeClient?.disconnect()
-            activeClient = null
+            activeClients.values.forEach { it.disconnect() }
+            activeClients.clear()
         }
         playBurstExecutor.shutdownNow()
         try { serverSocket?.close() } catch (_: Exception) {}
@@ -507,39 +509,25 @@ class RtspServer(
                     "OPTIONS" -> handleOptions(writer, sessionId, cseq)
                     "DESCRIBE" -> handleDescribe(writer, uri, sessionId, cseq)
                     "SETUP" -> {
-                        val previousClient = synchronized(clientLock) {
-                            val existing = activeClient
-                            if (existing != null && existing.sessionId != sessionId) {
-                                Log.w(TAG, "Replacing existing RTSP client on SETUP")
-                            }
-                            existing
-                        }
                         val setupResult = handleSetup(writer, socket, sessionId, headers, cseq)
                         if (setupResult != null) {
-                            synchronized(clientLock) {
-                                if (previousClient != null && previousClient.sessionId != sessionId) {
-                                    previousClient.disconnect()
-                                }
-                                activeClient = setupResult
-                            }
-                            onClientCountChanged(1)
+                            val count = registerClientAfterSetup(sessionId, setupResult)
+                            onClientCountChanged(count)
                         }
                     }
                     "PLAY" -> {
                         sessionActive = handlePlay(writer, sessionId, headers, cseq)
                         if (sessionActive) {
-                            requestJoinKeyframeForPlay()
+                            requestJoinKeyframeForPlay(sessionId)
                         }
                     }
                     "TEARDOWN" -> {
                         handleTeardown(writer, sessionId, cseq)
-                        synchronized(clientLock) {
-                            if (activeClient?.sessionId == sessionId) {
-                                activeClient?.disconnect()
-                                activeClient = null
-                                onClientCountChanged(0)
-                            }
+                        val count = synchronized(clientLock) {
+                            activeClients.remove(sessionId)?.disconnect()
+                            activeClients.size
                         }
+                        onClientCountChanged(count)
                         sessionActive = false
                     }
                     else -> {
@@ -551,13 +539,11 @@ class RtspServer(
         } catch (e: IOException) {
             Log.w(TAG, "RTSP client IO error: ${e.message}")
         } finally {
-            synchronized(clientLock) {
-                if (activeClient?.sessionId == sessionId) {
-                    activeClient?.disconnect()
-                    activeClient = null
-                    onClientCountChanged(0)
-                }
+            val count = synchronized(clientLock) {
+                activeClients.remove(sessionId)?.disconnect()
+                activeClients.size
             }
+            onClientCountChanged(count)
             try { socket.close() } catch (_: Exception) {}
         }
     }
@@ -772,17 +758,18 @@ class RtspServer(
         )
     }
 
-    internal fun requestJoinKeyframeForPlay(): String {
+    internal fun requestJoinKeyframeForPlay(sessionId: String): String {
         var passthrough: H264PassthroughController? = null
-        val sessionId = synchronized(clientLock) {
+        val joinedSessionId = synchronized(clientLock) {
             val pt = if (playbackSource == PlaybackSource.PASSTHROUGH) passthroughController else null
+            val client = activeClients[sessionId]
             passthrough = pt
             if (pt != null) {
-                activeClient?.armJoinKeyframeGateForPassthrough()
-                activeClient?.enablePlayback()
-                activeClient?.sessionId
+                client?.armJoinKeyframeGateForPassthrough()
+                client?.enablePlayback()
+                client?.sessionId
             } else {
-                activeClient?.enablePlayback()
+                client?.enablePlayback()
                 null
             }
         }
@@ -790,8 +777,8 @@ class RtspServer(
         return if (pt != null) {
             val sent = requestSourceKeyframe("PLAY", pt)
             safeLogDebug("PLAY: source keyframe requested burst_index=1 sent=$sent mode=passthrough has_params=${pt.hasParameterSets}")
-            if (sessionId != null) {
-                schedulePlaySourceKeyframeBurst(sessionId)
+            if (joinedSessionId != null) {
+                schedulePlaySourceKeyframeBurst(joinedSessionId)
             }
             "source:$sent"
         } else {
@@ -827,8 +814,8 @@ class RtspServer(
             val delayMs = PLAY_SOURCE_IDR_BURST_DELAYS_MS[burstIndex - 1]
             playBurstExecutor.schedule({
                 val shouldRequest = synchronized(clientLock) {
-                    val client = activeClient
-                    client != null && client.sessionId == sessionId && client.isWaitingForJoinKeyframe()
+                    val client = activeClients[sessionId]
+                    client != null && client.isWaitingForJoinKeyframe()
                 }
                 if (!shouldRequest) {
                     safeLogDebug("PLAY: skipping scheduled source keyframe request burst_index=$burstIndex awaiting_join=false")
@@ -845,9 +832,37 @@ class RtspServer(
         }
     }
 
+    /**
+     * Register a freshly built client after a successful SETUP.
+     *
+     * If the same session id already has a client, that is a re-SETUP on the
+     * same TCP connection (session ids are per-connection). The old client
+     * must be retired WITHOUT closing its transport in that case: a
+     * TCP-interleaved client's disconnect() closes the control socket, which
+     * is shared with the just-registered replacement and would kill it.
+     * Old UDP clients own their RTP socket, so their transport can be closed.
+     */
+    internal fun registerClientAfterSetup(sessionId: String, client: RtspClient): Int {
+        synchronized(clientLock) {
+            val previous = activeClients.remove(sessionId)
+            previous?.disconnect(closeTransport = previous.packetizerLocalPort != null)
+            activeClients[sessionId] = client
+            return activeClients.size
+        }
+    }
+
     internal fun setActiveClientForTest(client: RtspClient?) {
         synchronized(clientLock) {
-            activeClient = client
+            activeClients.clear()
+            if (client != null) {
+                activeClients[client.sessionId] = client
+            }
+        }
+    }
+
+    internal fun addActiveClientForTest(client: RtspClient) {
+        synchronized(clientLock) {
+            activeClients[client.sessionId] = client
         }
     }
 
@@ -1038,6 +1053,10 @@ class RtspServer(
         runCatching { Log.d(TAG, message) }
     }
 
+    private fun safeLogInfo(message: String) {
+        runCatching { Log.i(TAG, message) }
+    }
+
     private fun safeLogWarn(message: String) {
         runCatching { Log.w(TAG, message) }
     }
@@ -1172,15 +1191,18 @@ class RtspServer(
             rtpQueueDropLogs++
         }
 
-        fun disconnect() {
+        fun disconnect(closeTransport: Boolean = true) {
             val sender = accessUnitSender
             val queueDepthBeforeClose = sender?.stats()?.currentQueueDepth ?: 0
-            sender?.close() ?: packetizer.close()
+            if (sender != null) {
+                sender.close(closeTransport)
+            } else if (closeTransport) {
+                packetizer.close()
+            }
             val senderStats = sender?.stats()
             if (senderStats != null) {
-                Log.i(
-                    TAG,
-                    "RTSP client disconnected ($sessionId) sender_summary=" +
+                safeLogInfo(
+                    "RTSP client disconnected ($sessionId) transport_closed=$closeTransport sender_summary=" +
                         "accepted=${senderStats.acceptedAccessUnits} " +
                         "processed=${senderStats.processedAccessUnits} " +
                         "queue_before_close=$queueDepthBeforeClose " +
@@ -1194,7 +1216,7 @@ class RtspServer(
                         "send_max_ms=${senderStats.sendDurationMaxMs?.let { String.format("%.1f", it) } ?: "-"}"
                 )
             } else {
-                Log.i(TAG, "RTSP client disconnected ($sessionId)")
+                safeLogInfo("RTSP client disconnected ($sessionId) transport_closed=$closeTransport")
             }
         }
     }

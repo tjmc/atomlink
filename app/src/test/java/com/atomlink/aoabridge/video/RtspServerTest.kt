@@ -2,6 +2,7 @@ package com.atomlink.aoabridge.video
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.DatagramSocket
@@ -66,7 +67,7 @@ class RtspServerTest {
             true
         }
 
-        val result = server.requestJoinKeyframeForPlay()
+        val result = server.requestJoinKeyframeForPlay("NOCLIENT")
 
         assertEquals("source:true", result)
         assertEquals(1, sourceRequests)
@@ -114,7 +115,7 @@ class RtspServerTest {
             )
             server.setActiveClientForTest(client)
 
-            val result = server.requestJoinKeyframeForPlay()
+            val result = server.requestJoinKeyframeForPlay("TESTBUR1")
 
             assertEquals("source:true", result)
             assertTrue(latch.await(2, TimeUnit.SECONDS))
@@ -168,6 +169,64 @@ class RtspServerTest {
             assertArrayEquals(h264IdrOnlyFrame(), delivered.single().data)
         } finally {
             socket.close()
+        }
+    }
+
+    @Test
+    fun selectedPlaybackSourceFansOutToMultipleRtspClients() {
+        val socket1 = DatagramSocket()
+        val socket2 = DatagramSocket()
+        try {
+            val server = RtspServer(
+                port = 0,
+                onAccessUnit = {},
+            )
+            val client1 = server.RtspClient(
+                sessionId = "TESTMC01",
+                destination = InetSocketAddress("127.0.0.1", 5004),
+                clientRtpPort = 5004,
+                clientRtcpPort = 5005,
+                packetizer = RtpPacketizer(
+                    rtpSocket = socket1,
+                    destination = InetSocketAddress("127.0.0.1", 5004),
+                ),
+            )
+            val client2 = server.RtspClient(
+                sessionId = "TESTMC02",
+                destination = InetSocketAddress("127.0.0.1", 5006),
+                clientRtpPort = 5006,
+                clientRtcpPort = 5007,
+                packetizer = RtpPacketizer(
+                    rtpSocket = socket2,
+                    destination = InetSocketAddress("127.0.0.1", 5006),
+                ),
+            )
+            val delivered1 = mutableListOf<EncodedAccessUnit>()
+            val delivered2 = mutableListOf<EncodedAccessUnit>()
+            client1.onAccessUnit = { delivered1 += it }
+            client2.onAccessUnit = { delivered2 += it }
+            client1.enablePlayback()
+            client2.enablePlayback()
+            server.setActiveClientForTest(client1)
+            server.addActiveClientForTest(client2)
+
+            server.setPlaybackSource(RtspServer.PlaybackSource.PASSTHROUGH)
+            server.feedPassthroughAccessUnit(
+                EncodedAccessUnit(
+                    data = h264IdrOnlyFrame(),
+                    isKeyFrame = true,
+                    ptsUs = 2,
+                )
+            )
+
+            assertEquals(2, server.getClientCount())
+            assertEquals(1, delivered1.size)
+            assertEquals(1, delivered2.size)
+            assertArrayEquals(h264IdrOnlyFrame(), delivered1.single().data)
+            assertArrayEquals(h264IdrOnlyFrame(), delivered2.single().data)
+        } finally {
+            socket1.close()
+            socket2.close()
         }
     }
 
@@ -378,6 +437,98 @@ class RtspServerTest {
 
         assertTrue(sdp.contains("profile-level-id=676400"))
         assertTrue(sdp.contains("sprop-parameter-sets=$expectedSps,$expectedPps"))
+    }
+
+    @Test
+    fun sameConnectionReSetupDetachesOldTcpClientWithoutClosingSharedControlSocket() {
+        val server = RtspServer(
+            port = 0,
+            onAccessUnit = {},
+        )
+        // TCP-interleaved clients (packetizerLocalPort == null) share the RTSP
+        // control connection; their closeTarget closes that socket.
+        var controlSocketClosed = false
+        val sharedControlSocketClose = { controlSocketClosed = true }
+        val oldClient = server.RtspClient(
+            sessionId = "RESETUP1",
+            destination = InetSocketAddress("127.0.0.1", 0),
+            clientRtpPort = 0,
+            clientRtcpPort = 1,
+            packetizer = RtpPacketizer(
+                packetSink = {},
+                closeTarget = sharedControlSocketClose,
+            ),
+        )
+        val newClient = server.RtspClient(
+            sessionId = "RESETUP1",
+            destination = InetSocketAddress("127.0.0.1", 0),
+            clientRtpPort = 0,
+            clientRtcpPort = 1,
+            packetizer = RtpPacketizer(
+                packetSink = {},
+                closeTarget = sharedControlSocketClose,
+            ),
+        )
+
+        server.setActiveClientForTest(oldClient)
+        val count = server.registerClientAfterSetup("RESETUP1", newClient)
+
+        // Old client retired, new client registered, shared socket untouched.
+        assertEquals(1, count)
+        assertEquals(1, server.getClientCount())
+        assertFalse("re-SETUP must not close the shared TCP control socket", controlSocketClosed)
+
+        // Later teardown (new client disconnect / server stop) closes the
+        // shared control socket exactly once, via the surviving client.
+        server.stop()
+        assertTrue(controlSocketClosed)
+    }
+
+    @Test
+    fun reSetupReplacesOldUdpClientAndClosesItsOwnRtpSocket() {
+        val server = RtspServer(
+            port = 0,
+            onAccessUnit = {},
+        )
+        val oldSocket = DatagramSocket()
+        var oldTransportClosed = false
+        try {
+            val oldClient = server.RtspClient(
+                sessionId = "RESETUP2",
+                destination = InetSocketAddress("127.0.0.1", 5004),
+                clientRtpPort = 5004,
+                clientRtcpPort = 5005,
+                packetizer = RtpPacketizer(
+                    rtpSocket = oldSocket,
+                    destination = InetSocketAddress("127.0.0.1", 5004),
+                ),
+                packetizerLocalPort = oldSocket.localPort,
+            )
+            val newSocket = DatagramSocket()
+            val newClient = server.RtspClient(
+                sessionId = "RESETUP2",
+                destination = InetSocketAddress("127.0.0.1", 5004),
+                clientRtpPort = 5004,
+                clientRtcpPort = 5005,
+                packetizer = RtpPacketizer(
+                    rtpSocket = newSocket,
+                    destination = InetSocketAddress("127.0.0.1", 5004),
+                ),
+                packetizerLocalPort = newSocket.localPort,
+            )
+            server.setActiveClientForTest(oldClient)
+
+            val count = server.registerClientAfterSetup("RESETUP2", newClient)
+
+            assertEquals(1, count)
+            // UDP old client owns its RTP socket; replacing it must close it.
+            assertTrue(oldSocket.isClosed)
+            assertFalse(newSocket.isClosed)
+            newSocket.close()
+        } finally {
+            if (!oldSocket.isClosed) oldSocket.close()
+            server.stop()
+        }
     }
 
     private fun h264SpsPpsIdrFrame(): ByteArray {
