@@ -246,6 +246,9 @@ data class CameraModeStatusLite(
     val active: Boolean,
     val operationCounter: Int = 0,
     val sdCardStateCode: Int = 0,
+    val resultCode: Int = 0,
+    val rawPayloadHex: String = "",
+    val reservedHex: String = "",
 ) {
     fun workModeLabel(): String = when (workModeCode) {
         0 -> "record"

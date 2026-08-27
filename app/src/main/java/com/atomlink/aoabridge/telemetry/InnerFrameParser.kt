@@ -333,6 +333,9 @@ object InnerFrameParser {
             active = data[9].u8() == 1,
             operationCounter = data.u16le(10),
             sdCardStateCode = data[12].u8(),
+            resultCode = data[0].u8(),
+            rawPayloadHex = data.joinToString("") { "%02x".format(it.u8()) },
+            reservedHex = data.copyOfRange(3, 9).joinToString("") { "%02x".format(it.u8()) },
         )
     }
 

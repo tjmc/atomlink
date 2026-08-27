@@ -1121,6 +1121,7 @@ class MissionProtocolHandler(
                 modeConfirmed = true
                 break
             }
+            val latest = uploader.latestCameraModeStatus()
             debugLogger?.logInternalEvent(
                 event = "camera_interval_confirm_timeout",
                 source = statusPrefix,
@@ -1128,6 +1129,16 @@ class MissionProtocolHandler(
                     "phase" to "mode",
                     "attempt" to attempt,
                     "timeout_ms" to cameraIntervalModeConfirmTimeoutMs,
+                    "latest_work_mode" to latest?.workModeCode,
+                    "latest_work_mode_label" to latest?.workModeLabel(),
+                    "latest_sub_mode" to latest?.subModeCode,
+                    "latest_capture_state" to latest?.captureStateLabel(),
+                    "latest_active" to latest?.active,
+                    "latest_operation_counter" to latest?.operationCounter,
+                    "latest_sd_card_state" to latest?.sdCardStateCode,
+                    "latest_result" to latest?.resultCode,
+                    "latest_reserved_hex" to latest?.reservedHex,
+                    "latest_raw_payload_hex" to latest?.rawPayloadHex,
                 ),
             )
         }

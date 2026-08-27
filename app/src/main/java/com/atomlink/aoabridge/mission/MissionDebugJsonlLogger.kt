@@ -270,11 +270,16 @@ class MissionDebugJsonlLogger(baseDir: File) {
                 writeInboundRecord(
                     event = "camera_mode_status",
                     fields = linkedMapOf(
+                        "result" to it.resultCode,
                         "work_mode" to it.workModeCode,
+                        "work_mode_label" to it.workModeLabel(),
                         "sub_mode" to it.subModeCode,
+                        "capture_state" to it.captureStateLabel(),
                         "active" to it.active,
                         "operation_counter" to it.operationCounter,
                         "sd_card_state" to it.sdCardStateCode,
+                        "reserved_hex" to it.reservedHex,
+                        "raw_payload_hex" to it.rawPayloadHex,
                     ),
                 )
             }
