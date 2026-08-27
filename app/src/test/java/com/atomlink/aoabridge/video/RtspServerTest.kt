@@ -435,7 +435,7 @@ class RtspServerTest {
             0x68, 0xEE.toByte(), 0x3C, 0x80.toByte(),
         ))
 
-        assertTrue(sdp.contains("profile-level-id=676400"))
+        assertTrue(sdp.contains("profile-level-id=64001F"))
         assertTrue(sdp.contains("sprop-parameter-sets=$expectedSps,$expectedPps"))
     }
 

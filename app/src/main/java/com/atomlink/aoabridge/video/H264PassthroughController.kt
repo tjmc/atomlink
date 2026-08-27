@@ -75,11 +75,13 @@ class H264PassthroughController(
             sourceSps = sps
             parameterSetUpdates++
 
-            // Derive profile-level-id from SPS.
-            if (sps.size >= 3) {
-                val profileIdc = sps[0].toInt() and 0xFF
-                val constraintSet = sps[1].toInt() and 0xFF
-                val levelIdc = sps[2].toInt() and 0xFF
+            // Derive RFC 6184 profile-level-id from SPS.
+            // extractSpsPps() returns the raw SPS NAL including the NAL header
+            // byte (0x67), so profile_idc/profile-iop/level_idc start at [1].
+            if (sps.size >= 4) {
+                val profileIdc = sps[1].toInt() and 0xFF
+                val constraintSet = sps[2].toInt() and 0xFF
+                val levelIdc = sps[3].toInt() and 0xFF
                 profileLevelId = String.format("%02X%02X%02X", profileIdc, constraintSet, levelIdc)
                 debugLog("Source SPS: profile-level-id=$profileLevelId (${sps.size} bytes)")
             }
