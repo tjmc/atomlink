@@ -29,7 +29,12 @@ internal class AsyncAccessUnitSender(
 ) {
 
     companion object {
-        private const val DEFAULT_QUEUE_CAPACITY = 8
+        // Keep per-client media latency low under TCP-interleaved backpressure.
+        // At the default 30ms AU pacing, capacity=8 allowed ~240-260ms stale
+        // queue delay in field logs, which QGC's GStreamer sink then rendered
+        // as late/bursty video. Cap at 3 so a slow client drops old P-frames
+        // instead of accumulating more than ~90ms of sender-side backlog.
+        private const val DEFAULT_QUEUE_CAPACITY = 3
         const val DEFAULT_MIN_SEND_GAP_NS = 30_000_000L
     }
 

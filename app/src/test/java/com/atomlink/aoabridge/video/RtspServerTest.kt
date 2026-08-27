@@ -28,7 +28,7 @@ class RtspServerTest {
     }
 
     @Test
-    fun rejectsUdpSetupTransportDuringTcpOnlyExperiment() {
+    fun acceptsUdpSetupTransportForLowLatencyLiveVideo() {
         val server = RtspServer(
             port = 0,
             onAccessUnit = {},
@@ -37,7 +37,7 @@ class RtspServerTest {
         val parsed = server.parseSetupTransport("RTP/AVP;unicast;client_port=5004-5005")
 
         require(parsed is RtspServer.SetupTransport.Udp)
-        assertEquals(false, server.isSetupTransportSupported(parsed))
+        assertEquals(true, server.isSetupTransportSupported(parsed))
     }
 
     @Test
@@ -400,6 +400,101 @@ class RtspServerTest {
 
             assertEquals(1, delivered.size)
             assertArrayEquals(h264SpsPpsIdrFrame(), delivered.single().data)
+        } finally {
+            socket.close()
+        }
+    }
+
+    @Test
+    fun prependsCachedSpsPpsOnEveryMidStreamIdrAfterJoin() {
+        // Regression: previously only the join AU was patched with cached
+        // SPS+PPS. Mid-stream IDRs from the source camera that arrived without
+        // SPS/PPS would ship bare, leaving decoders that lost their parameter
+        // set state (e.g. QGC's GStreamer sink) unable to recover until the
+        // camera happened to emit fresh params again. Every keyframe must now
+        // carry SPS+PPS.
+        val server = RtspServer(
+            port = 0,
+            onAccessUnit = {},
+        )
+        val passthrough = H264PassthroughController(onAccessUnit = {})
+        passthrough.feedH264Frame(
+            H12Frame(
+                nalBytes = h264SpsPpsIdrFrame(),
+                width = 1920,
+                height = 1080,
+                sequence = 1,
+                dataType = 0,
+                intraFlag = 1,
+                receivedAtNs = 1234L,
+            )
+        )
+        server.setPassthrough(passthrough)
+        server.setPlaybackSource(RtspServer.PlaybackSource.PASSTHROUGH)
+
+        val socket = DatagramSocket()
+        try {
+            val client = server.RtspClient(
+                sessionId = "IDRPREP1",
+                destination = InetSocketAddress("127.0.0.1", 5004),
+                clientRtpPort = 5004,
+                clientRtcpPort = 5005,
+                packetizer = RtpPacketizer(
+                    rtpSocket = socket,
+                    destination = InetSocketAddress("127.0.0.1", 5004),
+                ),
+            )
+            val delivered = mutableListOf<EncodedAccessUnit>()
+            client.onAccessUnit = { delivered += it }
+            // Simulate that the join gate has already been released by an
+            // earlier keyframe; test only the steady-state path.
+            client.enablePlayback()
+
+            // First mid-stream IDR: bare NAL 5, no SPS/PPS in front.
+            client.feedAccessUnit(
+                EncodedAccessUnit(
+                    data = h264IdrOnlyFrame(),
+                    isKeyFrame = true,
+                    ptsUs = 100,
+                )
+            )
+            // P-frame between keyframes: must NOT be patched.
+            client.feedAccessUnit(
+                EncodedAccessUnit(
+                    data = h264PFrame(),
+                    isKeyFrame = false,
+                    ptsUs = 133,
+                )
+            )
+            // Second mid-stream IDR: also bare NAL 5.
+            client.feedAccessUnit(
+                EncodedAccessUnit(
+                    data = h264IdrOnlyFrame(),
+                    isKeyFrame = true,
+                    ptsUs = 166,
+                )
+            )
+            // Third IDR already carrying SPS+PPS from the source: must be
+            // delivered unchanged (idempotent, no double-prepend).
+            client.feedAccessUnit(
+                EncodedAccessUnit(
+                    data = h264SpsPpsIdrFrame(),
+                    isKeyFrame = true,
+                    ptsUs = 200,
+                )
+            )
+
+            assertEquals(4, delivered.size)
+            // Bare IDRs got patched to full SPS+PPS+IDR.
+            assertArrayEquals(h264SpsPpsIdrFrame(), delivered[0].data)
+            // P-frame is passed through untouched.
+            assertArrayEquals(h264PFrame(), delivered[1].data)
+            // Second bare IDR also patched.
+            assertArrayEquals(h264SpsPpsIdrFrame(), delivered[2].data)
+            // IDR that already had params is not double-patched.
+            assertArrayEquals(h264SpsPpsIdrFrame(), delivered[3].data)
+            // Prepend counter reflects only the two bare-IDR patches.
+            assertEquals(2, client.getIdrParamPrependCount())
         } finally {
             socket.close()
         }

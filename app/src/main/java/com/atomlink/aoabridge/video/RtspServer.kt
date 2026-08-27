@@ -18,11 +18,12 @@ import java.util.concurrent.TimeUnit
  * v1 protocol support:
  *  - OPTIONS
  *  - DESCRIBE
- *  - SETUP (RTP-over-RTSP/TCP interleaved)
+ *  - SETUP (RTP-over-UDP or RTP-over-RTSP/TCP interleaved)
  *  - PLAY
  *  - TEARDOWN
  *
- * UDP SETUP is rejected by default to force client fallback to interleaved TCP.
+ * RTP/UDP is preferred for QGC live video to avoid TCP interleaved
+ * head-of-line blocking; interleaved TCP remains supported as fallback.
  * No authentication, no RTCP, and single-track video only.
  * Single active client policy.
  *
@@ -223,11 +224,16 @@ class RtspServer(
     companion object {
         private const val TAG = "RtspServer"
         private const val URI_PATH = "/atom2"
-        // Default policy: reject RTSP/UDP SETUP so clients fall back to
-        // interleaved TCP, which is currently smoother and more reliable with
-        // both ffplay and QGC against the Atom 2 phone bridge.
-        private const val ALLOW_RTSP_UDP_TRANSPORT = false
+        // Prefer RTSP/RTP over UDP for live video. Field logs with QGC over
+        // interleaved TCP showed healthy source video but client AU queue
+        // drops and 70-100ms socket stalls from head-of-line blocking. UDP
+        // lets live video drop late/lost packets instead of backing up the
+        // RTSP control socket. TCP interleaved remains supported as fallback
+        // for clients that request it explicitly.
+        private const val ALLOW_RTSP_UDP_TRANSPORT = true
         private const val RTP_SEND_ERROR_LOG_CAP = 8
+        private const val IDR_PARAM_PREPEND_LOG_CAP = 4
+        private const val DROP_RECOVERY_IDR_MIN_INTERVAL_MS = 1_000L
         private val PLAY_SOURCE_IDR_BURST_DELAYS_MS = longArrayOf(0L, 150L, 350L)
     }
 
@@ -249,6 +255,8 @@ class RtspServer(
 
     // Small delayed source-IDR burst for RTSP PLAY late-join recovery.
     private var playBurstExecutor = newPlayBurstExecutor()
+
+    @Volatile private var lastDropRecoveryIdrRequestMs = 0L
 
     /**
      * Set the encoder controller for SDP generation and sync-frame requests.
@@ -730,6 +738,7 @@ class RtspServer(
             },
             onDrop = { event ->
                 client.onRtpQueueDrop(event)
+                requestDropRecoveryKeyframeIfNeeded(sessionId, event)
             },
             threadName = "RtspAuSender-$sessionId",
         )
@@ -807,6 +816,30 @@ class RtspServer(
             safeLogWarn("$reason: source keyframe request threw: ${t.message} has_params=${passthrough.hasParameterSets}")
             false
         }
+    }
+
+    private fun requestDropRecoveryKeyframeIfNeeded(sessionId: String, event: AccessUnitQueueDropEvent) {
+        val passthrough = if (playbackSource == PlaybackSource.PASSTHROUGH) passthroughController else null
+        if (passthrough == null || !passthrough.hasParameterSets) return
+        val nowMs = System.currentTimeMillis()
+        val shouldRequest = synchronized(clientLock) {
+            val client = activeClients[sessionId]
+            if (client == null || !client.isPlaybackEnabled()) {
+                false
+            } else if (nowMs - lastDropRecoveryIdrRequestMs < DROP_RECOVERY_IDR_MIN_INTERVAL_MS) {
+                false
+            } else {
+                lastDropRecoveryIdrRequestMs = nowMs
+                true
+            }
+        }
+        if (!shouldRequest) return
+        val sent = requestSourceKeyframe("rtsp_queue_drop", passthrough)
+        safeLogWarn(
+            "RTSP queue drop recovery IDR requested session=$sessionId sent=$sent " +
+                "dropped_queued=${event.droppedQueued} dropped_incoming=${event.droppedIncoming} " +
+                "incoming_key=${event.incomingKeyFrame} queue_after=${event.queueSizeAfter}"
+        )
     }
 
     private fun schedulePlaySourceKeyframeBurst(sessionId: String) {
@@ -1087,6 +1120,8 @@ class RtspServer(
         private var rtpAuEvidenceLogged = 0
         private var rtpQueueDropLogs = 0
         private var rtpSendErrorLogs = 0
+        private var idrParamPrependCount = 0
+        private var idrParamPrependLogs = 0
 
         fun enablePlayback() {
             if (!mediaEnabled) {
@@ -1122,6 +1157,7 @@ class RtspServer(
                     waitForJoinKeyframe = false
                     val joined = prependPassthroughParameterSetsIfNeeded(au)
                     val prepended = joined.data.size != au.data.size
+                    if (prepended) idrParamPrependCount++
                     safeLogDebug(
                         "Join gate released on passthrough IDR: dropped_before_keyframe=$droppedBeforeJoin prepended_params=$prepended"
                     )
@@ -1130,6 +1166,30 @@ class RtspServer(
                     droppedBeforeJoin = 0
                     joined
                 }
+            } else if (au.isKeyFrame) {
+                // Ensure every IDR delivered to the client is preceded by SPS+PPS.
+                // The source camera does not always emit SPS/PPS in front of every
+                // IDR (they typically only appear at long GOP boundaries or after
+                // a source recovery). Without in-band params, a decoder that lost
+                // or never latched its parameter set state has no way to recover on
+                // a normal mid-stream IDR, which manifests as persistent tearing
+                // until the camera happens to emit fresh SPS+PPS again. RFC 6184
+                // explicitly permits repeated in-band parameter sets, and mainstream
+                // RTSP servers (live555, gst-rtsp-server, most IP cameras) do this
+                // by default. Cost is ~20-50 bytes per keyframe.
+                val patched = prependPassthroughParameterSetsIfNeeded(au)
+                val prepended = patched.data.size != au.data.size
+                if (prepended) {
+                    idrParamPrependCount++
+                    if (idrParamPrependLogs < IDR_PARAM_PREPEND_LOG_CAP) {
+                        idrParamPrependLogs++
+                        val suffix = if (idrParamPrependLogs == IDR_PARAM_PREPEND_LOG_CAP) " (further prepend logs suppressed)" else ""
+                        safeLogDebug(
+                            "Prepended SPS+PPS to mid-stream IDR session=$sessionId count=$idrParamPrependCount" + suffix
+                        )
+                    }
+                }
+                patched
             } else {
                 au
             }
@@ -1145,6 +1205,12 @@ class RtspServer(
         fun isWaitingForJoinKeyframe(): Boolean {
             return waitForJoinKeyframe
         }
+
+        /**
+         * Number of times SPS+PPS were prepended to an IDR delivered on this
+         * client's session. Exposed for tests and diagnostics.
+         */
+        internal fun getIdrParamPrependCount(): Int = idrParamPrependCount
 
         fun isPlaybackEnabled(): Boolean {
             return mediaEnabled
