@@ -25,7 +25,8 @@ import java.util.concurrent.TimeUnit
  * RTP/UDP is preferred for QGC live video to avoid TCP interleaved
  * head-of-line blocking; interleaved TCP remains supported as fallback.
  * No authentication, no RTCP, and single-track video only.
- * Single active client policy.
+ * Multiple concurrent clients are supported; each AU fans out to every
+ * active client's RTP path.
  *
  * URI: rtsp://<phone_ip>:8554/atom2
  */
@@ -234,6 +235,10 @@ class RtspServer(
         private const val RTP_SEND_ERROR_LOG_CAP = 8
         private const val IDR_PARAM_PREPEND_LOG_CAP = 4
         private const val DROP_RECOVERY_IDR_MIN_INTERVAL_MS = 1_000L
+        // Fix C: cap recovery-IDR trace log lines so bursty recovery activity
+        // can't flood logcat, while still giving enough samples per session
+        // to characterize request->keyframe latency and prepend behavior.
+        private const val RECOVERY_TRACE_LOG_CAP = 24
         private val PLAY_SOURCE_IDR_BURST_DELAYS_MS = longArrayOf(0L, 150L, 350L)
     }
 
@@ -257,6 +262,27 @@ class RtspServer(
     private var playBurstExecutor = newPlayBurstExecutor()
 
     @Volatile private var lastDropRecoveryIdrRequestMs = 0L
+
+    // Fix C: single-slot recovery-IDR request trace. Set when RtspServer
+    // itself requests a source keyframe (PLAY, source_switch, rtsp_queue_drop);
+    // consumed and logged by the next keyframe that reaches an RtspClient.
+    // Diagnostic-only: with multiple concurrent clients the newest request
+    // supersedes the slot and any client's next keyframe consumes it.
+    @Volatile private var pendingRecoveryTrace: RecoveryTrace? = null
+    @Volatile private var recoveryTraceLogs = 0
+
+    /**
+     * Reason string of the currently pending recovery-IDR trace, or null if
+     * none is pending. Exposed for tests that verify request/consume flow.
+     */
+    internal fun getPendingRecoveryTraceReasonForTest(): String? = pendingRecoveryTrace?.reason
+
+    private data class RecoveryTrace(
+        val reason: String,
+        val requestedAtNs: Long,
+        val sent: Boolean,
+        val sourceIdrRequestCount: Long,
+    )
 
     /**
      * Set the encoder controller for SDP generation and sync-frame requests.
@@ -691,7 +717,13 @@ class RtspServer(
             packetizerLocalPort = rtpSocket.localPort,
         )
         clientRef = client
-        attachAccessUnitSender(client, packetizer, sessionId)
+        // Fix B: UDP has no head-of-line blocking; the 30ms AU pacing was a
+        // TCP-interleaved smoothing hack. On UDP it just adds ~80-110ms of
+        // sender-side queue delay after any source burst, causing P-frame
+        // queue drops observed in session 132809. Disable pacing for UDP so
+        // bursts flush at socket speed; loss (if any) shows up as packet loss
+        // at the client instead of stale-queue drops on our side.
+        attachAccessUnitSender(client, packetizer, sessionId, minSendGapNs = 0L)
         return client
     }
 
@@ -720,16 +752,18 @@ class RtspServer(
             packetizerLocalPort = null,
         )
         clientRef = client
-        attachAccessUnitSender(client, packetizer, sessionId)
+        attachAccessUnitSender(client, packetizer, sessionId, minSendGapNs = AsyncAccessUnitSender.DEFAULT_MIN_SEND_GAP_NS)
         return client
     }
 
-    private fun attachAccessUnitSender(
+    internal fun attachAccessUnitSender(
         client: RtspClient,
         packetizer: RtpPacketizer,
         sessionId: String,
+        minSendGapNs: Long,
     ) {
         val accessUnitSender = AsyncAccessUnitSender(
+            minSendGapNs = minSendGapNs,
             sendAccessUnit = { au ->
                 packetizer.sendAccessUnit(au)
             },
@@ -810,12 +844,50 @@ class RtspServer(
     }
 
     private fun requestSourceKeyframe(reason: String, passthrough: H264PassthroughController): Boolean {
-        return try {
+        val sent = try {
             onKeyframeRequested()
         } catch (t: Throwable) {
             safeLogWarn("$reason: source keyframe request threw: ${t.message} has_params=${passthrough.hasParameterSets}")
-            false
+            markRecoveryTrace(reason, sent = false)
+            return false
         }
+        markRecoveryTrace(reason, sent = sent)
+        return sent
+    }
+
+    private fun markRecoveryTrace(reason: String, sent: Boolean) {
+        // Overwrite: the newest request is the one users care about tracing.
+        // If a previous request hadn't been consumed yet, log it as unmatched
+        // so we can see when recovery requests stack without a keyframe reply.
+        val previous = pendingRecoveryTrace
+        if (previous != null && recoveryTraceLogs < RECOVERY_TRACE_LOG_CAP) {
+            recoveryTraceLogs++
+            safeLogWarn(
+                "Recovery IDR trace unmatched reason=${previous.reason} sent=${previous.sent} " +
+                    "age_ms=${(System.nanoTime() - previous.requestedAtNs) / 1_000_000L} " +
+                    "superseded_by=$reason"
+            )
+        }
+        pendingRecoveryTrace = RecoveryTrace(
+            reason = reason,
+            requestedAtNs = System.nanoTime(),
+            sent = sent,
+            sourceIdrRequestCount = 0L,
+        )
+    }
+
+    private fun consumeRecoveryTraceOnKeyframe(sessionId: String, au: EncodedAccessUnit, prepended: Boolean) {
+        val trace = pendingRecoveryTrace ?: return
+        pendingRecoveryTrace = null
+        if (recoveryTraceLogs >= RECOVERY_TRACE_LOG_CAP) return
+        recoveryTraceLogs++
+        val latencyMs = (System.nanoTime() - trace.requestedAtNs) / 1_000_000L
+        val suffix = if (recoveryTraceLogs == RECOVERY_TRACE_LOG_CAP) " (further trace logs suppressed)" else ""
+        safeLogWarn(
+            "Recovery IDR trace reason=${trace.reason} sent=${trace.sent} " +
+                "latency_ms=$latencyMs session=$sessionId prepended_params=$prepended " +
+                "au_bytes=${au.data.size} pts_us=${au.ptsUs}$suffix"
+        )
     }
 
     private fun requestDropRecoveryKeyframeIfNeeded(sessionId: String, event: AccessUnitQueueDropEvent) {
@@ -1164,6 +1236,7 @@ class RtspServer(
                     safeLogDebug("Join AU evidence: ${summarizeH264AccessUnit(joined)} prepended_params=$prepended")
                     joinAuEvidenceLogged = true
                     droppedBeforeJoin = 0
+                    consumeRecoveryTraceOnKeyframe(sessionId, joined, prepended)
                     joined
                 }
             } else if (au.isKeyFrame) {
@@ -1189,6 +1262,7 @@ class RtspServer(
                         )
                     }
                 }
+                consumeRecoveryTraceOnKeyframe(sessionId, patched, prepended)
                 patched
             } else {
                 au
@@ -1211,6 +1285,13 @@ class RtspServer(
          * client's session. Exposed for tests and diagnostics.
          */
         internal fun getIdrParamPrependCount(): Int = idrParamPrependCount
+
+        /**
+         * Attached AU sender's pacing configuration, for transport-aware
+         * pacing tests (UDP=0, TCP interleaved=default). Null if no sender
+         * has been attached (e.g. tests that construct RtspClient directly).
+         */
+        internal fun getAccessUnitSenderPacingNsForTest(): Long? = accessUnitSender?.getMinSendGapNsForTest()
 
         fun isPlaybackEnabled(): Boolean {
             return mediaEnabled

@@ -101,6 +101,13 @@ internal class AsyncAccessUnitSender(
         return accepted
     }
 
+    /**
+     * Configured minimum wall-clock gap between AU sends, in nanoseconds.
+     * Exposed for tests that verify transport-conditional pacing (UDP=0,
+     * TCP interleaved=default). 0 means pacing disabled.
+     */
+    internal fun getMinSendGapNsForTest(): Long = minSendGapNs
+
     fun stats(): Stats {
         val currentQueueDepth = synchronized(lock) { queue.size }
         return Stats(

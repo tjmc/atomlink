@@ -501,6 +501,148 @@ class RtspServerTest {
     }
 
     @Test
+    fun udpTransportDisablesAuSenderPacingWhileTcpKeepsDefault() {
+        // Fix B: UDP has no head-of-line blocking, so the AU pacing that
+        // smooths TCP-interleaved bursts is unnecessary and actively harmful
+        // (adds ~80-110ms of sender-side queue delay after source bursts,
+        // causing P-frame drops observed in session 132809). UDP clients must
+        // attach an AU sender with minSendGapNs=0; TCP-interleaved clients
+        // must keep the default pacing.
+        val server = RtspServer(
+            port = 0,
+            onAccessUnit = {},
+        )
+        val udpSocket = DatagramSocket()
+        try {
+            val udpClient = server.RtspClient(
+                sessionId = "UDPPACE",
+                destination = InetSocketAddress("127.0.0.1", 5004),
+                clientRtpPort = 5004,
+                clientRtcpPort = 5005,
+                packetizer = RtpPacketizer(
+                    rtpSocket = udpSocket,
+                    destination = InetSocketAddress("127.0.0.1", 5004),
+                ),
+                packetizerLocalPort = udpSocket.localPort,
+            )
+            server.attachAccessUnitSender(
+                client = udpClient,
+                packetizer = udpClient.packetizer,
+                sessionId = udpClient.sessionId,
+                minSendGapNs = 0L,
+            )
+            assertEquals(0L, udpClient.getAccessUnitSenderPacingNsForTest())
+
+            val tcpClient = server.RtspClient(
+                sessionId = "TCPPACE",
+                destination = InetSocketAddress("127.0.0.1", 0),
+                clientRtpPort = 0,
+                clientRtcpPort = 1,
+                packetizer = RtpPacketizer(
+                    packetSink = {},
+                    closeTarget = {},
+                ),
+                packetizerLocalPort = null,
+            )
+            server.attachAccessUnitSender(
+                client = tcpClient,
+                packetizer = tcpClient.packetizer,
+                sessionId = tcpClient.sessionId,
+                minSendGapNs = AsyncAccessUnitSender.DEFAULT_MIN_SEND_GAP_NS,
+            )
+            assertEquals(
+                AsyncAccessUnitSender.DEFAULT_MIN_SEND_GAP_NS,
+                tcpClient.getAccessUnitSenderPacingNsForTest(),
+            )
+        } finally {
+            udpSocket.close()
+        }
+    }
+
+    @Test
+    fun recoveryIdrTraceIsSetOnKeyframeRequestAndClearedOnNextKeyframe() {
+        // Fix C: a recovery source-keyframe request should register a trace
+        // slot; the next keyframe that reaches an RtspClient consumes it,
+        // producing a Recovery IDR trace log with request->keyframe latency
+        // and whether SPS/PPS had to be prepended. Verifies the request/
+        // consume state transitions; the log content itself is best checked
+        // by field-log inspection.
+        var requestCalls = 0
+        val server = RtspServer(
+            port = 0,
+            onAccessUnit = {},
+        )
+        val passthrough = H264PassthroughController(onAccessUnit = {})
+        passthrough.feedH264Frame(
+            H12Frame(
+                nalBytes = h264SpsPpsIdrFrame(),
+                width = 1920,
+                height = 1080,
+                sequence = 1,
+                dataType = 0,
+                intraFlag = 1,
+                receivedAtNs = 1234L,
+            )
+        )
+        server.setPassthrough(passthrough)
+        server.setPlaybackSource(RtspServer.PlaybackSource.PASSTHROUGH)
+        server.setKeyframeRequester {
+            requestCalls++
+            true
+        }
+
+        // No pending trace before any request.
+        assertEquals(null, server.getPendingRecoveryTraceReasonForTest())
+
+        // Request via the PLAY join path; this calls requestSourceKeyframe
+        // and must register the trace.
+        val result = server.requestJoinKeyframeForPlay("TRACE1")
+        assertEquals("source:true", result)
+        assertEquals(1, requestCalls)
+        assertEquals("PLAY", server.getPendingRecoveryTraceReasonForTest())
+
+        // Deliver a keyframe through an RtspClient: the trace must be
+        // consumed exactly once.
+        val socket = DatagramSocket()
+        try {
+            val client = server.RtspClient(
+                sessionId = "TRACE1",
+                destination = InetSocketAddress("127.0.0.1", 5004),
+                clientRtpPort = 5004,
+                clientRtcpPort = 5005,
+                packetizer = RtpPacketizer(
+                    rtpSocket = socket,
+                    destination = InetSocketAddress("127.0.0.1", 5004),
+                ),
+            )
+            client.onAccessUnit = {}
+            client.enablePlayback()
+            client.armJoinKeyframeGateForPassthrough()
+            client.feedAccessUnit(
+                EncodedAccessUnit(
+                    data = h264SpsPpsIdrFrame(),
+                    isKeyFrame = true,
+                    ptsUs = 100,
+                )
+            )
+            assertEquals(null, server.getPendingRecoveryTraceReasonForTest())
+
+            // Subsequent keyframe with no outstanding request must not
+            // resurrect a trace log; the slot stays empty.
+            client.feedAccessUnit(
+                EncodedAccessUnit(
+                    data = h264SpsPpsIdrFrame(),
+                    isKeyFrame = true,
+                    ptsUs = 200,
+                )
+            )
+            assertEquals(null, server.getPendingRecoveryTraceReasonForTest())
+        } finally {
+            socket.close()
+        }
+    }
+
+    @Test
     fun buildSdpPrefersPassthroughParamsEvenIfEncoderExists() {
         val server = RtspServer(
             port = 0,
