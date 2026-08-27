@@ -32,6 +32,7 @@ class TelemetryObserver(
     private var fpvLinkDebug: FpvLinkDebugLite? = null
     private var fpvFreqParams: FpvFreqParamsLite? = null
     private var gimbal: GimbalStateLite? = null
+    private var cameraThermal: CameraThermalLite? = null
     private var lastBroadcastAtMs: Long = 0L
 
     fun reset() {
@@ -62,6 +63,7 @@ class TelemetryObserver(
         fpvLinkDebug = null
         fpvFreqParams = null
         gimbal = null
+        cameraThermal = null
         lastBroadcastAtMs = 0L
     }
 
@@ -161,6 +163,10 @@ class TelemetryObserver(
                 gimbal = it
                 changed = true
             }
+            update.cameraThermal?.let {
+                cameraThermal = it
+                changed = true
+            }
         }
 
         if (!changed) {
@@ -194,6 +200,7 @@ class TelemetryObserver(
                     fpvLinkDebug = fpvLinkDebug,
                     fpvFreqParams = fpvFreqParams,
                     gimbal = gimbal,
+                    cameraThermal = cameraThermal,
                     flightStateUpdatedAtMs = flightStateUpdatedAtMs,
                     flightSettingsUpdatedAtMs = flightSettingsUpdatedAtMs,
                     waypointTaskAckUpdatedAtMs = waypointTaskAckUpdatedAtMs,

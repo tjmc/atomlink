@@ -574,6 +574,70 @@ class InnerFrameParserTest {
         return updates
     }
 
+    @Test
+    fun parseCameraThermalFromFeFrame() {
+        // AoA type 0x05, FE frame, msgId 0x0012 (BE), sub_type 0xCA.
+        // Payload: ca 00 02 ec 01 ae 01
+        //   state=2, camTemp=(0xEC-127)=109, camEnable=false, sensorTemp=(0xAE-127)=47, lowPower=true
+        val payload = byteArrayOf(
+            0xCA.toByte(), 0x00, 0x02,
+            0xEC.toByte(), 0x01, 0xAE.toByte(), 0x01
+        )
+        val update = parseSingle(buildFeFrame(0x0012, payload), outerType = 0x05)
+        val thermal = update.cameraThermal
+        assertNotNull(thermal)
+        assertEquals(2, thermal!!.stateCode)
+        assertEquals(109, thermal.camTempC)
+        assertFalse(thermal.isCameraEnable)
+        assertEquals(47, thermal.sensorTempC)
+        assertTrue(thermal.isLowPowerMode)
+    }
+
+    @Test
+    fun parseRealCapturedCameraThermalFrame() {
+        // Literal bytes from a real AoA 0x05 capture (aoa-raw-*.jsonl):
+        //   fffe 0a00 0012 ca 00 02 e5 01 be 01 8b
+        //     ff fe        header
+        //     0a 00        LE length 10 (parser falls back to LE when BE=0x0a00 is invalid)
+        //     00 12        msg_id (BE=0x0012=18)
+        //     ca           sub_type
+        //     00           flag
+        //     02           state
+        //     e5           camTemp = 0xE5 - 127 = 229 - 127 = 102C
+        //     01           isCameraEnable (non-zero => disabled)
+        //     be           sensorTemp = 0xBE - 127 = 190 - 127 = 63C
+        //     01           isLowPowerMode (active)
+        //     8b           XOR checksum (parser ignores trailing byte)
+        val frame = byteArrayOf(
+            0xFF.toByte(), 0xFE.toByte(), 0x0A, 0x00, 0x00, 0x12,
+            0xCA.toByte(), 0x00, 0x02, 0xE5.toByte(), 0x01, 0xBE.toByte(), 0x01, 0x8B.toByte()
+        )
+        val update = parseSingle(frame, outerType = 0x05)
+        val thermal = update.cameraThermal
+        assertNotNull(thermal)
+        assertEquals(2, thermal!!.stateCode)
+        assertEquals(102, thermal.camTempC)
+        assertFalse(thermal.isCameraEnable)
+        assertEquals(63, thermal.sensorTempC)
+        assertTrue(thermal.isLowPowerMode)
+    }
+
+    @Test
+    fun parseCameraThermalNormalTemp() {
+        // No low power: camTemp=45C, sensorTemp=35C, lowPower=false, camEnable=true
+        val payload = byteArrayOf(
+            0xCA.toByte(), 0x00, 0x00,
+            (45 + 127).toByte(), 0x00, (35 + 127).toByte(), 0x00
+        )
+        val update = parseSingle(buildFeFrame(0x0012, payload), outerType = 0x05)
+        val thermal = update.cameraThermal
+        assertNotNull(thermal)
+        assertEquals(45, thermal!!.camTempC)
+        assertTrue(thermal.isCameraEnable)
+        assertEquals(35, thermal.sensorTempC)
+        assertFalse(thermal.isLowPowerMode)
+    }
+
     private fun parseSingle(frame: ByteArray, outerType: Int): InnerFrameParser.PartialTelemetryUpdate {
         val updates = mutableListOf<InnerFrameParser.PartialTelemetryUpdate>()
         InnerFrameParser.parse(outerType, frame) { updates += it }

@@ -7,6 +7,7 @@ import com.atomlink.aoabridge.mission.MissionMavlinkResponder
 import com.atomlink.aoabridge.mission.WaypointProtocol
 import com.atomlink.aoabridge.telemetry.BatteryDataLite
 import com.atomlink.aoabridge.telemetry.CameraModeStatusLite
+import com.atomlink.aoabridge.telemetry.CameraThermalLite
 import com.atomlink.aoabridge.telemetry.FlightStateLite
 import com.atomlink.aoabridge.telemetry.GeoTelemetryLite
 import com.atomlink.aoabridge.telemetry.GimbalStateLite
@@ -48,6 +49,7 @@ import com.divpundir.mavlink.definitions.common.VideoStreamStatus
 import com.divpundir.mavlink.definitions.common.VideoStreamStatusFlags
 import com.divpundir.mavlink.definitions.common.VideoStreamType
 import com.divpundir.mavlink.definitions.common.DistanceSensor
+import com.divpundir.mavlink.definitions.common.OnboardComputerStatus
 import com.divpundir.mavlink.definitions.common.MavBatteryFunction
 import com.divpundir.mavlink.definitions.common.MavBatteryType
 import com.divpundir.mavlink.definitions.common.MavDistanceSensor
@@ -278,6 +280,7 @@ class MavlinkUdpServer(
     @Volatile private var armedOverride: Boolean? = null
     @Volatile private var armedOverrideExpiryMs = 0L
     @Volatile private var activeMissionInProgress = false
+    @Volatile private var lastLowPowerMode: Boolean? = null
     // Camera state (mutable, guarded by lock)
     private var cameraZoomLevel = 0f
     private var cameraMode: CameraMode = CameraMode.IMAGE
@@ -345,6 +348,26 @@ class MavlinkUdpServer(
             }
 
             val connection = activeConnection
+
+            // Camera thermal: detect low-power-mode transitions for STATUSTEXT.
+            // Skip the first frame (lastLowPowerMode == null) to avoid a spurious
+            // "cleared" message when the camera starts cold.
+            snapshot.cameraThermal?.let { thermal ->
+                val isLowPower = thermal.isLowPowerMode
+                val prev = lastLowPowerMode
+                lastLowPowerMode = isLowPower
+                if (prev != null && isLowPower != prev && connection != null) {
+                    val msg = if (isLowPower) {
+                        "Low Power Mode: camera thermal throttling (cam=${thermal.camTempC}C)"
+                    } else {
+                        "Low Power Mode cleared (cam=${thermal.camTempC}C)"
+                    }
+                    sendUnsignedV2Locked(connection, Statustext {
+                        severity = MavSeverity.NOTICE.wrap()
+                        text = msg
+                    })
+                }
+            }
             syncCameraTelemetryLocked(snapshot.cameraModeStatus, connection)
             syncCameraRecordStateLocked(snapshot.cameraRecordState, connection)
             if (connection == null) {
@@ -1320,6 +1343,14 @@ class MavlinkUdpServer(
         telemetryScheduler.register("video_stream_status", 60_000) { conn, _ ->
             sendUnsignedV2Locked(conn, SYSTEM_ID, CAMERA_COMPONENT_ID, buildVideoStreamStatus())
         }
+
+        // ONBOARD_COMPUTER_STATUS — camera module temperature (payload computer type=6).
+        telemetryScheduler.register("onboard_computer_status", 1000,
+            guard = { it.cameraThermal != null }) { conn, snap ->
+            snap.cameraThermal?.let { thermal ->
+                sendUnsignedV2Locked(conn, SYSTEM_ID, COMPONENT_ID, buildOnboardComputerStatus(thermal))
+            }
+        }
     }
 
     // -- HOME_POSITION --
@@ -1538,6 +1569,18 @@ class MavlinkUdpServer(
             // This is a real MAVLink camera component (compid=100), not an
             // autopilot-attached proxied camera, so camera_device_id must be 0.
             cameraDeviceId = 0.toUByte()
+        }
+    }
+
+    // -- ONBOARD_COMPUTER_STATUS --
+    private fun buildOnboardComputerStatus(thermal: CameraThermalLite): OnboardComputerStatus {
+        return OnboardComputerStatus {
+            type = 6.toUByte() // MAV_COMP_TYPE_PAYLOAD
+            temperatureBoard = thermal.camTempC.coerceIn(-128, 127).toByte()
+            temperatureCore = List(8) { idx ->
+                if (idx == 0) thermal.sensorTempC.coerceIn(-128, 127).toByte() else 127.toByte()
+            }
+            // Remaining fields left at defaults (0/invalid).
         }
     }
 

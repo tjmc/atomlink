@@ -228,6 +228,18 @@ data class RemoteIdConfigLite(
     val entries: List<RemoteIdEntryLite>,
 )
 
+/**
+ * Camera thermal state from the drone camera module (HI3519DV500).
+ * Parsed from AoA 0x05 K-frame sub_type 0xCA (data ID -54, CamRevHighTemperature).
+ */
+data class CameraThermalLite(
+    val stateCode: Int,
+    val camTempC: Int,
+    val isCameraEnable: Boolean,
+    val sensorTempC: Int,
+    val isLowPowerMode: Boolean,
+)
+
 data class CameraModeStatusLite(
     val workModeCode: Int,
     val subModeCode: Int,
@@ -306,6 +318,7 @@ data class TelemetrySnapshotLite(
     val fpvLinkDebug: FpvLinkDebugLite? = null,
     val fpvFreqParams: FpvFreqParamsLite? = null,
     val gimbal: GimbalStateLite? = null,
+    val cameraThermal: CameraThermalLite? = null,
     val flightStateUpdatedAtMs: Long = 0L,
     val flightSettingsUpdatedAtMs: Long = 0L,
     val waypointTaskAckUpdatedAtMs: Long = 0L,

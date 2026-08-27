@@ -47,6 +47,7 @@ object InnerFrameParser {
         val fpvLinkDebug: FpvLinkDebugLite? = null,
         val fpvFreqParams: FpvFreqParamsLite? = null,
         val gimbal: GimbalStateLite? = null,
+        val cameraThermal: CameraThermalLite? = null,
     )
 
     fun parse(outerType: Int, data: ByteArray, onUpdate: (PartialTelemetryUpdate) -> Unit) {
@@ -263,6 +264,9 @@ object InnerFrameParser {
             0xC0 -> parseCameraHeartbeat(payload.copyOfRange(1, payload.size))?.let {
                 PartialTelemetryUpdate(cameraModeStatus = it)
             }
+            0xCA -> parseCameraThermal(payload)?.let {
+                PartialTelemetryUpdate(cameraThermal = it)
+            }
             else -> null
         }
     }
@@ -290,6 +294,26 @@ object InnerFrameParser {
             return null
         }
         return data[1].u8() == 1
+    }
+
+    private fun parseCameraThermal(data: ByteArray): CameraThermalLite? {
+        // Stock app parser: hz (CamRevHighTemperature), camera sub=0xCA (data ID -54).
+        // Layout (data includes the sub_type byte at [0]):
+        //   [0] sub_type (0xCA, already matched by routing)
+        //   [1] flag byte (validity)
+        //   [2] state (px enum)
+        //   [3] camera temp: (val & 0xFF) - 127
+        //   [4] isCameraEnable: 0=enabled, non-zero=disabled
+        //   [5] sensor temp: (val & 0xFF) - 127
+        //   [6] isLowPowerMode: 1=active
+        if (data.size < 7) return null
+        return CameraThermalLite(
+            stateCode = data[2].u8(),
+            camTempC = (data[3].u8()) - 127,
+            isCameraEnable = data[4].u8() == 0,
+            sensorTempC = (data[5].u8()) - 127,
+            isLowPowerMode = data[6].u8() == 1,
+        )
     }
 
     private fun parseCameraHeartbeat(data: ByteArray): CameraModeStatusLite? {
