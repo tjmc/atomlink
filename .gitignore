@@ -8,3 +8,4 @@ local.properties
 /logs/
 /.tmp/
 /.pi/
+.pi/skills/
