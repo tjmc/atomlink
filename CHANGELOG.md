@@ -11,11 +11,13 @@ and clamps waypoint altitude below the flight ceiling.
 **Mission — camera interval (timelapse)**
 
 - Camera-interval mission start is now hard-gated: the bridge confirms the
-  drone actually entered interval-photo mode (`workMode=1/subMode=1`) and that
-  capture is active before starting the mission. On failure it sends a CRITICAL
-  `STATUSTEXT` and does not start the mission (the optimistic `MISSION_START`
-  ACK is preserved; the gate result surfaces asynchronously).
-- Interval capture now starts via the `0x51` take-photo trigger.
+  drone actually entered interval-photo mode (`workMode=1/subMode=1`) before
+  starting the mission. On failure it sends a CRITICAL `STATUSTEXT` and does
+  not start the mission (the optimistic `MISSION_START` ACK is preserved; the
+  gate result surfaces asynchronously).
+- Interval capture now starts via exactly one `0x51` take-photo trigger, then a
+  passive first-photo watchdog monitors `active`/operation-counter telemetry
+  after mission start.
 
 **Mission — upload reliability**
 
